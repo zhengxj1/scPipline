@@ -1,0 +1,142 @@
+###read and merge
+library(Seurat)
+library(tidyverse)
+
+dir='./' 
+read_merge=function(x){
+  x=dir
+samples=list.files( dir )
+sceList = lapply(samples,function(pro){ 
+  # pro=samples[1] 
+  print(pro)  
+  sce =CreateSeuratObject(counts =  Read10X(file.path(dir,pro )) ,
+                          project = pro,# pro, #
+                          min.cells = 3,
+                          min.features = 200 )
+  sce=RenameCells(sce, add.cell.id =sce$orig.ident)
+  return(sce)
+})
+
+sceList = lapply(samples,function(pro){ 
+  # pro=samples[1] 
+  print(pro)  
+  sce =CreateSeuratObject(counts =  Read10X_h5(pro),
+                          project = str_split(pro,'\\.',simplify = T)[,1],# pro, #
+                          min.cells = 3,
+                          min.features = 200 )
+  sce=RenameCells(sce, add.cell.id =sce$orig.ident)
+  return(sce)
+})
+
+sce.all=merge(x=sceList[[1]],
+              y=sceList[-1])
+}
+
+
+sce.all$dataset='DDLPS GSE221493'
+sce.all$sarcoma_type='DDLPS'
+qsave(sce.all,file='DDLPS.qs')
+
+
+
+
+
+
+####添加metadata数据框####
+metadata(dataframe)
+meta.data=sce.all@meta.data
+meta.data$barcode=rownames(meta.data)
+allmeta= merge(meta.data, metadata, by="orig.ident", all.x=TRUE)
+rownames(allmeta)=allmeta$barcode
+sce.all@meta.data=allmeta
+
+
+
+sce.all=read_merge(dir)
+as.data.frame(sce.all@assays$RNA@counts[1:10, 1:2])
+head(sce.all@meta.data, 10)
+table(sce.all$orig.ident) 
+
+# 分组信息，通常是隐含在文件名，样品名字里面
+phe=str_split( colnames(sce.all),'[-_]',simplify = T)
+table(phe[,1])
+sce.all$group= phe[,1]
+
+sce.all$group=toupper( substring(colnames(sce.all),1,5))
+sce.all@meta.data$group =  ifelse(grepl('ne',sce.all$orig.ident),'ne','e')
+sce.all$group=  gsub( '^[0-9]*_' ,'',sce.all$orig.ident) 
+sce.all$group = sce.all$orig.ident
+table(sce.all@meta.data$group)
+table(sce.all@meta.data$orig.ident)
+save(sce.all,file="sce.all.before.qc.rda")
+####txt####
+library(data.table)
+data=fread("GSE160269_UMI_matrix_Epithelia.txt.gz",data.table = F)
+  rownames(data)=data[,1]
+  data=data[,-1]
+  sce=CreateSeuratObject(counts = data,
+                         min.cells = 5,
+                         min.features = 300)
+  result <- sub("^(.*?)-E-.*$", "\\1", input_string)
+sce$orig.ident=result
+sce$group=str_sub(result,-1,-1)
+
+
+####单个样本####
+data<- Read10X(data.dir = "./")
+data=CreateSeuratObject(counts = data, project = "OS3", min.cells = 3, min.features = 200)
+colnames(data)
+sample="OS3_"
+colnames(data)=str_c(sample,colnames(data))
+colnames(data)
+
+####CSV文件读取####
+files=c("GSE156728_BC_10X.CD4","GSE156728_BC_10X.CD8","GSE156728_BCL_10X.CD4","GSE156728_BCL_10X.CD8","GSE156728_ESCA_10X.CD4",
+       "GSE156728_ESCA_10X.CD8","GSE156728_MM_10X.CD4","GSE156728_MM_10X.CD8","GSE156728_PACA_10X.CD4","GSE156728_PACA_10X.CD8",
+       "GSE156728_RC_10X.CD4","GSE156728_RC_10X.CD8","GSE156728_THCA_10X.CD4","GSE156728_THCA_10X.CD8",
+       "GSE156728_UCEC_10X.CD4","GSE156728_UCEC_10X.CD8","GSM4743199_OV_10X.CD4","GSM4743199_OV_10X.CD8",
+       "GSM4743231_FTC_10X.CD4","GSM4743231_FTC_10X.CD8")
+scelist=list()
+for (file in files){
+  raw.data <- read.csv(paste(file,".counts.txt.gz", sep=""),sep ="\t", row.names = 1)
+  sce=CreateSeuratObject(counts =raw.data )
+  scelist[[file]]=sce
+  print(paste(file,"finish"))
+}
+metadata=read.csv("GSE156728_metadata.txt.gz",sep = "\t")
+cells=colnames(sce)
+meta=filter(metadata,cellID%in%cells)
+rownames(meta)=meta$cellID
+sce=AddMetaData(sce,meta)
+
+
+
+ for (i in 1:length(scelist)){
+   scedata=scelist[[i]]
+   scedata=RenameCells(scedata,new.names=paste0(scedata$library_id,colnames(scedata),sep="_"))
+ }
+sce=merge(x=scelist[[1]],y=scelist[-1])
+
+####txt####
+testdf=read.table("merge10pts_counts.txt",header = T,row.names = 1)
+test.seu=CreateSeuratObject(counts = testdf)
+meta=read.table("patient_metadata_new.txt",header = T,row.names = 1)
+sce=AddMetaData(test.seu,meta)
+
+
+############h5
+library(hdf5r)
+
+dat <- Read10X_h5(filename = "GSM8002580_LMS-C12.h5")
+sce <- CreateSeuratObject(counts = dat)
+sce$orig.ident='GSM8002580_LMS-C12'
+
+files <- list.files('./')
+sceList <- lapply(files,function(files){CreateSeuratObject(counts = Read10X_h5(files),project = str_split(files,'\\.',simplify = T)[,1])})
+
+# 合并layers命令
+scRNAlist <- JoinLayers(scRNAlist)
+# 分割layers命令
+scRNAlist[['RNA']] <- split(scRNAlist[['RNA']],f = scRNAlist$orig.ident)
+# 按样本分割得到list
+scRNAlist <- SplitObject(scRNAlist,split.by = "orig.ident")
