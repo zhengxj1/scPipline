@@ -1,0 +1,59 @@
+#############ROE
+install.packages("devtools")
+devtools::install_github("Japrin/STARTRAC")
+
+library(Startrac)
+library(ggplot2)
+library(tictoc)
+library(ggpubr)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(circlize)
+library(tidyverse)
+library(sscVis)
+
+meta=scRNA_harmony@meta.data
+R_oe <- calTissueDist(meta,
+       byPatient = F,
+         colname.cluster = "majorCluster",
+         colname.patient = "patient",
+         colname.tissue = "loc",
+         method = "chisq", 
+         min.rowSum = 0) 
+R_oe
+Heatmap(as.matrix(R_oe),
+        show_heatmap_legend = T, 
+        cluster_rows = T, 
+        cluster_columns = T,
+        row_names_side = 'right', 
+        show_column_names = T,
+        show_row_names = T,
+        col = col_fun,
+        row_names_gp = gpar(fontsize = 10),
+        column_names_gp = gpar(fontsize = 10),
+        heatmap_legend_param = list(
+          title = "R_o/e",
+          at =  seq(0, 2, by = 0.5),
+          labels =  seq(0, 2, by = 0.5),
+          legend_gp = gpar(fill = col_fun(at))
+        ),
+        cell_fun = function(j, i, x, y, width, height, fill) {
+          grid.text(sprintf("%.2f", R_oe[i, j]), x, y, gp = gpar(fontsize = 8))
+        }
+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
