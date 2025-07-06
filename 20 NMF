@@ -1,0 +1,26 @@
+library(Seurat)
+library(tidyverse)
+seurat_obj=OS
+seurat_obj$complexity <- colSums(GetAssayData(seurat_obj, assay = "RNA", slot = "counts") > 0)
+dim(seurat_obj)
+seurat_obj <- subset(seurat_obj, subset = complexity > 2000 & complexity < 9000)
+dim(seurat_obj)
+cell_line_counts <- table(seurat_obj$orig.ident)
+keep_celllines <- names(cell_line_counts)[cell_line_counts > 50]
+
+# 过滤保留符合条件的细胞系
+seurat_obj <- subset(seurat_obj, subset = orig.ident %in% keep_celllines)
+
+# 5. 转换为CPM (Counts Per Million)
+# 方法1：使用Seurat内置函数（对数标准化）
+seurat_obj <- NormalizeData(seurat_obj, 
+                            normalization.method = "RC",  # Relative count
+                            scale.factor = 1e6,           # 转换为CPM
+                            verbose = FALSE)
+
+sample_list <- SplitObject(seurat_obj, split.by = "orig.ident")
+expr_matrices <- lapply(sample_list, function(sample_obj) {
+  as.matrix(GetAssayData(sample_obj, assay = "RNA", slot = "data"))
+})
+
+expr_ccle=expr_matrices
