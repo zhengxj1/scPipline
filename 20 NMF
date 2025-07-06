@@ -13,7 +13,8 @@ seurat_obj <- subset(seurat_obj, subset = orig.ident %in% keep_celllines)
 
 # 5. 转换为CPM (Counts Per Million)
 # 方法1：使用Seurat内置函数（对数标准化）
-seurat_obj <- NormalizeData(seurat_obj, 
+DefaultAssay(seurat_obj)='RNA'
+seurat_obj <- NormalizeData(seurat_obj, assay = 'RNA',
                             normalization.method = "RC",  # Relative count
                             scale.factor = 1e6,           # 转换为CPM
                             verbose = FALSE)
@@ -24,3 +25,37 @@ expr_matrices <- lapply(sample_list, function(sample_obj) {
 })
 
 expr_ccle=expr_matrices
+
+Module1
+w_basis_ccle <- list() # nmf gene scores
+h_coef_ccle <- list() # nmf cell scores
+       
+for(i in names(expr_ccle)) {
+    w <- NULL
+    h <- NULL
+    for(j in 4:9) {
+        n <- nmf_programs(expr_ccle[[i]], rank=j)
+        colnames(n$w_basis) <- paste0(i, "_", j, ".", 1:j)
+        colnames(n$h_coef) <- paste0(i, "_", j, ".", 1:j)
+        w <- cbind(w, n$w_basis)
+        h <- cbind(h, n$h_coef)
+    }
+    w_basis_ccle[[i]] <- w
+    h_coef_ccle[[i]] <- h
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
