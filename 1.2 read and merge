@@ -38,8 +38,8 @@ sce.all$sarcoma_type='DDLPS'
 qsave(sce.all,file='DDLPS.qs')
 
 
-
-
+scdata=JoinLayers(scdata,assay = "RNA")
+scdata=scdata
 
 
 ####添加metadata数据框####
