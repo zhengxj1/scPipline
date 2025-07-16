@@ -36,6 +36,8 @@ sce.all=merge(x=sceList[[1]],
 sce.all$dataset='DDLPS GSE221493'
 sce.all$sarcoma_type='DDLPS'
 qsave(sce.all,file='DDLPS.qs')
+scdata[['RNA']]=as(object = scdata[['RNA']], Class = "Assay")
+scdata=basic_qc(scdata)
 
 
 scdata=JoinLayers(scdata,assay = "RNA")
