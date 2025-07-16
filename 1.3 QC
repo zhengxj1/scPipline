@@ -23,6 +23,8 @@ basic_qc <- function(input_sce, cols=NULL,mt=20,rb=50,hb=1){
   p1 
   w=length(unique(input_sce$orig.ident))/3+5;w
   ggsave(filename="Vlnplot1.pdf",plot=p1,width = w,height = 20)
+
+  input_sce.filt=input_sce
    C=subset(input_sce.filt,downsample=100)@assays$RNA@counts
   dim(C)
   C=Matrix::t(Matrix::t(C)/Matrix::colSums(C)) * 100
@@ -43,6 +45,7 @@ basic_qc <- function(input_sce, cols=NULL,mt=20,rb=50,hb=1){
   # 如果后期看到了自己的单细胞降维聚类分群结果很诡异，就可以回过头来看质量控制环节
   # 先走默认流程即可
   #过滤指标2:线粒体/核糖体基因比例(根据上面的violin图)
+
   selected_mito <- WhichCells(input_sce.filt, expression = pct_counts_mt < mt)
   selected_ribo <- WhichCells(input_sce.filt, expression = pct_counts_rb < rb)
   selected_hb <- WhichCells(input_sce.filt, expression = pct_counts_hb < hb )
