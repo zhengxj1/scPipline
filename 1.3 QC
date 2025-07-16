@@ -1,4 +1,4 @@
-basic_qc <- function(input_sce, cols,mt=20,rb=50,hb=1){
+basic_qc <- function(input_sce, cols=NULL,mt=20,rb=50,hb=1){
   #计算线粒体基因比例
   mito_genes=rownames(input_sce)[grep("^Mt-", rownames(input_sce),ignore.case = T)] 
   print(mito_genes) #可能是13个线粒体基因
