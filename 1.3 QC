@@ -18,14 +18,25 @@ basic_qc <- function(input_sce, cols,mt=20,rb=50,hb=1){
   fivenum(input_sce@meta.data$pct_counts_hb)
   
   #可视化细胞的上述比例情况
-  input_sce$n_genes=input_sce$nFeature_RNA
-  input_sce$total_counts=input_sce$nCount_RNA
   feats <- c("nFeature_RNA", "nCount_RNA", "pct_counts_mt", "pct_counts_rb", "pct_counts_hb")
   p1=VlnPlot(input_sce, group.by = "orig.ident", features = feats, pt.size = 0, ncol = 1,cols = cols) +NoLegend()
   p1 
   w=length(unique(input_sce$orig.ident))/3+5;w
   ggsave(filename="Vlnplot1.pdf",plot=p1,width = w,height = 10)
+   C=subset(input_sce.filt,downsample=100)@assays$RNA@counts
+  dim(C)
+  C=Matrix::t(Matrix::t(C)/Matrix::colSums(C)) * 100
 
+  most_expressed <- order(apply(C, 1, median), decreasing = T)[50:1]
+  
+  pdf("TOP50_most_expressed_gene.pdf",width=14)
+  boxplot(as.matrix(Matrix::t(C[most_expressed, ])),
+          cex = 0.1, las = 1, 
+          xlab = "% total count per cell", 
+          col = (scales::hue_pal())(50)[50:1], 
+          horizontal = TRUE)
+  dev.off()
+  rm(C)
   #根据上述指标，过滤低质量细胞/基因
   #过滤指标1:最少表达基因数的细胞&最少表达细胞数的基因
   # 一般来说，在CreateSeuratObject的时候已经是进行了这个过滤操作
