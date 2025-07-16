@@ -22,7 +22,7 @@ basic_qc <- function(input_sce, cols,mt=20,rb=50,hb=1){
   p1=VlnPlot(input_sce, group.by = "orig.ident", features = feats, pt.size = 0, ncol = 1,cols = cols) +NoLegend()
   p1 
   w=length(unique(input_sce$orig.ident))/3+5;w
-  ggsave(filename="Vlnplot1.pdf",plot=p1,width = w,height = 10)
+  ggsave(filename="Vlnplot1.pdf",plot=p1,width = w,height = 20)
    C=subset(input_sce.filt,downsample=100)@assays$RNA@counts
   dim(C)
   C=Matrix::t(Matrix::t(C)/Matrix::colSums(C)) * 100
