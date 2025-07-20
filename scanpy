@@ -1,0 +1,205 @@
+import diopy
+import scanpy as sc
+import numpy as np 
+import pandas as pd 
+from glob import glob
+import re
+import seaborn as sns
+import matplotlib.pyplot as plt 
+from tqdm import tqdm
+import os
+from collections import Counter
+import time
+import cosg as cosg
+%matplotlib inline
+import pickle
+files=os.listdir()
+data_dic = {}
+for i in tqdm(files):
+    sample_name = i
+    # cache=True 会存储读取文件时候的缓存，下次再读取就很快了
+    adata = sc.read_10x_mtx(i,var_names='gene_symbols',cache=True)
+    sc.pp.filter_cells(adata, min_genes=200)
+    sc.pp.filter_genes(adata, min_cells=3)
+    adata.var_names_make_unique()
+    adata.obs_names_make_unique()
+    data_dic[sample_name] = adata
+
+
+
+        
+for key, adata in data_dic.items():
+    print(f"{key} has shape: {adata.shape}")
+adata = sc.concat(data_dic,label='orig.ident')
+  
+
+#读取h5
+data_dic = {}
+for i in tqdm(files):
+    sample_name = i[:-3]
+    # cache=True 会存储读取文件时候的缓存，下次再读取就很快了
+    adata =sc.read_10x_h5(i)
+    adata.var_names_make_unique()
+    adata.obs_names_make_unique()
+    data_dic[sample_name] = adata
+adata.obs['orig.ident'].value_counts()
+
+
+adata.obs_names_make_unique()
+adata.var_names_make_unique()
+adata.obs['orig.ident'] = adata.obs['orig.ident'].astype(str)
+adata.obs.index=adata.obs['orig.ident']+'_'+adata.obs.index
+
+sc.pl.highest_expr_genes(adata, n_top=20 )
+sc.pp.filter_cells(adata, min_genes=200)
+sc.pp.filter_genes(adata, min_cells=30)
+
+adata=sc.read("osteosarcoma.h5ad")
+adata.raw=adata
+adata=adata.raw.to_adata()
+sc.pp.calculate_qc_metrics(adata, inplace=True)
+sc.pl.violin(
+    adata,
+    ["n_genes_by_counts", "total_counts", "pct_counts_mt"],
+    jitter=0.4,
+    multi_panel=True,
+)
+sc.pl.scatter(adata, x="total_counts", y="pct_counts_mt")
+sc.pl.scatter(adata, x="total_counts", y="n_genes_by_counts")
+mean_genes = adata.obs['n_genes_by_counts'].mean()
+std_genes = adata.obs['n_genes_by_counts'].std()
+threshold_high = mean_genes + 2 * std_genes
+print(threshold_high)
+percentile_99 = adata.obs['n_genes_by_counts'].quantile(0.99)
+print(percentile_99)
+
+def basic_qc(adata):
+    # 计算线粒体基因比例
+    adata.var['mt'] = adata.var_names.str.startswith('MT-')
+    sc.pp.calculate_qc_metrics(adata, qc_vars=['mt'], percent_top=None, log1p=False, inplace=True)
+    mt_gene = adata.var.index[adata.var_names.str.startswith('MT-')]
+    print('线粒体gene：',mt_gene)
+    # 计算核糖体基因比例
+    adata.var['rb'] = [True if i.startswith('RPL') or i.startswith('RPS') else False for i in adata.var_names]
+    sc.pp.calculate_qc_metrics(adata, qc_vars=['rb'], percent_top=None, log1p=False, inplace=True)
+    rp_gene = [i for i in adata.var_names if i.startswith('RPL') or i.startswith('RPS')]
+    print('核糖体gene：',rp_gene)
+    # 计算红血细胞基因比例
+    adata.var['hb'] = [True if i.startswith('HB') and not i.startswith('HBP') else False for i in adata.var_names]
+    sc.pp.calculate_qc_metrics(adata, qc_vars=['hb'], percent_top=None, log1p=False, inplace=True)
+    hb_gene = [i for i in adata.var_names if i.startswith('HB') and not i.startswith('HBP')]
+    print('红血细胞gene：',hb_gene)
+    
+    # 可视化细胞各gene比例
+    if not os.path.isdir('qc'):
+        os.mkdir('qc')
+    
+    sc.pl.violin(adata,keys=['n_genes_by_counts','total_counts'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot1.pdf')
+    sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot2.pdf')
+    sc.pl.scatter(adata,x='total_counts', y='n_genes_by_counts',color='orig.ident',show = False)
+    plt.savefig('qc/scatterplot.pdf')
+    sc.pl.highest_expr_genes(adata,n_top=20,show = False)
+    plt.savefig('qc/TOP20_most_expressed_gene.pdf')
+    
+    # 过滤
+    print('过滤前：',adata.shape)
+    adata = adata[adata.obs.n_genes_by_counts < 7500, :]
+    adata = adata[adata.obs.pct_counts_mt < 10, :]
+    adata = adata[adata.obs.pct_counts_rp > 3, :]
+    adata = adata[adata.obs.pct_counts_hb < 1, :]
+    print('过滤后：',adata.shape)
+    
+    # 可视化过滤后的结果
+    sc.pl.violin(adata,keys=['n_genes_by_counts','total_counts'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot1_filtered.pdf')
+    sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot2_filtered.pdf')
+    return adata
+def run_harmony(adata):
+    # normalize
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    adata.raw=adata
+    sc.pp.highly_variable_genes(adata, min_mean=0.0125, max_mean=3, min_disp=0.5)
+    adata = adata[:, adata.var.highly_variable]
+    sc.pp.regress_out(adata, ['pct_counts_mt',"total_counts"])
+    sc.pp.scale(adata)
+    sc.tl.pca(adata, svd_solver='arpack')
+    sc.external.pp.harmony_integrate(adata,key='orig.ident')
+    sc.pp.neighbors(adata, n_neighbors=10, n_pcs=20,use_rep='X_pca_harmony')
+    sc.tl.umap(adata)
+    # 设置不同分辨率
+    for i in [ 0.1, 0.2, 0.3, 0.5,0.8,1]:
+        sc.tl.leiden(adata,resolution=i,key_added='leiden {}'.format(i))
+    if not os.path.isdir('harmony'):
+     os.mkdir('harmony')
+    return adata
+def run_bbknn(adata,batch_key):
+    # normalize
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    adata.raw=adata
+    sc.pp.highly_variable_genes(adata, min_mean=0.0125, max_mean=3, min_disp=0.5)
+    adata = adata[:, adata.var.highly_variable]
+    sc.pp.regress_out(adata, ['pct_counts_mt'])
+    sc.pp.scale(adata)
+    sc.tl.pca(adata, svd_solver='arpack')
+    # 此函数代替了sc.pp.neighbors的功能，结果也是距离矩阵加上权重邻接矩阵。
+    sc.external.pp.bbknn(adata,n_pcs=30, batch_key=batch_key)
+    sc.tl.umap(adata)
+    sc.tl.leiden(adata,resolution=1)
+    return adata
+
+sc.external.pp.bbknn(adata, 'orig.ident')
+
+sc.tl.umap(adata)
+sc.tl.leiden(adata, resolution=2)
+
+adata=basic_qc(adata)
+adata=run_harmony(adata)
+
+adata=run_bbknn(adata)
+marker_genes_to_keep = [gene for gene in marker_genes if gene in adata.raw.var_names]
+marker_genes=marker_genes_to_keep
+sc.pl.umap(adata,color=['leiden 0.5','leiden 0.3','leiden 0.1'],show = False)
+sc.pl.umap(adata,color=["SPP1","C1QA","VCAN",'FCN1'],show = False,use_raw=True)
+
+sc.tl.leiden(adata)
+sc.pl.umap(adata, color=["secondtype"],legend_loc="on data")
+sc.pl.umap(adata, color=["maintype"],legend_loc="on data")
+sc.pl.umap(adata, color=["leiden"],legend_loc="on data")
+adata.write(results_file)
+sc.pl.umap(adata, color=["leiden"],legend_loc="on data")
+sc.pl.umap(adata, color=["majority_voting"],legend_loc="on data")
+sc.pl.umap(adata, color='leiden 0.5', legend_loc='on data', title='', frameon=False, save='.pdf')
+sc.pl.dotplot(adata, marker_genes, groupby='leiden')
+
+sc.tl.rank_genes_groups(adata, 'leiden', method='wilcoxon')
+sc.pl.rank_genes_groups(adata, n_genes=25, sharey=False, save='.pdf')
+
+adata=adata.raw.to_adata()
+result_file="osteosarcomaall.h5ad"
+adata.write(result_file)
+sc.pl.umap(adata, color=["HEY1", "IGFBP3"],use_raw=False)
+
+def get_rank_genes_groups_df(adata, groupby, key='rank_genes_groups'):
+    groups = adata.uns[key]['names'].dtype.names
+    df_list = []    
+    for group in groups:
+        d = pd.DataFrame({
+            'names': adata.uns[key]['names'][group][:10],  # 只选择前10个基因
+            'scores': adata.uns[key]['scores'][group][:10],
+            'logfoldchanges': adata.uns[key]['logfoldchanges'][group][:10],
+            'pvals': adata.uns[key]['pvals'][group][:10],
+            'pvals_adj': adata.uns[key]['pvals_adj'][group][:10],
+            'group': group
+        })
+        df_list.append(d)
+    result_df = pd.concat(df_list, ignore_index=True)
+    return result_df
+df_rank_genes = get_rank_genes_groups_df(adata, groupby='leiden')
+
+diopy.output.write_h5(adata, 
+                      file = 'data_py.h5')
