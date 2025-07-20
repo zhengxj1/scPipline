@@ -18,15 +18,38 @@ library(SingleCellExperiment)
 original_counts <- GetAssayData(scRNA_harmony, assay = "RNA", slot = "counts")
 original_metadata <- scRNA_harmony@meta.data
 new_seurat <- CreateSeuratObject(counts = original_counts, meta.data = original_metadata)
-dior::write_h5(new_seurat,file="scRNA_harmony.h5",object.type = "seurat")
-
-adata = diopy.input.read_h5(file = 'scRNA_harmony.h5')
+dior::write_h5(new_seurat,file="scRNA_harmony.h5",object.type = "singlecellexperiment")
 
 lapply(names(sc_list), function(name) {
   filename <- paste0(name, ".h5")
-  dior::write_h5(sc_list[[name]], filename, "seurat")
+  dior::write_h5(sc_list[[name]], filename, "singlecellexperiment")
   return(paste("Saved", name, "as", filename))
 })
+
+
+
+
+adata = diopy.input.read_h5(file = 'scRNA_harmony.h5')
+
+adata_dict = {}
+for file in files:
+    try:
+        # 提取不带后缀的文件名作为键
+        key = file.replace('.h5', '')
+        # 读取h5文件并存储到字典
+        adata_dict[key] = diopy.input.read_h5(file)
+        print(f"成功读取: {file}")
+    except Exception as e:
+        print(f"读取失败 {file}: {str(e)}")
+
+
+
+
+
+
+
+
+
 
 
 #### diopy Python Export, R inport####
