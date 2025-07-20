@@ -1,0 +1,13 @@
+.libPaths()
+
+
+
+
+
+linux
+.libPaths('/home/jing/anaconda3') #base Seurat V5
+
+.libPaths('/home/jing/anaconda3/envs/R4.2') #Seurat V4
+
+.libPaths('/home/jing/anaconda3/envs/SCP_env') #SCP Seurat V5
+
