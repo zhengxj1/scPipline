@@ -32,9 +32,12 @@ lapply(names(sc_list), function(name) {
 adata = diopy.input.read_h5(file = 'scRNA_harmony.h5')
 
 
-import diopy
+
 import scanpy as sc
 import numpy as np 
+np.object = object  # Fix for deprecated alias
+np.bool = bool  
+import diopy
 import pandas as pd 
 from glob import glob
 import re
@@ -59,7 +62,7 @@ for file in files:
     except Exception as e:
         print(f"读取失败 {file}: {str(e)}")
 
-adata = sc.concat(data_dic)
+adata = sc.concat(adata_dic)
 
 
 
