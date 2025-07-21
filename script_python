@@ -1,0 +1,84 @@
+def celltype_celltype_table(adata, celltype1, celltype2):
+    celltype_counts = adata.obs[celltype1].value_counts()
+    table_df = pd.DataFrame(index=celltype_counts.index)
+    table_df['Total Counts'] = celltype_counts.values
+    celltype2_counts = adata.obs.groupby([celltype1, celltype2]).size().unstack(fill_value=0)
+    table_df = pd.concat([table_df, celltype2_counts], axis=1)
+    return table_df
+
+# 使用函数创建表格 table_df = celltype_celltype_table(adata, 'celltypes', 'leiden')
+
+###根据细胞数设置level
+batch_key="majority_voting"
+def setlevel(adata, batch_key, min_cells=10):
+    celltype_counts = adata.obs[batch_key].value_counts()
+    ordered_celltypes = celltype_counts.sort_values(ascending=False).index.tolist()
+    adata.obs[batch_key] = pd.Categorical(adata.obs[batch_key], categories=ordered_celltypes, ordered=True)
+    return adata
+
+#adata=setlevel(adata, "majority_voting")
+
+
+setlevel <- function(adata, batch_key, min_cells = 10) {
+  celltype_counts <- table(adata@meta.data[[batch_key]])
+  ordered_celltypes <- names(sort(celltype_counts, decreasing = TRUE))
+  adata@meta.data[[batch_key]] <- factor(adata@meta.data[[batch_key]], levels = ordered_celltypes, ordered = TRUE)
+  return(adata)
+}
+#scRNA_harmony=setlevel(scRNA_harmony,'celltypes')
+
+def merge_adata_metadata(adata, metadata):
+    metadata.index = metadata.index.astype(str)
+    common_cells = adata.obs_names.intersection(metadata.index)
+    adata_filtered = adata[common_cells].copy()
+    adata_filtered.obs = adata_filtered.obs.drop(columns=metadata.columns.intersection(adata_filtered.obs.columns))
+    adata_filtered.obs = adata_filtered.obs.join(metadata.loc[common_cells])
+    return adata_filtered
+
+#updated_adata = merge_adata_metadata(adata, metadata)
+
+def remove_duplicate_cells(adata):
+    duplicate_indices = adata.obs.index[adata.obs.index.duplicated()]
+    mask = ~adata.obs.index.isin(duplicate_indices)
+    adata_unique = adata[mask].copy()
+    return adata_unique
+
+#adata=remove_duplicate_cells(adata)
+
+##取亚群
+def select_celltypes(adata, batch, selected_celltypes):
+    selected_cells = adata.obs[batch].isin(selected_celltypes)
+    adata_subset = adata[selected_cells]
+    return adata_subset
+
+unselected_cells = ~adata.obs['celltypes'].isin(selected_celltypes)
+adata_subset = adata[unselected_cells]
+
+##除外细胞亚群
+def exclude_celltypes(adata,  batch, selected_celltypes):
+    unselected_cells = ~adata.obs[batch].isin(selected_celltypes)
+    adata_subset = adata[unselected_cells].copy()
+    return adata_subset
+
+####筛选细胞数
+def remove_small_batches(adata, batch_key, min_cells=10):
+    cell_counts = adata.obs[batch_key].value_counts()
+    valid_batches = cell_counts[cell_counts >= min_cells].index
+    adata_filtered = adata[adata.obs[batch_key].isin(valid_batches)].copy()
+    return adata_filtered
+
+
+# Example usage:
+selected_celltypes = ["OC"]
+adata_subset = subset_adata_excluding_celltypes(adata, selected_celltypes, 'celltypes')
+adata=adata_subset
+adata= remove_small_batches(adata, 'orig.ident', min_cells=10)
+
+
+
+
+
+
+
+
+
