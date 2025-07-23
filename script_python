@@ -75,7 +75,21 @@ adata=adata_subset
 adata= remove_small_batches(adata, 'orig.ident', min_cells=10)
 
 
-
+def get_rank_genes_groups_df(adata, groupby, key='rank_genes_groups'):
+    groups = adata.uns[key]['names'].dtype.names
+    df_list = []    
+    for group in groups:
+        d = pd.DataFrame({
+            'names': adata.uns[key]['names'][group][:10],  # 只选择前10个基因
+            'scores': adata.uns[key]['scores'][group][:10],
+            'logfoldchanges': adata.uns[key]['logfoldchanges'][group][:10],
+            'pvals': adata.uns[key]['pvals'][group][:10],
+            'pvals_adj': adata.uns[key]['pvals_adj'][group][:10],
+            'group': group
+        })
+        df_list.append(d)
+    result_df = pd.concat(df_list, ignore_index=True)
+    return result_df
 
 
 
