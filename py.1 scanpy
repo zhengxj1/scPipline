@@ -40,7 +40,8 @@ for i in tqdm(files):
 for key, adata in data_dic.items():
     print(f"{key} has shape: {adata.shape}")
 adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
-  
+#adata = sc.concat(data_dic,label='orig.ident', join='inner',index_unique='_')
+
 adata.obs['orig.ident'].value_counts()
 adata.obs_names_make_unique()
 adata.var_names_make_unique()
@@ -49,9 +50,8 @@ sc.pl.highest_expr_genes(adata, n_top=20 )
 sc.pp.filter_cells(adata, min_genes=200)
 sc.pp.filter_genes(adata, min_cells=30)
 
-adata=sc.read("osteosarcoma.h5ad")
+adata=sc.read("adata.h5ad")
 adata.raw=adata
-adata=adata.raw.to_adata()
 sc.pp.calculate_qc_metrics(adata, inplace=True)
 
 def basic_qc(adata):
