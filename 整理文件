@@ -1,0 +1,90 @@
+import os
+import shutil
+import re
+
+os.getcwd()
+fs = [os.path.join('GSE188711_RAW', f) for f in os.listdir('GSE188711_RAW') if 'features' in f]
+print(fs)
+samples1 = fs
+
+samples2 = [re.findall(r'GSM\d+', f)[0] for f in fs]
+print(samples2)
+
+sample_to_file = {}
+for filepath in samples1:
+    # 从文件路径里提取样本ID，和samples2格式对应
+    # 这里用正则匹配 'GSM' + 数字，比如 GSM12345
+    match = re.findall(r'GSM\d+', filepath)
+    if match:
+        sample_id = match[0]
+        sample_to_file[sample_id] = filepath
+
+print(sample_to_file)
+os.makedirs('outputs', exist_ok=True)
+
+# 遍历 samples2 ，根据样本ID找到对应文件路径进行复制
+for sample_id in samples2:
+    if sample_id notin sample_to_file:
+        print(f"警告：找不到样本 {sample_id} 对应的文件！")
+        continue
+
+    y = sample_to_file[sample_id]
+
+    output_dir = os.path.join('outputs', sample_id)
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 复制并重命名 features 文件
+    shutil.copy(y, os.path.join(output_dir, 'features.tsv.gz'))
+
+    # 对应的 matrix 文件名替换，构建出matrix文件，并转移
+    matrix_file = y.replace('features', 'matrix').replace('.tsv', '.mtx')
+    shutil.copy(matrix_file, os.path.join(output_dir, 'matrix.mtx.gz'))
+
+    # 对应的 barcodes 文件名替换，构建出barcodes文件，并转移
+    barcodes_file = y.replace('features', 'barcodes')
+    shutil.copy(barcodes_file, os.path.join(output_dir, 'barcodes.tsv.gz'))
+
+
+rm(list=ls())
+options(stringsAsFactors = F)
+library(ggsci)
+library(dplyr) 
+library(future)
+library(Seurat)
+library(clustree)
+library(cowplot)
+library(data.table)
+library(ggplot2)
+library(patchwork)
+library(stringr)
+library(qs)
+library(Matrix)
+
+library(stringr)
+# 列出所有文件
+files <- list.files("GSE231755_RAW/",full.names = T)
+files 
+
+# 遍历文件并移动到对应的样本文件夹
+for (file in files) {
+# 提取样本名
+#file <- files[1]
+  sample_name <- gsub("_barcodes.tsv.gz|_features.tsv.gz|_matrix.mtx.gz","", basename(file))
+# 创建样本文件夹（如果不存在）
+  sample_folder <- file.path("GSE231755_RAW/", sample_name)
+if (!dir.exists(sample_folder)) {
+    dir.create(sample_folder, showWarnings = FALSE)
+  }
+# 移动文件到对应的样本文件夹
+  target_file <- file.path(sample_folder, gsub(paste0(sample_name,"_"),"", basename(file)) )
+  file.rename(file, target_file)
+}
+library(fs)
+dir_tree("GSE231755_RAW/")
+
+
+
+
+
+
+
