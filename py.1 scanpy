@@ -14,6 +14,7 @@ import cosg as cosg
 %matplotlib inline
 import pickle
 files=os.listdir()
+
 data_dic = {}
 for i in tqdm(files):
     sample_name = i
@@ -25,14 +26,6 @@ for i in tqdm(files):
     adata.obs_names_make_unique()
     data_dic[sample_name] = adata
 
-
-
-        
-for key, adata in data_dic.items():
-    print(f"{key} has shape: {adata.shape}")
-adata = sc.concat(data_dic,label='orig.ident')
-  
-
 #读取h5
 data_dic = {}
 for i in tqdm(files):
@@ -42,13 +35,15 @@ for i in tqdm(files):
     adata.var_names_make_unique()
     adata.obs_names_make_unique()
     data_dic[sample_name] = adata
+
+        
+for key, adata in data_dic.items():
+    print(f"{key} has shape: {adata.shape}")
+adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
+  
 adata.obs['orig.ident'].value_counts()
-
-
 adata.obs_names_make_unique()
 adata.var_names_make_unique()
-adata.obs['orig.ident'] = adata.obs['orig.ident'].astype(str)
-adata.obs.index=adata.obs['orig.ident']+'_'+adata.obs.index
 
 sc.pl.highest_expr_genes(adata, n_top=20 )
 sc.pp.filter_cells(adata, min_genes=200)
@@ -58,20 +53,6 @@ adata=sc.read("osteosarcoma.h5ad")
 adata.raw=adata
 adata=adata.raw.to_adata()
 sc.pp.calculate_qc_metrics(adata, inplace=True)
-sc.pl.violin(
-    adata,
-    ["n_genes_by_counts", "total_counts", "pct_counts_mt"],
-    jitter=0.4,
-    multi_panel=True,
-)
-sc.pl.scatter(adata, x="total_counts", y="pct_counts_mt")
-sc.pl.scatter(adata, x="total_counts", y="n_genes_by_counts")
-mean_genes = adata.obs['n_genes_by_counts'].mean()
-std_genes = adata.obs['n_genes_by_counts'].std()
-threshold_high = mean_genes + 2 * std_genes
-print(threshold_high)
-percentile_99 = adata.obs['n_genes_by_counts'].quantile(0.99)
-print(percentile_99)
 
 def basic_qc(adata):
     # 计算线粒体基因比例
@@ -106,7 +87,7 @@ def basic_qc(adata):
     # 过滤
     print('过滤前：',adata.shape)
     adata = adata[adata.obs.n_genes_by_counts < 7500, :]
-    adata = adata[adata.obs.pct_counts_mt < 10, :]
+    adata = adata[adata.obs.pct_counts_mt < 20, :]
     adata = adata[adata.obs.pct_counts_rp > 3, :]
     adata = adata[adata.obs.pct_counts_hb < 1, :]
     print('过滤后：',adata.shape)
@@ -117,6 +98,7 @@ def basic_qc(adata):
     sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
     plt.savefig('qc/vlnplot2_filtered.pdf')
     return adata
+
 def run_harmony(adata):
     # normalize
     sc.pp.normalize_total(adata, target_sum=1e4)
@@ -136,6 +118,7 @@ def run_harmony(adata):
     if not os.path.isdir('harmony'):
      os.mkdir('harmony')
     return adata
+
 def run_bbknn(adata,batch_key):
     # normalize
     sc.pp.normalize_total(adata, target_sum=1e4)
@@ -152,12 +135,23 @@ def run_bbknn(adata,batch_key):
     sc.tl.leiden(adata,resolution=1)
     return adata
 
+adata=basic_qc(adata)
+
+sc.pl.scatter(adata, x="total_counts", y="pct_counts_mt")
+sc.pl.scatter(adata, x="total_counts", y="n_genes_by_counts")
+mean_genes = adata.obs['n_genes_by_counts'].mean()
+std_genes = adata.obs['n_genes_by_counts'].std()
+threshold_high = mean_genes + 2 * std_genes
+print(threshold_high)
+percentile_99 = adata.obs['n_genes_by_counts'].quantile(0.99)
+print(percentile_99)
+
 sc.external.pp.bbknn(adata, 'orig.ident')
 
 sc.tl.umap(adata)
 sc.tl.leiden(adata, resolution=2)
 
-adata=basic_qc(adata)
+
 adata=run_harmony(adata)
 
 adata=run_bbknn(adata)
@@ -184,22 +178,7 @@ result_file="osteosarcomaall.h5ad"
 adata.write(result_file)
 sc.pl.umap(adata, color=["HEY1", "IGFBP3"],use_raw=False)
 
-def get_rank_genes_groups_df(adata, groupby, key='rank_genes_groups'):
-    groups = adata.uns[key]['names'].dtype.names
-    df_list = []    
-    for group in groups:
-        d = pd.DataFrame({
-            'names': adata.uns[key]['names'][group][:10],  # 只选择前10个基因
-            'scores': adata.uns[key]['scores'][group][:10],
-            'logfoldchanges': adata.uns[key]['logfoldchanges'][group][:10],
-            'pvals': adata.uns[key]['pvals'][group][:10],
-            'pvals_adj': adata.uns[key]['pvals_adj'][group][:10],
-            'group': group
-        })
-        df_list.append(d)
-    result_df = pd.concat(df_list, ignore_index=True)
-    return result_df
-df_rank_genes = get_rank_genes_groups_df(adata, groupby='leiden')
+
 
 diopy.output.write_h5(adata, 
                       file = 'data_py.h5')
