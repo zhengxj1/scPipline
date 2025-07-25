@@ -45,44 +45,58 @@ for sample_id in samples2:
     shutil.copy(barcodes_file, os.path.join(output_dir, 'barcodes.tsv.gz'))
 
 
-rm(list=ls())
-options(stringsAsFactors = F)
-library(ggsci)
-library(dplyr) 
-library(future)
-library(Seurat)
-library(clustree)
-library(cowplot)
-library(data.table)
-library(ggplot2)
-library(patchwork)
-library(stringr)
-library(qs)
-library(Matrix)
 
-library(stringr)
-# 列出所有文件
-files <- list.files("GSE231755_RAW/",full.names = T)
-files 
 
-# 遍历文件并移动到对应的样本文件夹
-for (file in files) {
-# 提取样本名
-#file <- files[1]
-  sample_name <- gsub("_barcodes.tsv.gz|_features.tsv.gz|_matrix.mtx.gz","", basename(file))
-# 创建样本文件夹（如果不存在）
-  sample_folder <- file.path("GSE231755_RAW/", sample_name)
-if (!dir.exists(sample_folder)) {
-    dir.create(sample_folder, showWarnings = FALSE)
-  }
-# 移动文件到对应的样本文件夹
-  target_file <- file.path(sample_folder, gsub(paste0(sample_name,"_"),"", basename(file)) )
-  file.rename(file, target_file)
-}
 library(fs)
-dir_tree("GSE231755_RAW/")
+dir_tree("./")
+
+├── GSM6528121_GCTB1
+│   ├── GSM6528121_GCTB1_barcodes.tsv.gz
+│   ├── GSM6528121_GCTB1_features.tsv.gz
+│   └── GSM6528121_GCTB1_matrix.mtx.gz
+└── GSM6528121_GCTB2
+    ├── GSM6528122_GCTB2_barcodes.tsv.gz
+    ├── GSM6528122_GCTB2_features.tsv.gz
+    └── GSM6528122_GCTB2_matrix.mtx.gz
 
 
+rename_10x_files <- function(parent_dir = ".") {
+  # 获取所有样本子目录
+  sample_dirs <- list.dirs(parent_dir, recursive = FALSE)
+  
+  # 遍历每个样本目录
+  for(dir in sample_dirs) {
+    message("处理目录: ", dir)
+    
+    # 获取目录中的gz文件
+    files <- list.files(dir, pattern = "\\.gz$", full.names = TRUE)
+    
+    # 定义目标文件名映射
+    rename_map <- list(
+      "_barcodes.tsv.gz" = "barcodes.tsv.gz",
+      "_features.tsv.gz" = "features.tsv.gz",
+      "_matrix.mtx.gz" = "matrix.mtx.gz"
+    )
+    
+    # 重命名文件
+    for(old_suffix in names(rename_map)) {
+      # 查找匹配的文件
+      matched_files <- files[grepl(old_suffix, files)]
+      
+      if(length(matched_files) > 0) {
+        new_name <- file.path(dir, rename_map[[old_suffix]])
+        
+        # 执行重命名
+        file.rename(matched_files, new_name)
+        message(sprintf("  %s -> %s", basename(matched_files), rename_map[[old_suffix]]))
+      }
+    }
+  }
+  message("所有文件重命名完成！")
+}
+
+# 使用示例
+rename_10x_files() 
 
 
 
