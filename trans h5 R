@@ -18,11 +18,11 @@ library(SingleCellExperiment)
 original_counts <- GetAssayData(scRNA_harmony, assay = "RNA", slot = "counts")
 original_metadata <- scRNA_harmony@meta.data
 new_seurat <- CreateSeuratObject(counts = original_counts, meta.data = original_metadata)
-dior::write_h5(new_seurat,file="scRNA_harmony.h5",object.type = "singlecellexperiment")
+dior::write_h5(new_seurat,file="scRNA_harmony.h5",object.type = "seurat")
 
 lapply(names(sc_list), function(name) {
   filename <- paste0(name, ".h5")
-  dior::write_h5(sc_list[[name]], filename, "singlecellexperiment")
+  dior::write_h5(sc_list[[name]], filename, "seurat")
   return(paste("Saved", name, "as", filename))
 })
 
