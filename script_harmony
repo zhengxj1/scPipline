@@ -169,3 +169,62 @@ cell_cycle=function(data){
   ggsave("cell_cycle.tiff",path = "./outputs/cell_cycle")
   return(data)
 }
+
+###cal_fraction###
+library(rcompanion)
+
+cal_fraction <- function(SeuratObj, cluster_col, group_col) {
+  
+  # 提取指定的列
+  meta.temp <- SeuratObj@meta.data[, c(cluster_col, group_col)]
+  
+  # 初始化结果列表
+  prop.table.error <- list()
+  
+  group_levels <- unique(meta.temp[[group_col]])
+  
+  for (i in seq_along(group_levels)) {
+    group_name <- group_levels[i]
+    
+    # 取当前组对应的细胞标签向量
+    vec.temp <- meta.temp[meta.temp[[group_col]] == group_name, cluster_col]
+    
+    # 计算频率和置信区间
+    table.temp <- freqCI(vec.temp, level = 0.95)
+    
+    # 存入列表
+    prop.table.error[[group_name]] <- print(table.temp, percent = TRUE, digits = 3)
+  }
+  
+  # 合并所有组的频率结果为数据框
+  tab.1 <- as.data.frame.array(do.call(rbind, prop.table.error))
+  
+  # 添加 Group 列
+  b <- c()
+  for(i in names(prop.table.error)){
+    a <- rep(i, nrow(prop.table.error[[i]]))
+    b <- c(b, a)
+  }
+  tab.1$Group <- b
+  
+  # 清洗 cell 名称
+  tab.1$cell <- gsub("\\.[0-9]+", "", row.names(tab.1))
+  tab.1$cell <- gsub("\\.", " ", tab.1$cell)
+  
+  # 整理列名
+  colnames(tab.1)[1] <- "lower"
+  colnames(tab.1)[2] <- "Proportion"
+  colnames(tab.1)[3] <- "upper"
+  
+  # 返回最终数据框
+  return(tab.1)
+}
+
+
+
+
+
+
+
+
+
