@@ -62,7 +62,7 @@ for file in files:
     except Exception as e:
         print(f"读取失败 {file}: {str(e)}")
 
-adata = sc.concat(adata_dic)
+adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
 
 
 
