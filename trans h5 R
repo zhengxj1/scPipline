@@ -19,18 +19,24 @@ original_counts <- GetAssayData(scRNA_harmony, assay = "RNA", slot = "counts")
 original_metadata <- scRNA_harmony@meta.data
 new_seurat <- CreateSeuratObject(counts = original_counts, meta.data = original_metadata)
 dior::write_h5(new_seurat,file="scRNA_harmony.h5",object.type = "seurat")
+adata = diopy.input.read_h5(file = 'scRNA_harmony.h5')
+
+
+批量
+obj_names <- c("DDLPS_GSE221493", "DSRCT_GSE263521", "EWS_GSE250523", 
+               "GIST_GSE254762", "GSE212527", "LMS_GSE237628", 
+               "MPNST", "NCC_OS", "OS_GSE152048", "OS_GSE162454", 
+               "RMS_GSE174376", "RMS_GSE195709", "SYS_GSE131309", 
+               "UPS_GSE243380", "UPS_NCC")
+
+# 动态创建命名列表
+sc_list <- mget(obj_names, envir = globalenv())
 
 lapply(names(sc_list), function(name) {
   filename <- paste0(name, ".h5")
   dior::write_h5(sc_list[[name]], filename, "seurat")
   return(paste("Saved", name, "as", filename))
 })
-
-
-
-
-adata = diopy.input.read_h5(file = 'scRNA_harmony.h5')
-
 
 
 import scanpy as sc
@@ -63,11 +69,6 @@ for file in files:
         print(f"读取失败 {file}: {str(e)}")
 
 adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
-
-
-
-
-
 
 
 
