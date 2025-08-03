@@ -75,9 +75,6 @@ sc.pl.highest_expr_genes(adata, n_top=20 )
 os.makedirs("1-DataPre",exist_ok=True)
 adata.write('./1-DataPre/adata_raw.h5ad')
 
-adata=sc.read("adata.h5ad")
-
-
 def basic_qc(adata):
     # 计算线粒体基因比例
     adata.var['mt'] = adata.var_names.str.startswith('MT-')
@@ -104,12 +101,13 @@ def basic_qc(adata):
     sc.pl.scatter(adata,x='total_counts', y='n_genes_by_counts',color='orig.ident',show = False)
     plt.savefig('qc/scatterplot.pdf')
     sc.pl.highest_expr_genes(adata,n_top=20,show = False)
-    plt.savefig('qc/TOP20_most_expressed_gene.pdf'
+    plt.savefig('qc/TOP20_most_expressed_gene.pdf')
     # 过滤
     print('过滤前：',adata.shape)
     adata = adata[adata.obs.n_genes_by_counts < 7500, :]
     adata = adata[adata.obs.pct_counts_mt < 20, :]
     adata = adata[adata.obs.pct_counts_rp > 3, :]
+    adata = adata[adata.obs.pct_counts_rp < 60, :]
     adata = adata[adata.obs.pct_counts_hb < 1, :]
     print('过滤后：',adata.shape)
     # 可视化过滤后的结果
@@ -117,6 +115,13 @@ def basic_qc(adata):
     plt.savefig('qc/vlnplot1_filtered.pdf')
     sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
     plt.savefig('qc/vlnplot2_filtered.pdf')
+    return adata
+
+def preprocess_data(adata):
+    adata.layers["counts"] = adata.X.copy()
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    adata.raw = adata
     s_genes = [
     "MCM5", "PCNA", "TYMS", "FEN1", "MCM2", "MCM4", "RRM1",
     "UNG", "GINS2", "MCM6", "CDCA7", "DTL", "PRIM1", "UHRF1",
@@ -133,8 +138,12 @@ def basic_qc(adata):
     "AURKA", "PSRC1", "ANLN", "LBR", "CKAP5", "CENPE", "CTCF", "NEK2",
     "G2E3", "GAS2L3", "CBX5", "CENPA"]
     sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, g2m_genes=g2m_genes)
+    sc.pp.highly_variable_genes(adata, min_mean=0.0125, max_mean=3, min_disp=0.5)
+    adata = adata[:, adata.var.highly_variable]
+    sc.pp.regress_out(adata, [ "pct_counts_mt"])
+    sc.pp.scale(adata, max_value=10)
+    sc.tl.pca(adata, svd_solver="arpack")
     return adata
-
 
 def run_harmony(adata):
     # normalize
