@@ -49,7 +49,7 @@ adata.var_names_make_unique()
 sc.pl.highest_expr_genes(adata, n_top=20 )
 sc.pp.filter_cells(adata, min_genes=200)
 sc.pp.filter_genes(adata, min_cells=30)
-adata.raw=adata
+adata.raw=adata.copy()
 sc.pp.calculate_qc_metrics(adata, inplace=True)
 
 os.makedirs("1-DataPre",exist_ok=True)
