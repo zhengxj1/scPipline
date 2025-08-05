@@ -153,6 +153,7 @@ def run_harmony(adata):
         sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
     if not os.path.isdir('harmony'):
      os.mkdir('harmony')
+    adata.write('harmony/adata_harmony.h5ad')
     return adata
 
 def run_bbknn(adata,batch_key):
