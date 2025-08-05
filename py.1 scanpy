@@ -145,11 +145,12 @@ def preprocess_data(adata):
 
 def run_harmony(adata):
     sc.external.pp.harmony_integrate(adata,key='orig.ident')
-    sc.pp.neighbors(adata, n_neighbors=10, n_pcs=20,use_rep='X_pca_harmony')
+    adata.obsm['X_pca'] = adata.obsm['X_pca_harmony']
+    sc.pp.neighbors(adata, n_neighbors=15, n_pcs=30)
     sc.tl.umap(adata)
     # 设置不同分辨率
     for i in [ 0.1, 0.2, 0.3, 0.5,0.8,1]:
-        sc.tl.leiden(adata,resolution=i,key_added='leiden {}'.format(i))
+        sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
     if not os.path.isdir('harmony'):
      os.mkdir('harmony')
     return adata
