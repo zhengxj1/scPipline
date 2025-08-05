@@ -143,23 +143,40 @@ def preprocess_data(adata):
     sc.tl.pca(adata, svd_solver="arpack")
     return adata
 
-def run_harmony(adata):
-    sc.external.pp.harmony_integrate(adata,key='orig.ident')
-    adata.obsm['X_pca'] = adata.obsm['X_pca_harmony']
-    sc.pp.neighbors(adata, n_neighbors=15, n_pcs=30)
+def run_harmony(adata, batch_key, n_neighbors=15, n_pcs=30):
+    sc.external.pp.harmony_integrate(adata,key=batch_key)
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors,n_pcs=n_pcs,use_rep='X_pca_harmony')
     sc.tl.umap(adata)
     # 设置不同分辨率
     for i in [ 0.1, 0.2, 0.3, 0.5,0.8,1]:
         sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
-    if not os.path.isdir('harmony'):
-     os.mkdir('harmony')
-    adata.write('harmony/adata_harmony.h5ad')
+    if not os.path.isdir('intergrate'):
+     os.mkdir('intergrate')
+    adata.write('intergrate/adata_harmony.h5ad')
     return adata
 
-def run_bbknn(adata,batch_key):
-    sc.external.pp.bbknn(adata,n_pcs=30, batch_key=batch_key)
-    sc.tl.umap(adata)
-    sc.tl.leiden(adata,resolution=1)
+def run_bbknn(adata, batch_key, n_neighbors=15, n_pcs=30):
+    sc.external.pp.bbknn(
+        adata, 
+        batch_key=batch_key,
+        n_pcs=n_pcs,
+        neighbors_within_batch=n_neighbors  # 设置每个批次内的邻居数
+    )
+    # 计算UMAP
+    sc.tl.umap(adata) 
+    # 使用不同分辨率运行Leiden聚类
+    resolutions = [0.1, 0.2, 0.3, 0.5, 0.8, 1]
+    for res in resolutions:
+        sc.tl.leiden(
+            adata,
+            resolution=res,
+            flavor="igraph",
+            n_iterations=2,
+            key_added=f'leiden_{res}'  # 使用下划线保持一致性
+        )
+    if not os.path.isdir('intergrate'):
+        os.mkdir('intergrate')
+    adata.write('intergrate/adata_bbknn.h5ad')   
     return adata
 
 
