@@ -42,17 +42,18 @@ basic_qc_v5 <- function(input_sce, cols = NULL, mt = 20, rb = 50, hb = 1) {
 
   # 高表达基因分析
   input_sce.filt <- input_sce
-  C <- subset(input_sce.filt, downsample = 100)@assays$RNA@counts
-  C <- Matrix::t(Matrix::t(C) / Matrix::colSums(C)) * 100
-  most_expressed <- order(apply(C, 1, median), decreasing = T)[50:1]
-  
+  C <- LayerData(subset(input_sce.filt, downsample = 100), layer = "counts", assay = "RNA")
+  C_percent <- Matrix::t(Matrix::t(C) / Matrix::colSums(C)) * 100
+  median_expression <- apply(C_percent, 1, median)
+  top50_genes <- names(sort(median_expression, decreasing = TRUE)[1:50])
+  top50_matrix <- as.matrix(Matrix::t(C_percent[top50_genes, ]))
   # 保存到QC文件夹
   pdf(file.path(qc_dir, "TOP50_most_expressed_gene.pdf"), width = 14)
-  boxplot(as.matrix(Matrix::t(C[most_expressed, ])),
-          cex = 0.1, las = 1, 
-          xlab = "% total count per cell", 
-          col = (scales::hue_pal())(50)[50:1], 
-          horizontal = TRUE)
+  boxplot(top50_matrix,
+        cex.axis = 0.6, las = 1, 
+        col = scales::hue_pal()(50), 
+        horizontal = TRUE,
+        xlab = "% Total Count per Cell")
   dev.off()
   rm(C)
   
