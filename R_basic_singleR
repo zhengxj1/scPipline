@@ -61,9 +61,5 @@ create_output_dir <- function(path) {
     ggtitle(paste("SingleR", annotation_level, "annotation"))
   
   ggsave(umap_file, plot = p, width = 10, height = 8)
-  
-  # 移除临时列
-  seurat_obj[[cluster_col]] <- NULL
-  
   return(seurat_obj)
 }
