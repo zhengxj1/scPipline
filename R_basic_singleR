@@ -1,4 +1,4 @@
-singleR_annotation <- function(seurat_obj, annotation_level = "main", output_dir = "outputs/singleR") {
+singleR_V5 <- function(seurat_obj, annotation_level = "main", output_dir = "outputs/singleR") {
 library(SingleR)
 library(celldex)
 library(ggplot2)
@@ -33,7 +33,7 @@ create_output_dir <- function(path) {
   
   # 运行SingleR注释
   anno <- SingleR(
-    test = GetAssayData(seurat_obj, assay = "RNA", slot = "data"),
+    test = LayerData(seurat_obj, assay = "RNA", slot = "data"),
     ref = list(BP = bpe.se, HPCA = hpca.se),
     labels = ref_labels,
     clusters = seurat_obj[[cluster_col, drop = TRUE]]
