@@ -1,0 +1,69 @@
+singleR_annotation <- function(seurat_obj, annotation_level = "main", output_dir = "outputs/singleR") {
+library(SingleR)
+library(celldex)
+library(ggplot2)
+create_output_dir <- function(path) {
+  if (!dir.exists(path)) {
+    dir.create(path, recursive = TRUE, showWarnings = FALSE)
+    message("创建目录: ", path)
+  }
+}
+  create_output_dir(output_dir)
+  
+  # 设置参考数据集
+  hpca.se <- HumanPrimaryCellAtlasData()
+  bpe.se <- BlueprintEncodeData()
+  
+  # 设置注释级别参数
+  if (annotation_level == "main") {
+    ref_labels <- list(bpe.se$label.main, hpca.se$label.main)
+    result_column <- "singleR_label.main"
+    plot_prefix <- "main"
+  } else if (annotation_level == "fine") {
+    ref_labels <- list(bpe.se$label.fine, hpca.se$label.fine)
+    result_column <- "singleR_label.fine"
+    plot_prefix <- "fine"
+  } else {
+    stop("无效的注释级别，请选择 'main' 或 'fine'")
+  }
+  
+  # 创建临时聚类ID列
+  cluster_col <- paste0("SingleR_", annotation_level)
+  seurat_obj[[cluster_col]] <- Idents(seurat_obj)
+  
+  # 运行SingleR注释
+  anno <- SingleR(
+    test = GetAssayData(seurat_obj, assay = "RNA", slot = "data"),
+    ref = list(BP = bpe.se, HPCA = hpca.se),
+    labels = ref_labels,
+    clusters = seurat_obj[[cluster_col, drop = TRUE]]
+  )
+  
+  # 保存注释热图
+  heatmap_file <- file.path(output_dir, paste0("singleR_heatmap_", plot_prefix, ".pdf"))
+  pdf(heatmap_file, width = 10, height = 8)
+  print(plotScoreHeatmap(anno, clusters = anno@rownames, show_colnames = TRUE))
+  dev.off()
+  
+  # 添加注释结果到元数据
+  seurat_obj[[result_column]] <- anno$labels[match(
+    seurat_obj[[cluster_col, drop = TRUE]], 
+    rownames(anno)
+  )]
+  
+  # 保存UMAP图
+  umap_file <- file.path(output_dir, paste0("singleR_umap_", plot_prefix, ".pdf"))
+  p <- DimPlot(seurat_obj, 
+               reduction = 'umap', 
+               group.by = result_column, 
+               label = TRUE, 
+               repel = TRUE) +
+    ggtitle(paste("SingleR", annotation_level, "annotation"))
+  
+  ggsave(umap_file, plot = p, width = 10, height = 8)
+  
+  # 移除临时列
+  seurat_obj[[cluster_col]] <- NULL
+  
+  return(seurat_obj)
+}
