@@ -22,15 +22,9 @@ singleR_V5 <- function(seurat_obj,annotation_level = "main", output_dir = "outpu
   hpca_main_labels <- unique(hpca.se$label.main)
   hpca_fine_labels <- unique(hpca.se$label.fine)
   
-  writeLines(hpca_main_labels, file.path(ref_info_dir, "HPCA_label_main.txt"))
-  writeLines(hpca_fine_labels, file.path(ref_info_dir, "HPCA_label_fine.txt"))
-  
   # 保存BlueprintEncode标签信息
   bpe_main_labels <- unique(bpe.se$label.main)
   bpe_fine_labels <- unique(bpe.se$label.fine)
-  
-  writeLines(bpe_main_labels, file.path(ref_info_dir, "BP_label_main.txt"))
-  writeLines(bpe_fine_labels, file.path(ref_info_dir, "BP_label_fine.txt"))
   
   # 设置注释级别参数
   if (annotation_level == "main") {
@@ -50,20 +44,32 @@ singleR_V5 <- function(seurat_obj,annotation_level = "main", output_dir = "outpu
   }
   
   # 创建临时聚类ID列
-  cluster_col <- paste0("SingleR_", annotation_level)
+  if (annotation_level == "main") {
+    ref_labels_hpca <- hpca.se$label.main
+    ref_labels_bpe <- bpe.se$label.main
+    result_column_hpca <- "singleR_label_HPCA_main"
+    result_column_bpe <- "singleR_label_BP_main"
+    plot_prefix <- "main"
+  } else if (annotation_level == "fine") {
+    ref_labels_hpca <- hpca.se$label.fine
+    ref_labels_bpe <- bpe.se$label.fine
+    result_column_hpca <- "singleR_label_HPCA_fine"
+    result_column_bpe <- "singleR_label_BP_fine"
+    plot_prefix <- "fine"
+  } else {
+    stop("无效的注释级别，请选择 'main' 或 'fine'")
+  }
   seurat_obj[[cluster_col]] <- Idents(seurat_obj)
   
   # 获取数据
   test_data <- LayerData(seurat_obj, assay = "RNA", layer = "data")
-  clusters <- seurat_obj[[cluster_col, drop = TRUE]]
   
   # 运行SingleR注释 - BlueprintEncode
   message("使用BlueprintEncode进行", annotation_level, "级别注释...")
   anno_bpe <- SingleR(
     test = test_data,
     ref = bpe.se,
-    labels = ref_labels_bpe,
-    clusters = clusters
+    labels = ref_labels_bpe
   )
   
   # 运行SingleR注释 - HumanPrimaryCellAtlas
@@ -71,30 +77,30 @@ singleR_V5 <- function(seurat_obj,annotation_level = "main", output_dir = "outpu
   anno_hpca <- SingleR(
     test = test_data,
     ref = hpca.se,
-    labels = ref_labels_hpca,
-    clusters = clusters
+    labels = ref_labels_hpca
   )
-  
   # 保存注释热图
   heatmap_file_bpe <- file.path(output_dir, paste0("singleR_heatmap_BP_", plot_prefix, ".pdf"))
   pdf(heatmap_file_bpe, width = 10, height = 8)
-  print(plotScoreHeatmap(anno_bpe, clusters = anno_bpe@rownames, show_colnames = TRUE))
+  plotDeltaDistribution(anno_bpe, ncol = 4, dots.on.top = FALSE)
+  plotScoreHeatmap(anno_bpe, show_colnames = TRUE)
   dev.off()
   
   heatmap_file_hpca <- file.path(output_dir, paste0("singleR_heatmap_HPCA_", plot_prefix, ".pdf"))
   pdf(heatmap_file_hpca, width = 10, height = 8)
-  print(plotScoreHeatmap(anno_hpca, clusters = anno_hpca@rownames, show_colnames = TRUE))
+  plotDeltaDistribution(anno_hpca , ncol = 4, dots.on.top = FALSE)
+  plotScoreHeatmap(anno_hpca , show_colnames = TRUE)
   dev.off()
-  
+
   # 添加注释结果到元数据
-  seurat_obj[[result_column_bpe]] <- anno_bpe$labels[match(clusters, rownames(anno_bpe))]
-  seurat_obj[[result_column_hpca]] <- anno_hpca$labels[match(clusters, rownames(anno_hpca))]
+  seurat_obj <- AddMetaData(seurat_obj,anno_bpe$labels, col.name =paste0("singleR_BP_",annotation_level)) 
+  seurat_obj <- AddMetaData(seurat_obj,anno_hpca$labels, col.name =paste0("singleR_HPCA_",annotation_level )) 
   
   # 保存UMAP图
   umap_file_bpe <- file.path(output_dir, paste0("singleR_umap_BP_", plot_prefix, ".pdf"))
   p_bpe <- DimPlot(seurat_obj, 
                   reduction = 'umap', 
-                  group.by = result_column_bpe, 
+                  group.by = paste0("singleR_BP_",annotation_level), 
                   label = TRUE, 
                   repel = TRUE) +
     ggtitle(paste("BlueprintEncode", annotation_level, "annotation"))
@@ -103,15 +109,12 @@ singleR_V5 <- function(seurat_obj,annotation_level = "main", output_dir = "outpu
   umap_file_hpca <- file.path(output_dir, paste0("singleR_umap_HPCA_", plot_prefix, ".pdf"))
   p_hpca <- DimPlot(seurat_obj, 
                     reduction = 'umap', 
-                    group.by = result_column_hpca, 
+                    group.by = paste0("singleR_HPCA_",annotation_level ), 
                     label = TRUE, 
                     repel = TRUE) +
     ggtitle(paste("HumanPrimaryCellAtlas", annotation_level, "annotation"))
   ggsave(umap_file_hpca, plot = p_hpca, width = 10, height = 8)
-  
-  # 移除临时列
-  seurat_obj[[cluster_col]] <- NULL
-  
+   
   # 返回参考标签信息
   ref_labels <- list(
     HPCA_main = hpca_main_labels,
@@ -121,5 +124,165 @@ singleR_V5 <- function(seurat_obj,annotation_level = "main", output_dir = "outpu
   )
   
   message("注释完成! 参考标签信息已保存至: ", ref_info_dir)
-  return(list(seurat_obj = seurat_obj, ref_labels = ref_labels))
+  return(seurat_obj)
+}
+帮我完善这个函数，最后帮我把ref_labels存为4个csv
+我们注意到函数中已经计算了ref_labels，但是还没有保存为csv文件。我们将添加代码将这四个标签列表保存为CSV文件。
+ 另外，我们观察到函数中有重复的代码块（设置注释级别参数的部分出现了两次），需要合并。
+ 同时，我们注意到在创建临时聚类ID列时，使用了变量`cluster_col`，但该变量在函数中并未定义。根据上下文，这个步骤可能是为了确保seurat_obj有一个聚类列用于后续分析？但在SingleR注释中，我们实际上并没有使用这个聚类列，而是对每个细胞进行注释。所以这个步骤可能是多余的，或者我们需要明确它的用途。
+ 修改计划：
+ 1. 合并重复的注释级别设置代码块。
+ 2. 移除不必要的临时聚类ID列创建（除非后面用到了，但在这个函数中并没有用到这个列，所以可以删除）。
+ 3. 将四个参考标签列表（HPCA_main, HPCA_fine, BP_main, BP_fine）保存为CSV文件到ref_info_dir目录。
+ 此外，我们还需要注意：
+ - 函数中使用了hpca.se和bpe.se，这两个对象应该是从celldex包中获取的。但是函数内并没有加载这两个数据集。我们需要在函数内部获取这两个参考数据集。
+ 因此，我们还需要：
+ 4. 在函数内部获取参考数据集：hpca.se和bpe.se。
+ 由于celldex数据集较大，我们可以在函数开始时下载或加载它们。注意，这些数据集只需要加载一次。
+ 另外，我们观察到在函数中，我们使用LayerData(seurat_obj, assay = "RNA", layer = "data")来获取数据。这要求Seurat对象有"data"层。在Seurat v5中，这是常见的，但为了确保兼容性，我们可以检查一下。
+ 5. 在保存参考标签信息为CSV时，我们将每个标签列表转换为数据框（每个标签占一行），并保存。
+ 修改后的步骤：
+ - 在函数开头，加载参考数据集（hpca.se和bpe.se）。
+ - 合并设置注释级别的重复代码。
+ - 删除创建临时聚类ID列的代码（因为后面没有用到，而且cluster_col未定义）。
+ - 在保存参考标签信息的部分，将四个标签列表分别保存为四个CSV文件。
+ 具体代码调整如下：
+以下是完善后的函数代码，主要改进包括：
+
+修复了参考数据集加载问题（使用celldex正式接口）
+
+合并了重复的注释级别设置代码
+
+添加了参考标签的CSV保存功能
+
+优化了目录创建逻辑
+
+修复了元数据添加的列名问题
+
+添加了必要的错误处理
+
+r
+singleR_V5 <- function(seurat_obj, annotation_level = "main", output_dir = "outputs/singleR") {
+  library(SingleR)
+  library(celldex)
+  library(Seurat)
+  library(ggplot2)
+  
+  # 内部函数：安全创建目录
+  create_output_dir <- function(path) {
+    if (!dir.exists(path)) {
+      dir.create(path, recursive = TRUE, showWarnings = FALSE)
+      message("创建目录: ", path)
+    }
+  }
+  
+  # 创建主输出目录
+  create_output_dir(output_dir)
+  
+  # 加载参考数据集 (使用celldex正式接口)
+  message("加载参考数据集...")
+  hpca.se <- celldex::HumanPrimaryCellAtlasData()
+  bpe.se <- celldex::BlueprintEncodeData()
+  
+  # 创建参考标签保存目录
+  ref_info_dir <- file.path(output_dir, "reference_labels")
+  create_output_dir(ref_info_dir)
+  
+  # 保存参考数据集的标签信息
+  message("保存参考数据集标签信息...")
+  write.csv(data.frame(Label = unique(hpca.se$label.main)), 
+            file.path(ref_info_dir, "HPCA_main_labels.csv"), row.names = FALSE)
+  write.csv(data.frame(Label = unique(hpca.se$label.fine)), 
+            file.path(ref_info_dir, "HPCA_fine_labels.csv"), row.names = FALSE)
+  write.csv(data.frame(Label = unique(bpe.se$label.main)), 
+            file.path(ref_info_dir, "BP_main_labels.csv"), row.names = FALSE)
+  write.csv(data.frame(Label = unique(bpe.se$label.fine)), 
+            file.path(ref_info_dir, "BP_fine_labels.csv"), row.names = FALSE)
+  
+  # 设置注释级别参数
+  if (annotation_level == "main") {
+    ref_labels_hpca <- hpca.se$label.main
+    ref_labels_bpe <- bpe.se$label.main
+    result_column_bpe <- "singleR_BP_main"
+    result_column_hpca <- "singleR_HPCA_main"
+    plot_prefix <- "main"
+  } else if (annotation_level == "fine") {
+    ref_labels_hpca <- hpca.se$label.fine
+    ref_labels_bpe <- bpe.se$label.fine
+    result_column_bpe <- "singleR_BP_fine"
+    result_column_hpca <- "singleR_HPCA_fine"
+    plot_prefix <- "fine"
+  } else {
+    stop("无效的注释级别，请选择 'main' 或 'fine'")
+  }
+  
+  # 获取数据 (兼容Seurat v5)
+  test_data <- GetAssayData(seurat_obj, assay = "RNA", layer = "data")
+  
+  # 运行SingleR注释 - BlueprintEncode
+  message("\n使用BlueprintEncode进行", annotation_level, "级别注释...")
+  anno_bpe <- SingleR(
+    test = test_data,
+    ref = bpe.se,
+    labels = ref_labels_bpe
+  )
+  
+  # 运行SingleR注释 - HumanPrimaryCellAtlas
+  message("使用HumanPrimaryCellAtlas进行", annotation_level, "级别注释...")
+  anno_hpca <- SingleR(
+    test = test_data,
+    ref = hpca.se,
+    labels = ref_labels_hpca
+  )
+  
+  # 保存注释热图
+  heatmap_file_bpe <- file.path(output_dir, paste0("singleR_heatmap_BP_", plot_prefix, ".pdf"))
+  pdf(heatmap_file_bpe, width = 12, height = 10)
+  print(plotDeltaDistribution(anno_bpe, ncol = 4, dots.on.top = FALSE))
+  print(plotScoreHeatmap(anno_bpe, show_colnames = FALSE))
+  dev.off()
+  
+  heatmap_file_hpca <- file.path(output_dir, paste0("singleR_heatmap_HPCA_", plot_prefix, ".pdf"))
+  pdf(heatmap_file_hpca, width = 12, height = 10)
+  print(plotDeltaDistribution(anno_hpca, ncol = 4, dots.on.top = FALSE))
+  print(plotScoreHeatmap(anno_hpca, show_colnames = FALSE))
+  dev.off()
+  
+  # 添加注释结果到元数据
+  seurat_obj[[result_column_bpe]] <- anno_bpe$labels
+  seurat_obj[[result_column_hpca]] <- anno_hpca$labels
+  
+  # 保存UMAP图
+  umap_theme <- theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 16))
+  
+  umap_file_bpe <- file.path(output_dir, paste0("singleR_umap_BP_", plot_prefix, ".pdf"))
+  p_bpe <- DimPlot(seurat_obj, 
+                  reduction = 'umap', 
+                  group.by = result_column_bpe, 
+                  label = TRUE, 
+                  repel = TRUE) +
+    ggtitle(paste("BlueprintEncode", annotation_level, "annotation")) +
+    umap_theme
+  ggsave(umap_file_bpe, plot = p_bpe, width = 12, height = 9)
+  
+  umap_file_hpca <- file.path(output_dir, paste0("singleR_umap_HPCA_", plot_prefix, ".pdf"))
+  p_hpca <- DimPlot(seurat_obj, 
+                   reduction = 'umap', 
+                   group.by = result_column_hpca, 
+                   label = TRUE, 
+                   repel = TRUE) +
+    ggtitle(paste("HumanPrimaryCellAtlas", annotation_level, "annotation")) +
+    umap_theme
+  ggsave(umap_file_hpca, plot = p_hpca, width = 12, height = 9)
+  
+  # 保存注释结果到CSV
+  message("\n保存详细注释结果...")
+  write.csv(anno_bpe$results, file.path(output_dir, paste0("BP_", plot_prefix, "_detailed_results.csv")))
+  write.csv(anno_hpca$results, file.path(output_dir, paste0("HPCA_", plot_prefix, "_detailed_results.csv")))
+  
+  message("\n===== 注释完成! =====")
+  message("参考标签信息已保存至: ", ref_info_dir)
+  message("结果文件保存至: ", output_dir)
+  
+  return(seurat_obj)
 }
