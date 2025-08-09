@@ -11,8 +11,8 @@ create_output_dir <- function(path) {
   create_output_dir(output_dir)
   
   # 设置参考数据集
-  hpca.se <- HumanPrimaryCellAtlasData()
-  bpe.se <- BlueprintEncodeData()
+  hpca.se <- celldex:: HumanPrimaryCellAtlasData()
+  bpe.se <- celldex::BlueprintEncodeData()
   
   # 设置注释级别参数
   if (annotation_level == "main") {
