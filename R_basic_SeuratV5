@@ -23,6 +23,8 @@ scdata=scdata %>% NormalizeData() %>%
 scdata=JoinLayers(scdata)
 scdata=cell_cycle(scdata)
 
+  hpca.se <-celldex::HumanPrimaryCellAtlasData()
+  bpe.se <- celldex::BlueprintEncodeData()
 scdata=singleR_V5(scdata,annotation_level = 'main')
 
 
