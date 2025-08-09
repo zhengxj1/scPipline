@@ -1,0 +1,47 @@
+obj=sce.all
+scdata=basic_qc_v5(obj, mt = 25, rb = 50, hb = 1)
+
+scdata=scdata %>% NormalizeData() %>%
+    FindVariableFeatures()%>%
+    ScaleData(features = rownames(.)) %>%  
+    RunPCA(features = VariableFeatures(.))  %>%
+    IntegrateLayers(HarmonyIntegration)%>%
+    FindNeighbors(reduction = 'harmony', dims = 1:15)%>%
+    RunUMAP(reduction = "harmony", dims = 1:15)%>%
+    RunTSNE(reduction = "harmony", dims = 1:15)
+
+  seq <- c(seq(0.1, 1, by = 0.1))
+  for(res in seq){
+    scdata=scdata%>%FindClusters(resolution = res)
+  }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
