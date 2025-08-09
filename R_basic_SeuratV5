@@ -1,6 +1,11 @@
 obj=sce.all
 scdata=basic_qc_v5(obj, mt = 25, rb = 50, hb = 1)
 
+JoinLayers和split命令，分别对应的是合并和分割layers，本质为多样本一个大矩阵和多样本多个独立矩阵。
+如果要使用scDblFinder去除双胞，需要单个样本进行双胞检测，如果之前已经merge为一个单一seurat对象，则可以使用SplitObject分割得到单个样本的seurat对象list。再进行scDblFinder双胞检测。
+双胞检测完成后，再根据实际情况，使用merge及JoinLayers合并
+使用IntegrateLayers进行多样本去批次效应时，需要先将layers分割，然后在进行去批次效应，去批次效应之后，再使用JoinLayers将多样本合并为一个大矩阵。
+
 scdata=scdata %>% NormalizeData() %>%
     FindVariableFeatures()%>%
     ScaleData(features = rownames(.)) %>%  
@@ -18,7 +23,7 @@ scdata=scdata %>% NormalizeData() %>%
 scdata=JoinLayers(scdata)
 scdata=cell_cycle(scdata)
 
-
+scdata=singleR_V5(scdata,annotation_level = 'main')
 
 
 
