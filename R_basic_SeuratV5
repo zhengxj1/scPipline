@@ -15,6 +15,12 @@ scdata=scdata %>% NormalizeData() %>%
     scdata=scdata%>%FindClusters(resolution = res)
   }
 
+scdata=JoinLayers(scdata)
+scdata=cell_cycle(scdata)
+
+
+
+
 
 
 
