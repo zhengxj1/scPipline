@@ -1,4 +1,4 @@
-basic_qc <- function(input_sce, cols = NULL, mt = 20, rb = 50, hb = 1) {
+basic_qc_v5 <- function(input_sce, cols = NULL, mt = 20, rb = 50, hb = 1) {
   # 创建QC文件夹（如果不存在）
   qc_dir <- "qc"
   if (!dir.exists(qc_dir)) {
