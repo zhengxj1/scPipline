@@ -29,6 +29,28 @@ scdata=singleR_V5(scdata,annotation_level = 'main')
 
 
 
+######细分亚群####
+subdata[["RNA"]]=split(subdata[['RNA']],f=subdata$orig.ident)
+
+subdata=subdata %>% NormalizeData() %>%
+    FindVariableFeatures()%>%
+    ScaleData(features = rownames(.)) %>%  
+    RunPCA(features = VariableFeatures(.))  %>%
+    FindNeighbors()%>%
+    RunUMAP()
+subdata=subdata %>% NormalizeData() %>%
+    FindVariableFeatures()%>%
+    ScaleData(features = rownames(.)) %>%  
+    RunPCA(features = VariableFeatures(.))  %>%
+    IntegrateLayers(HarmonyIntegration)%>%
+    FindNeighbors(reduction = 'harmony', dims = 1:15)%>%
+    RunUMAP(reduction = "harmony", dims = 1:15)%>%
+    RunTSNE(reduction = "harmony", dims = 1:15)
+
+
+
+
+
 
 
 
