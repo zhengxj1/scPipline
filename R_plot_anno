@@ -1,0 +1,202 @@
+plot_initial=function(
+        seurat_obj, 
+        features, 
+        output_dir = "outputs/step1",
+        dot_cols = c("blue", "#E64B35FF"),
+        heatmap_genes = NULL,
+        feature_genes = NULL,
+        group.by = NULL,
+        angle = 50,
+        reduction = "umap",
+        pt.size = 0.5,
+        ncol = NULL
+) {
+    # 加载必要包
+    library(Seurat)
+    library(ggplot2)
+    library(patchwork)  # 用于组合图形
+    
+    # 创建输出目录
+    if (!dir.exists(output_dir)) {
+        dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+        message("创建目录: ", output_dir)
+    }
+    
+    # 设置绘图主题
+    plot_theme <- theme(
+        axis.text = element_text(angle = angle, vjust = 1, hjust = 1),
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        legend.position = "right"
+    )
+    
+    # 结果存储列表
+    plot_list <- list()
+    
+    # 1. DotPlot
+    message("绘制DotPlot...")
+    dot_plot <- DotPlot(
+        seurat_obj,
+        features = unique(features),
+        cols = dot_cols,
+        group.by = group.by
+    ) + 
+        ggtitle("基因表达点图") +
+        plot_theme
+    
+    ggsave(
+        filename = file.path(output_dir, "Dotplot.pdf"),
+        plot = dot_plot,
+        width = max(8, length(features) * 0.3),
+        height = 8
+    )
+    plot_list$dot <- dot_plot
+    
+    # 2. Heatmap (如果提供了差异基因)
+    if (!is.null(heatmap_genes)) {
+        message("绘制Heatmap...")
+        
+        # 检查输入类型并提取基因名
+        if (is.data.frame(heatmap_genes)) {
+            if ("gene" %in% colnames(heatmap_genes)) {
+                heatmap_features <- heatmap_genes$gene
+            } else if ("feature" %in% colnames(heatmap_genes)) {
+                heatmap_features <- heatmap_genes$feature
+            } else {
+                heatmap_features <- rownames(heatmap_genes)
+            }
+        } else {
+            heatmap_features <- heatmap_genes
+        }
+        
+        # 限制基因数量以避免过大热图
+        if (length(heatmap_features) > 50) {
+            message("注意: 热图基因数量超过50，仅取前50个")
+            heatmap_features <- head(heatmap_features, 50)
+        }
+        
+        heatmap_plot <- DoHeatmap(
+            seurat_obj,
+            features = heatmap_features,
+            group.by = group.by,
+            size = 3
+        ) +
+            ggtitle("基因表达热图") +
+            plot_theme
+        
+        ggsave(
+            filename = file.path(output_dir, "Heatmap.pdf"),
+            plot = heatmap_plot,
+            width = 12,
+            height = max(6, length(heatmap_features) * 0.3)
+        )
+        plot_list$heatmap <- heatmap_plot
+    }
+    
+    # 3. DimPlot
+    message("绘制UMAP图...")
+    dim_plot <- DimPlot(
+        seurat_obj,
+        reduction = reduction,
+        group.by = group.by,
+        label = TRUE,
+        repel = TRUE,
+        pt.size = pt.size
+    ) +
+        ggtitle("细胞聚类图") +
+        theme_minimal()
+    
+    ggsave(
+        filename = file.path(output_dir, "Dimplot.pdf"),
+        plot = dim_plot,
+        width = 10,
+        height = 8
+    )
+    plot_list$dim <- dim_plot
+    
+    # 4. FeaturePlot (如果提供了特征基因)
+    if (!is.null(feature_genes)) {
+        message("绘制FeaturePlot...")
+        feature_genes <- unique(feature_genes)
+        
+        # 自动确定列数
+        if (is.null(ncol)) {
+            ncol <- ifelse(length(feature_genes) > 6, 3, 
+                           ifelse(length(feature_genes) > 3, 2, 1))
+        }
+        
+        # 创建组合特征图
+        feature_plot <- FeaturePlot(
+            seurat_obj,
+            features = feature_genes,
+            reduction = reduction,
+            pt.size = pt.size,
+            ncol = ncol,
+            combine = FALSE  # 返回单独图形列表
+        )
+        
+        # 添加标题并组合
+        feature_plot <- lapply(seq_along(feature_plot), function(i) {
+            feature_plot[[i]] + 
+                ggtitle(feature_genes[i]) +
+                theme(plot.title = element_text(face = "bold", size = 12))
+        })
+        
+        # 使用patchwork组合图形
+        combined_plot <- wrap_plots(feature_plot, ncol = ncol)
+        
+        # 保存组合图
+        ggsave(
+            filename = file.path(output_dir, "Featureplot_combined.pdf"),
+            plot = combined_plot,
+            width = min(20, 5 * ncol),
+            height = min(15, 5 * ceiling(length(feature_genes)/ncol))
+        )
+        plot_list$feature_combined <- combined_plot
+        
+        # 单独保存每个特征图
+        for (i in seq_along(feature_genes)) {
+            gene <- feature_genes[i]
+            single_plot <- feature_plot[[i]]
+            
+            ggsave(
+                filename = file.path(output_dir, paste0("Featureplot_", gene, ".pdf")),
+                plot = single_plot,
+                width = 6,
+                height = 5
+            )
+        }
+        
+        # 保存组合图RDS以便后续修改
+        saveRDS(feature_plot, file.path(output_dir, "Featureplot_components.rds"))
+    }
+    
+    # 5. 保存所有图形组合
+    message("生成综合报告...")
+    combined_report <- wrap_plots(plot_list, ncol = 1) + 
+        plot_annotation(title = "单细胞分析初步观察", theme = theme(plot.title = element_text(hjust = 0.5, size = 16)))
+    
+    ggsave(
+        filename = file.path(output_dir, "Combined_report.pdf"),
+        plot = combined_report,
+        width = 12,
+        height = 8 + 2 * length(plot_list)
+    )
+    
+    message("所有图表已保存至: ", output_dir)
+    return(plot_list)
+}
+
+pdf('outputs/step1/balloonplot.pdf')
+gplots::balloonplot(table(scdata$singleR_HPCA_main,scdata$RNA_snn_res.0.5))
+dev.off()
+
+
+
+
+
+
+
+
+
+
+
