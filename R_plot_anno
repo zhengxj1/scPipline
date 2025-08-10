@@ -190,8 +190,8 @@ pdf('outputs/step1/balloonplot.pdf')
 gplots::balloonplot(table(scdata$singleR_HPCA_main,scdata$RNA_snn_res.0.5))
 dev.off()
 
-
-
+tab=celltype_celltype_table(scdata,"RNA_snn_res.0.5","singleR_HPCA_main")
+write.csv(tab, "outputs/step1/celltype_counts.csv", row.names = FALSE)
 
 
 
