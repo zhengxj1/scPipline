@@ -24,7 +24,7 @@ plot_scRNA_analysis <- function(scRNA_obj,
            width = 10, height = 0.625*length(unique(features)))
     
     # 4. 绘制降维图 (DimPlot)
-    dim_plot <- DimPlot(scRNA_obj, reduction = "umap")
+    dim_plot <- DimPlot(scRNA_obj, reduction = "umap",label=T)
     ggsave(filename = file.path(output_dir, "Dimplot.pdf"),
            plot = dim_plot,
            width = 8, height = 6)
