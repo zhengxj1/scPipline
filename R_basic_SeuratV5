@@ -12,10 +12,9 @@ scdata=scdata %>% NormalizeData() %>%
     FindVariableFeatures()%>%
     ScaleData() %>%  
     RunPCA()  %>%
-    IntegrateLayers(HarmonyIntegration)
-scdata[["RNA"]]=JoinLayers(scdata[["RNA"]])
-
-scdata=scdata %>%FindNeighbors(reduction = 'harmony', dims = 1:15)%>%
+    IntegrateLayers(HarmonyIntegration) %>%
+    JoinLayers()%>%
+    FindNeighbors(reduction = 'harmony', dims = 1:15)%>%
     RunUMAP(reduction = "harmony", dims = 1:15)
 seq <- c(seq(0.1, 1, by = 0.1))
 for(res in seq){
