@@ -32,7 +32,7 @@ sce.all=merge(x=sceList[[1]],
               y=sceList[-1])
 }
 
-
+scdata=read_merge()
 sce.all$dataset='DDLPS GSE221493'
 sce.all$sarcoma_type='DDLPS'
 qsave(sce.all,file='DDLPS.qs')
