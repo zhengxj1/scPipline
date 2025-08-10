@@ -14,7 +14,7 @@ plot_scRNA_analysis <- function(scRNA_obj,
     ggsave(filename = file.path(output_dir, "Dotplot.pdf"),
            plot = dot_plot,
            width = 8, height = 6)
-    pdf(paste0(output_dir, 'Heatmap.pdf'))
+    pdf(paste0(output_dir, '/Heatmap.pdf'))
     print(DoHeatmap(scRNA_obj, features = dot_features) +
         theme(axis.text = element_text(angle = angle, vjust = 1, hjust = 1)))
     dev.off()
