@@ -1,0 +1,52 @@
+celltype_celltype_table <- function(adata, celltype1, celltype2) {
+  #' 创建细胞类型交叉统计表
+  #'
+  #' @param adata 包含细胞元数据的 Seurat 对象或数据框
+  #' @param celltype1 作为行分组的主要细胞类型列名
+  #' @param celltype2 作为列分组的次要细胞类型列名
+  #' @return 包含交叉统计的数据框
+  
+  # 提取元数据（兼容 Seurat 对象和普通数据框）
+  if (inherits(adata, "Seurat")) {
+    metadata <- adata@meta.data
+  } else {
+    metadata <- adata
+  }
+  
+  # 验证列是否存在
+  if (!celltype1 %in% colnames(metadata)) {
+    stop(paste("Column", celltype1, "not found in metadata"))
+  }
+  if (!celltype2 %in% colnames(metadata)) {
+    stop(paste("Column", celltype2, "not found in metadata"))
+  }
+  total_counts <- table(metadata[[celltype1]])
+  table_df <- data.frame(
+    "Total Cells" = as.numeric(total_counts),
+    row.names = names(total_counts),
+    check.names = FALSE
+  )
+  cross_counts <- as.data.frame.matrix(
+    table(metadata[[celltype1]], metadata[[celltype2]])
+  )
+  result_df <- cbind(table_df, cross_counts)
+  result_df <- data.frame(
+    `Cell Type` = rownames(result_df), 
+    result_df,
+    row.names = NULL,
+    check.names = FALSE
+  )
+  colnames(result_df)[1] <- celltype1
+  return(result_df)
+}
+
+
+
+
+
+
+
+
+
+
+
