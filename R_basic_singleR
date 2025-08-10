@@ -14,8 +14,10 @@ singleR_V5 <- function(seurat_obj, annotation_level = "main", output_dir = "outp
   
   # 加载参考数据集 (使用celldex正式接口)
   message("加载参考数据集...")
-  hpca.se <- celldex::HumanPrimaryCellAtlasData()
-  bpe.se <- celldex::BlueprintEncodeData()
+  bpe.se <- load("D:/B R code/packages/singleR/bpe.rda")   
+  hpca.se <- load("D:/B R code/packages/singleR/hpca.se.rda")
+  #hpca.se <- celldex::HumanPrimaryCellAtlasData()
+ # bpe.se <- celldex::BlueprintEncodeData()
   
   # 创建参考标签保存目录
   ref_info_dir <- file.path(output_dir, "reference_labels")
