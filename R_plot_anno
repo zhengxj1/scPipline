@@ -43,12 +43,15 @@ dev.off()
 
 tab=celltype_celltype_table(scdata,"RNA_snn_res.0.5","singleR_HPCA_main")
 write.csv(tab, "outputs/step1/celltype_counts.csv", row.names = FALSE)
+tab_BP=celltype_celltype_table(scdata,"RNA_snn_res.0.5","singleR_BP_main")
+write.csv(tab_BP, "outputs/step1/celltype_BP.csv", row.names = FALSE)
 
 allmarkers=FindAllMarkers(scdata,only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
 top10 <- allmarkers%>% group_by(cluster) %>% top_n(n = 10, wt = avg_log2FC)
 write.csv(tab, "outputs/step1/top10.csv", row.names = FALSE)
 
-
+library(clustree)
+clustree(scRNA_harmony, prefix = 'RNA_snn_res.') + coord_flip()
 
 
 
