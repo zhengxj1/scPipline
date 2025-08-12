@@ -19,6 +19,7 @@ save(cnv, file = "cnv.rda")
 setwd("/home/jw/zxjbisoft/data/copykat")
 table(rownames(cnv$CNAmat))
 a = cnv$prediction$copykat.pred
+malignant <- read.delim("HCC_copykat_prediction.txt", row.names = 1)
 table(a)
 SeuratObject$CopyKAT = a
 SeuratObject$celltype=Idents(SeuratObject)
