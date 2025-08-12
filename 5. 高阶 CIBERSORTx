@@ -3,23 +3,36 @@
 library(Seurat)
 library(data.table)
 library(tidyverse)
-CIBERSORTx=function(seuratObj){
-  #从Seurat对象中制作单细胞表达矩阵（行为基因，列为细胞）
+CIBERSORTx <- function(seuratObj, 
+                       group.by = "celltypes", 
+                       downsample = 2000, 
+                       assay = "RNA", 
+                       slot = "counts",
+                       filename = "CibersortX_scRNAassay.txt") {
+  # 设置随机种子保证可重复性
   set.seed(123456)
-  Idents(seuratObj)=seuratObj$celltypes
-  seuratObj=subset(seuratObj, downsample = 400)
-  print(dim(seuratObj))
-  exp_matrix = seuratObj@assays$RNA@counts#表达矩阵
-  metadata = seuratObj@meta.data#metadata
-  identical(row.names(seuratObj@meta.data),colnames(exp_matrix))#TRUE
-  exp_matrix = exp_matrix %>% as.data.frame() %>% 
+  if (!group.by %in% colnames(seuratObj@meta.data)) {
+    stop(paste("Metadata column", group.by, "not found in Seurat object"))
+  }
+  Idents(seuratObj) <- seuratObj@meta.data[[group.by]]
+  if (!is.null(downsample)) {
+    seuratObj <- subset(seuratObj, downsample = downsample)
+  }
+  print(paste("Processed dimensions:", dim(seuratObj)[1], "genes,", dim(seuratObj)[2], "cells"))
+  exp_matrix <- GetAssayData(seuratObj, assay = assay, layer= slot)
+  
+  # 转换为数据框并添加基因名列
+  exp_df <- as.data.frame(as.matrix(exp_matrix))
+  exp_df <- exp_df %>% 
     rownames_to_column(var = "GeneSymbol") %>%
-    dplyr::select(GeneSymbol,everything())
-  exp_matrix[1:3,1:12]
-  colnames(exp_matrix)[-1] = as.character(seuratObj$celltypes)
-  fwrite(exp_matrix, "./Step1.CibersortX_scRNAassay_secondtype.txt",sep = "\t",row.names =F)
+    dplyr::select(GeneSymbol, everything())
+  
+  # 将列名替换为细胞类型标签
+  cell_types <- as.character(seuratObj@meta.data[[group.by]])
+  colnames(exp_df)[-1] <- cell_types
+  fwrite(exp_df, file = filename, sep = "\t", row.names = FALSE, quote = FALSE)
 }
-CIBERSORTx(scRNA_harmony)
+CIBERSORTx(scdata)
 
 ####boxplot####
 dir.create("Cibersortx")
