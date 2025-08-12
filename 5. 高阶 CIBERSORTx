@@ -19,7 +19,16 @@ CIBERSORTx <- function(seuratObj,
     seuratObj <- subset(seuratObj, downsample = downsample)
   }
   print(paste("Processed dimensions:", dim(seuratObj)[1], "genes,", dim(seuratObj)[2], "cells"))
-  exp_matrix <- GetAssayData(seuratObj, assay = assay, layer= slot)
+  exp_matrix <- tryCatch({
+    message("Attempting to extract matrix using layer parameter...")
+    Seurat::GetAssayData(seuratObj, assay = assay, layer = slot)
+  }, error = function(e) {
+    # 如果失败，尝试使用slot参数
+    message("Layer extraction failed, trying slot parameter: ", e$message)
+    tryCatch({
+      Seurat::GetAssayData(seuratObj, assay = assay, slot = slot)
+    })
+  })
   
   # 转换为数据框并添加基因名列
   exp_df <- as.data.frame(as.matrix(exp_matrix))
@@ -31,6 +40,8 @@ CIBERSORTx <- function(seuratObj,
   cell_types <- as.character(seuratObj@meta.data[[group.by]])
   colnames(exp_df)[-1] <- cell_types
   fwrite(exp_df, file = filename, sep = "\t", row.names = FALSE, quote = FALSE)
+  # 返回处理后的数据框
+  return(invisible(exp_df))
 }
 CIBERSORTx(scdata)
 
