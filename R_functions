@@ -40,8 +40,109 @@ celltype_celltype_table <- function(adata, celltype1, celltype2) {
   return(result_df)
 }
 
+degs_by_celltype <- function(seu,
+                             celltype_col = "cell.type",
+                             group_col    = "group",
+                             control_lab  = "Control",
+                             treat_lab    = "Treatment",
+                             logfc_thr_keep = 0.25,
+                             padj_thr_keep  = 0.05) {
 
+  #---------------- 安全检查（有助于早发现列名/标签不一致） ----------------
+  if (!celltype_col %in% colnames(seu@meta.data)) {
+    stop(sprintf("在 seu@meta.data 中找不到列：%s", celltype_col))
+  }
+  if (!group_col %in% colnames(seu@meta.data)) {
+    stop(sprintf("在 seu@meta.data 中找不到列：%s", group_col))
+  }
+  grp_vals <- unique(seu@meta.data[[group_col]])
+  if (!all(c(control_lab, treat_lab) %in% grp_vals)) {
+    stop(sprintf("在 %s 列中找不到指定组别：%s / %s",
+                 group_col, control_lab, treat_lab))
+  }
 
+  #---------------- 初始化存放结果的 data.frame ----------------
+  all_res <- data.frame()
+
+  #---------------- 遍历每个细胞类型做差异分析 ----------------
+  for (ct in unique(seu@meta.data[[celltype_col]])) {
+    message("---- 正在分析细胞类型: ", ct)
+
+    # 取该 cell type 的细胞条目（以 meta.data 的行名作为细胞名）
+    cells_ct <- rownames(seu@meta.data[seu@meta.data[[celltype_col]] == ct, ])
+
+    # 如果该 cell type 一个细胞都没有（通常不会发生），跳过
+    if (length(cells_ct) == 0) next
+
+    # 从原对象中抽取该 cell type 的子集
+    seu_ct <- subset(seu, cells = cells_ct)
+
+    # 将分组列设置为 Idents，便于后续 FindMarkers 按组比较
+    Idents(seu_ct) <- seu_ct@meta.data[[group_col]]
+
+    # 保险：如果该 cell type 中有某一组不存在，跳过，避免报错
+    n_ctrl <- sum(Idents(seu_ct) == control_lab)
+    n_trt  <- sum(Idents(seu_ct) == treat_lab)
+    if (n_ctrl == 0 | n_trt == 0) {
+      message(sprintf("    跳过：%s 组内某个分组无细胞（%s=%d, %s=%d）",
+                      ct, control_lab, n_ctrl, treat_lab, n_trt))
+      next
+    }
+
+    # 做差异分析：Treatment vs Control
+    # 说明：
+    #   - ident.1 = treat_lab, ident.2 = control_lab
+    #   - avg_log2FC > 0 表示 Treatment 表达更高
+    #   - logfc.threshold 设 0：不在这里先砍阈值，统一在下游用 logfc_thr_keep 过滤
+    res <- FindMarkers(seu_ct,
+                       ident.1 = treat_lab,
+                       ident.2 = control_lab,
+                       test.use = "wilcox",
+                       logfc.threshold = 0,
+                       min.pct = 0.1,
+                       only.pos = FALSE)
+    res$group_compare= paste0( treat_lab,"_vs_",control_lab)
+    # 如果没有任何基因通过内部筛选（例如 min.pct），则跳过
+    if (nrow(res) == 0) next
+
+    # 补充“基因名”和“细胞类型”两列，便于跨 cell type 合并
+    res$gene <- rownames(res)
+    res$cell_type <- ct
+
+    # 合并到总表
+    all_res <- rbind(all_res, res)
+    # 
+
+  }
+
+  #---------------- 如果所有 cell type 都没有结果，直接返回空 ----------------
+  if (nrow(all_res) == 0) {
+    warning("没有得到任何差异结果（检查分组、min.pct、细胞数量等设置）。")
+    # 同样返回结构，但为空
+    all_res$change <- character(0)
+    return(list(all = all_res, sig = all_res))
+  }
+
+  #---------------- 新增 change 列（上调/下调/无显著变化） ----------------
+  # 逻辑：
+  #   1) 先判断显著性（FDR）：p_val_adj < padj_thr_keep
+  #   2) 在显著的前提下，判断 log2FC 大小：>= 阈值（up）、<= -阈值（down）
+  #   3) 其他一律记为 "no_change"（含不显著、未达 fold-change、或 p_val_adj 为 NA）
+  all_res <- all_res %>%
+    mutate(
+      change = case_when(
+        !is.na(p_val_adj) & p_val_adj < padj_thr_keep & avg_log2FC >=  logfc_thr_keep ~ "up",
+        !is.na(p_val_adj) & p_val_adj < padj_thr_keep & avg_log2FC <= -logfc_thr_keep ~ "down",
+        TRUE ~ "no_change"
+      )
+    )
+
+  #---------------- 提取显著（上/下调）子集，作为常用输出 ----------------
+  sig_res <- all_res %>% filter(change %in% c("up", "down"))
+
+  # 返回：全部结果（含 change）与显著子集
+  return(list(all = all_res, sig = sig_res))
+}
 
 
 
