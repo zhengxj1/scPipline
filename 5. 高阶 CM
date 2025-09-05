@@ -1,0 +1,75 @@
+devtools::install_github(repo = "https://github.com/QiangShiPKU/CoVarNet")
+library(CoVarNet)
+
+#1.Discovery of cellular modules in scRNA-seq data
+
+library(CoVarNet)
+
+rt_sp <- names(table(meta$orig.ident))[table(meta$orig.ident) >= 100]
+meta <- meta[meta$orig.ident %in% rt_sp, ]
+
+meta$majorCluster=meta$Tissue
+meta$subCluster=meta$level2
+meta$sampleID=meta$orig.ident
+  
+mat_fq_raw<-freq_calculate(meta)
+mat_fq_norm<-freq_normalize(mat_fq_raw,normalize="minmax")
+mat_fq_norm=na.omit(mat_fq_norm)
+dim(mat_fq_norm)
+
+res <- nmf(mat_fq_norm, rank = 2:20, method = "nsNMF", seed = rep(123456, 6), .options = "vp")
+plot(res)
+ggsave('CM_res.pdf')
+
+K=5
+NMF_K12<-nmf(mat_fq_norm, K, method = "nsNMF", seed = rep(77, 6), nrun = 30)
+
+pdf('CM.pdf')
+gr.weight_all(NMF_K12)
+dev.off()
+
+pdf('CM_weights.pdf')
+gr.weight_top(NMF_K12,num=15)
+dev.off()
+
+
+h<-coef(NMF_K12)
+max_cm <- apply(h, 2, function(x) rownames(h)[which.max(x)])
+max_cm<-gsub("CM", "CMT",max_cm)
+max_cm[1:10]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
