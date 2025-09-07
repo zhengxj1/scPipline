@@ -122,3 +122,130 @@ corrplot(as.matrix(r.df),
          na.label.col = "#bcb9b5",#表示NA值符号的颜色
 )
 dev.off()
+
+
+####2. NMF聚类####
+
+
+ratio<- cibersort_results[, 1:(ncol(cibersort_results)-3)]
+#normalization,标准化ratio矩阵，用于NMF分析
+scale_ratio <- apply(ratio, MARGIN = 2, function(x) (x-min(x))/(max(x)-min(x)))
+scale_ratio <- as.data.frame(scale_ratio)
+scale_ratio <- t(scale_ratio)
+
+ranks <- 2:10
+estim.coad <- nmf(scale_ratio, ranks, nrun=1000,method = "lee")
+dir.create('nmf')
+pdf('nmf/rankplot.pdf')
+plot(estim.coad)
+
+
+bestrank = 5
+seed = 2020820
+nmf.rank <- nmf(scale_ratio, rank = bestrank, nrun=500,seed = seed, method = "lee")
+index <- extractFeatures(nmf.rank,"max") #提取features
+consensusmap(nmf.rank)
+sig.order <- unlist(index)
+sig.order 
+#调整细胞比例矩阵亚群顺序，让其按照index顺序排列
+NMF.Exp.rank <- scale_ratio[sig.order,]
+NMF.Exp.rank <- na.omit(NMF.Exp.rank) 
+dim(NMF.Exp.rank)
+
+group <- predict(nmf.rank) 
+new.group <- c()
+for(each in group){
+  if(each %in% c("1")){
+    new.group <- c(new.group, "1")
+  }
+  if(each %in% c("2")){
+    new.group <- c(new.group, "2")
+  }
+  if(each %in% c("4")){
+    new.group <- c(new.group, "3")
+  }
+  if(each %in% c("3")){
+    new.group <- c(new.group, "4")
+  }
+  if(each %in% c("5")){
+    new.group <- c(new.group, "5")
+  }
+  if(each %in% c("6")){
+    new.group <- c(new.group, "6")
+  }
+  if(each %in% c("7")){
+    new.group <- c(new.group, "7")
+  }
+  if(each %in% c("8")){
+    new.group <- c(new.group, "8")
+  }
+}
+
+new.group <- factor(new.group)
+#用于分割热图行
+gene.group <- c()
+for(each in rownames(NMF.Exp.rank)){
+  if(each %in% rownames(scale_ratio)[index[[1]]]){
+    gene.group <- c(gene.group, "module1")
+  }else if(each %in% rownames(scale_ratio)[index[[2]]]){
+    gene.group <- c(gene.group, "module2")
+  }else if(each %in% rownames(scale_ratio)[index[[3]]]){
+    gene.group <- c(gene.group, "module3")
+  }else if(each %in% rownames(scale_ratio)[index[[4]]]){
+    gene.group <- c(gene.group, "module4")
+  }else if(each %in% rownames(scale_ratio)[index[[5]]]){
+    gene.group <- c(gene.group, "module5")
+  }else if(each %in% rownames(scale_ratio)[index[[6]]]){
+    gene.group <- c(gene.group, "module6")
+  }else if(each %in% rownames(scale_ratio)[index[[7]]]){
+    gene.group <- c(gene.group, "module7")
+  }
+}
+
+
+#计算Z-score，用于plot热图
+z_ratio <- scale(ratio)/4
+z_ratio <- t(z_ratio)
+#提取矩阵，sig.order是NMF分析后分解的亚群
+plot_matrix <- z_ratio[sig.order,]
+plot_matrix <- na.omit(plot_matrix)
+
+sample_info =read.csv('clinical.csv',row.names = 1)
+rownames(sample_info)=sample_info$TARGET.USI
+sample_info=sample_info[,c('Gender','Disease.at.diagnosis','Vital.Status','Histologic.response')]
+sample_info$orig.ident=rownames(sample_info)
+
+
+group_info <- as.data.frame(group)
+colnames(group_info) <- 'orig.ident'
+
+group_info <- group_info[rownames(sample_info),]
+sample_info <- cbind(sample_info,group_info)
+
+
+ha= HeatmapAnnotation(Gender = factor(sample_info$Gender),
+                      Disease = factor(sample_info$Disease.at.diagnosis),
+                      Status= factor(sample_info$Vital.Status),
+                      Response = factor(sample_info$Histologic.response),
+                      group = factor(sample_info$group_info),
+                      col = list(Gender = c("Female" = "#F6E382","Male" = "#B8DCC5"),
+                                 group = c("1"="#E64B35B2","2"="#4DBBD5B2",
+                                           "3"="#00A087B2","4"="#3C5488B2",
+                                           "5"="#F39B7FB2","6"="#FF9F9F")),
+                      simple_anno_size = unit(0.3, "cm"))
+Heatmap(plot_matrix, 
+        name = "ratio",
+        top_annotation = ha,show_column_names = F,
+        column_split = new.group,
+        row_split = gene.group,
+        row_gap = unit(2, "mm"),
+        column_gap = unit(2, "mm"),
+        cluster_rows =F,
+        cluster_columns = F,
+        column_title=NULL,#不显示列title
+        row_title=NULL,#不显示行title
+        row_names_gp = grid::gpar(fontsize = 10),
+        column_names_gp = grid::gpar(fontsize = 5)) 
+
+
+####3.亚型与生存####
