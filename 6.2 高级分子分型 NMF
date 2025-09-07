@@ -1,6 +1,10 @@
 library(devtools)
 install_local('MOVICS-master.zip')
 
+library(MOVICS)
+load(system.file("extdata", "brca.tcga.RData", package = "MOVICS", mustWork = TRUE))
+load(system.file("extdata", "brca.yau.RData",  package = "MOVICS", mustWork = TRUE))
+
 
 
 
