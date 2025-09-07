@@ -124,17 +124,21 @@ corrplot(as.matrix(r.df),
 dev.off()
 
 
-####2. NMF聚类####
-
-
+cibersort_results <- read.csv("CIBERSORTx_main_Results.csv", header = TRUE, row.names = 1, check.names = FALSE) 
 ratio<- cibersort_results[, 1:(ncol(cibersort_results)-3)]
 #normalization,标准化ratio矩阵，用于NMF分析
 scale_ratio <- apply(ratio, MARGIN = 2, function(x) (x-min(x))/(max(x)-min(x)))
 scale_ratio <- as.data.frame(scale_ratio)
-scale_ratio <- t(scale_ratio)
+nmf_input <- t(scale_ratio)
+
+#或者执行CLR变换
+CLR=as.data.frame(clr(ratio))
+CLR[CLR == 0] <- 1e-6
+min_val <- min(CLR)
+nmf_input <- t(as.data.frame(CLR - min_val))
 
 ranks <- 2:10
-estim.coad <- nmf(scale_ratio, ranks, nrun=1000,method = "lee")
+estim.coad <- nmf(nmf_input, ranks, nrun=100,method = "lee")
 dir.create('nmf')
 pdf('nmf/rankplot.pdf')
 plot(estim.coad)
@@ -240,8 +244,8 @@ Heatmap(plot_matrix,
         row_split = gene.group,
         row_gap = unit(2, "mm"),
         column_gap = unit(2, "mm"),
-        cluster_rows =F,
-        cluster_columns = F,
+        cluster_rows =T,
+        cluster_columns = T,
         column_title=NULL,#不显示列title
         row_title=NULL,#不显示行title
         row_names_gp = grid::gpar(fontsize = 10),
