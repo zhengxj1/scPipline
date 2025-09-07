@@ -123,7 +123,7 @@ corrplot(as.matrix(r.df),
 )
 dev.off()
 
-
+####2. NMF聚类####
 cibersort_results <- read.csv("CIBERSORTx_main_Results.csv", header = TRUE, row.names = 1, check.names = FALSE) 
 ratio<- cibersort_results[, 1:(ncol(cibersort_results)-3)]
 #normalization,标准化ratio矩阵，用于NMF分析
@@ -135,10 +135,10 @@ nmf_input <- t(scale_ratio)
 CLR=as.data.frame(clr(ratio))
 CLR[CLR == 0] <- 1e-6
 min_val <- min(CLR)
-nmf_input <- t(as.data.frame(CLR - min_val))
+scale_ratio <- t(as.data.frame(CLR - min_val))
 
 ranks <- 2:10
-estim.coad <- nmf(nmf_input, ranks, nrun=100,method = "lee")
+estim.coad <- nmf(scale_ratio, ranks, nrun=100, method = "brunet", .options = "vP")
 dir.create('nmf')
 pdf('nmf/rankplot.pdf')
 plot(estim.coad)
@@ -146,7 +146,7 @@ plot(estim.coad)
 
 bestrank = 5
 seed = 2020820
-nmf.rank <- nmf(scale_ratio, rank = bestrank, nrun=500,seed = seed, method = "lee")
+nmf.rank <- nmf(scale_ratio, rank = bestrank, nrun=500,seed = seed, method = "brunet", .options = "vP")
 index <- extractFeatures(nmf.rank,"max") #提取features
 consensusmap(nmf.rank)
 sig.order <- unlist(index)
