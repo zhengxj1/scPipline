@@ -112,7 +112,7 @@ files=list.files()
 scelist=list()
 for (file in files){
   raw.data <- read.csv(file,sep =",", row.names = 1)
-  sce=CreateSeuratObject(counts =raw.data,
+  sce=CreateSeuratObject(counts =raw.data, project = str_split(file,'\\_',simplify = T)[,1],# pro, #
                           min.cells = 3,
                           min.features = 200)
  sce=RenameCells(sce, add.cell.id =sce$orig.ident)
