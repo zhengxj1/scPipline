@@ -98,6 +98,7 @@ files=c("GSE156728_BC_10X.CD4","GSE156728_BC_10X.CD8","GSE156728_BCL_10X.CD4","G
        "GSE156728_RC_10X.CD4","GSE156728_RC_10X.CD8","GSE156728_THCA_10X.CD4","GSE156728_THCA_10X.CD8",
        "GSE156728_UCEC_10X.CD4","GSE156728_UCEC_10X.CD8","GSM4743199_OV_10X.CD4","GSM4743199_OV_10X.CD8",
        "GSM4743231_FTC_10X.CD4","GSM4743231_FTC_10X.CD8")
+
 scelist=list()
 for (file in files){
   raw.data <- read.csv(paste(file,".counts.txt.gz", sep=""),sep ="\t", row.names = 1)
@@ -105,6 +106,21 @@ for (file in files){
   scelist[[file]]=sce
   print(paste(file,"finish"))
 }
+
+或者
+files=list.files()
+scelist=list()
+for (file in files){
+  raw.data <- read.csv(file,sep =",", row.names = 1)
+  sce=CreateSeuratObject(counts =raw.data,
+                          min.cells = 3,
+                          min.features = 200)
+ sce=RenameCells(sce, add.cell.id =sce$orig.ident)
+  scelist[[file]]=sce
+  print(paste(file,"finish"))
+}
+
+
 metadata=read.csv("GSE156728_metadata.txt.gz",sep = "\t")
 cells=colnames(sce)
 meta=filter(metadata,cellID%in%cells)
