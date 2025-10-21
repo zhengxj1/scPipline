@@ -1,8 +1,7 @@
-
-sp='Human'
-
 cell_cycle=function(data){
-  print("input sp= Human or M")
+print("input sp= Human or M")
+sp='Human'
+data=JoinLayers(data)
 s.genes <- cc.genes$s.genes
 g2m.genes <- cc.genes$g2m.genes
 if(sp=='Human'){
@@ -13,5 +12,6 @@ if(sp=='Human'){
   }
 data <- CellCycleScoring(data, s.features = s.genes, g2m.features = g2m.genes, set.ident = TRUE)
 data $CC.Difference <- data$S.Score - data$G2M.Score
+data=
 return(data)
 }
