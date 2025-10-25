@@ -1,0 +1,86 @@
+library(harmony)
+library(SoupX)
+library(scDblFinder)
+library(celldex)
+library(SingleR)
+library(BiocParallel)
+library(Seurat)
+library(SeuratData)
+library(patchwork)
+
+run_seurat <- function(seurat_ob,cluster_name,reduction_name) {
+  sc <- NormalizeData(seurat_ob) %>% 
+    FindVariableFeatures(selection.method = "vst",nfeatures = 2000) %>% 
+    ScaleData(features = rownames(.)) %>% 
+    RunPCA(npcs = 30,verbose = T,features = VariableFeatures(.)) %>% 
+    FindNeighbors(dims = 1:30, reduction = "pca") %>% 
+    FindClusters(resolution = 1, cluster.name = cluster_name) %>% 
+    RunUMAP(dims = 1:30, reduction = "pca", reduction.name = reduction_name)
+  return(sc)
+}
+
+run_soupx <- function(seurat_ob,rho=NULL) {
+  seurat_ob <- NormalizeData(seurat_ob) %>% 
+    FindVariableFeatures(selection.method = "vst",nfeatures = 2000) 
+  all.gene <-  rownames(seurat_ob)
+  seurat_ob <- ScaleData(seurat_ob,features = all.gene) %>% 
+    RunPCA(npcs = 30,verbose = T) %>% 
+    FindNeighbors(dims = 1:30, reduction = "pca") %>% 
+    FindClusters(resolution = 1, cluster.name = "soupX_clusters") %>% 
+    RunUMAP(dims = 1:30, reduction = "pca", reduction.name = "umap.soupX")
+  toc <- seurat_ob[['RNA']]$data 
+  soup<-SoupChannel(toc,toc,calcSoupProfile = FALSE)
+  soup_channel<-setClusters(soup,seurat_ob@meta.data$seurat_clusters)
+  umap=seurat_ob@reductions$umap.soupX@cell.embeddings
+  soup_channel<-setDR(soup_channel,umap)
+  rowSums = Matrix::rowSums
+  soupProf = data.frame(row.names = rownames(toc),est=rowSums(toc)/sum(toc),counts=rowSums(toc))
+  sc = setSoupProfile(soup_channel,soupProf)
+  if (is.null(rho)) {
+    tryCatch(
+      {sc = autoEstCont(sc)},
+      error=function(e) {
+        # 因为自动计算经常会报错，所以如果报错则设置rho为0.2
+        print("autoEstCont Error !")
+        sc <<- setContaminationFraction(sc, 0.2)}
+    )
+  }else{
+    # 自行设置污染比例系数
+    sc <<- setContaminationFraction(sc, rho)
+  }
+  # 校正矩阵
+  out = adjustCounts(sc,roundToInt = T)
+  # sc <- CreateSeuratObject(out,project = levels(seurat_ob$orig.ident))
+  sc <- CreateSeuratObject(out)
+  return(sc)
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
