@@ -8,14 +8,12 @@ library(Seurat)
 library(SeuratData)
 library(patchwork)
 
-run_seurat <- function(seurat_ob,cluster_name,reduction_name) {
-  sc <- NormalizeData(seurat_ob) %>% 
-    FindVariableFeatures(selection.method = "vst",nfeatures = 2000) %>% 
-    ScaleData(features = rownames(.)) %>% 
-    RunPCA(npcs = 30,verbose = T,features = VariableFeatures(.)) %>% 
-    FindNeighbors(dims = 1:30, reduction = "pca") %>% 
-    FindClusters(resolution = 1, cluster.name = cluster_name) %>% 
-    RunUMAP(dims = 1:30, reduction = "pca", reduction.name = reduction_name)
+run_seurat <- function(sc) {
+  sc <-sc%>% NormalizeData() %>%
+    FindVariableFeatures()%>%
+    ScaleData() %>%  
+    RunPCA()  %>%
+    RunUMAP(dims = 1:15)
   return(sc)
 }
 
