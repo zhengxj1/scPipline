@@ -33,17 +33,16 @@ data $CC.Difference <- data$S.Score - data$G2M.Score
 return(data)
 }
 
-doublet_detection <- function(scRNA_obj, dbr_threshold = 0.1) {
+doublet_detection <- function(scRNA_obj, dbr_threshold =NULL) {
   scRNA_list <- Seurat::SplitObject(scRNA_obj, split.by = "orig.ident")
   for(i in 1:length(scRNA_list)){
     sce <- Seurat::as.SingleCellExperiment(scRNA_list[[i]])
     sce <- scDblFinder::scDblFinder(sce, dbr = dbr_threshold)
-    scRNA_list[[i]] <- Seurat::as.Seurat(sce, data = NULL)
+    scRNA_list[[i]] <- Seurat::as.Seurat(sce, data = NULL, project = levels(scRNA_list[[i]]))
     scRNA_list[[i]]$ident <- NULL
   }
   sc=merge(scRNA_list[[1]],scRNA_list[-1])
  return(sc)
-}
 }
 
 run_soupx <- function(seurat_ob,rho=NULL) {
