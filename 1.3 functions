@@ -17,6 +17,22 @@ run_seurat <- function(sc) {
   return(sc)
 }
 
+cell_cycle=function(data){
+  print("input sp= Human or M")
+  sp='Human'
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+if(sp=='Human'){
+  s.genes <- cc.genes$s.genes
+  g2m.genes <- cc.genes$g2m.genes}else{
+  s.genes <- str_to_title(cc.genes$s.genes)
+  g2m.genes <-str_to_title (cc.genes$g2m.genes)
+  }
+data <- CellCycleScoring(data, s.features = s.genes, g2m.features = g2m.genes, set.ident = TRUE)
+data $CC.Difference <- data$S.Score - data$G2M.Score
+return(data)
+}
+
 doublet_detection <- function(scRNA_obj, dbr_threshold = 0.1) {
   scRNA_list <- Seurat::SplitObject(scRNA_obj, split.by = "orig.ident")
   for(i in 1:length(scRNA_list)){
@@ -35,11 +51,6 @@ doublet_detection <- function(scRNA_obj, dbr_threshold = 0.1) {
     return(merged_scRNA)
   }
 }
-
-
-
-
-
 
 run_soupx <- function(seurat_ob,rho=NULL) {
   seurat_ob <- NormalizeData(seurat_ob) %>% 
