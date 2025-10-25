@@ -41,15 +41,9 @@ doublet_detection <- function(scRNA_obj, dbr_threshold = 0.1) {
     scRNA_list[[i]] <- Seurat::as.Seurat(sce, data = NULL)
     scRNA_list[[i]]$ident <- NULL
   }
-  if (length(scRNA_list) == 1) {
-    return(scRNA_list[[1]])
-  } else {
-    merged_scRNA <- scRNA_list[[1]]
-    for(i in 2:length(scRNA_list)) {
-      merged_scRNA <- Seurat::MergeObjects(merged_scRNA, scRNA_list[[i]])
-    }
-    return(merged_scRNA)
-  }
+  sc=merge(scRNA_list[[1]],scRNA_list[-1])
+ return(sc)
+}
 }
 
 run_soupx <- function(seurat_ob,rho=NULL) {
