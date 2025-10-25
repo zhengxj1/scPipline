@@ -17,6 +17,30 @@ run_seurat <- function(sc) {
   return(sc)
 }
 
+doublet_detection <- function(scRNA_obj, dbr_threshold = 0.1) {
+  scRNA_list <- Seurat::SplitObject(scRNA_obj, split.by = "orig.ident")
+  for(i in 1:length(scRNA_list)){
+    sce <- Seurat::as.SingleCellExperiment(scRNA_list[[i]])
+    sce <- scDblFinder::scDblFinder(sce, dbr = dbr_threshold)
+    scRNA_list[[i]] <- Seurat::as.Seurat(sce, data = NULL)
+    scRNA_list[[i]]$ident <- NULL
+  }
+  if (length(scRNA_list) == 1) {
+    return(scRNA_list[[1]])
+  } else {
+    merged_scRNA <- scRNA_list[[1]]
+    for(i in 2:length(scRNA_list)) {
+      merged_scRNA <- Seurat::MergeObjects(merged_scRNA, scRNA_list[[i]])
+    }
+    return(merged_scRNA)
+  }
+}
+
+
+
+
+
+
 run_soupx <- function(seurat_ob,rho=NULL) {
   seurat_ob <- NormalizeData(seurat_ob) %>% 
     FindVariableFeatures(selection.method = "vst",nfeatures = 2000) 
