@@ -53,5 +53,18 @@ write.csv(tab, "outputs/step1/top10.csv", row.names = FALSE)
 library(clustree)
 clustree(scRNA_harmony, prefix = 'RNA_snn_res.') + coord_flip()
 
-
+scdata=RenameIdents(scdata,"0"="T/NK",
+                          "1"="B_cell",
+                          "2"="T/NK",
+                          "3"="Epithelial",
+                          "4"="B_cell",
+                          "5"="Myeloid",
+                          "6"="Fibroblast",
+                          "7"="Neutrophil",
+                          "8"="Endothelial",
+                          "9"="B_cell",
+                          "10"="Fibroblast",
+                          "11"="Myeloid",
+                          "12"="Mast",
+                          "13"="Fibroblast")    
 
