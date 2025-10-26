@@ -48,7 +48,7 @@ write.csv(tab_BP, "outputs/step1/celltype_BP.csv", row.names = FALSE)
 
 allmarkers=FindAllMarkers(scdata,only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
 top10 <- allmarkers%>% group_by(cluster) %>% top_n(n = 10, wt = avg_log2FC)
-write.csv(tab, "outputs/step1/top10.csv", row.names = FALSE)
+write.csv(top10, "outputs/step1/top10.csv", row.names = FALSE)
 
 library(clustree)
 clustree(scRNA_harmony, prefix = 'RNA_snn_res.') + coord_flip()
@@ -59,12 +59,12 @@ scdata=RenameIdents(scdata,"0"="T/NK",
                           "3"="Epithelial",
                           "4"="B_cell",
                           "5"="Myeloid",
-                          "6"="Fibroblast",
-                          "7"="Neutrophil",
+                          "6"="Neutrophil",
+                          "7"="Fibroblast",
                           "8"="Endothelial",
-                          "9"="B_cell",
+                          "9"="Proliferating",
                           "10"="Fibroblast",
-                          "11"="Myeloid",
-                          "12"="Mast",
-                          "13"="Fibroblast")    
+                          "11"="Mast",
+                          "12"="Fibroblast",
+                          "13"="B_cell",'14'="Myeloid")    
 
