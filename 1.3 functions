@@ -305,7 +305,34 @@ degs_by_celltype <- function(seu,
   return(list(all = all_res, sig = sig_res))
 }
 
-
+add_meta_from_dict_to_seurat <- function(seurat_obj, meta) {
+  # Ensure 'meta' is a data frame
+  if (!is.data.frame(meta)) {
+    stop("The 'meta' argument should be a data frame.")
+  }
+  
+  # Ensure the 'orig.ident' column exists in both meta and Seurat object
+  if (!"orig.ident" %in% colnames(meta)) {
+    stop("'orig.ident' column not found in meta data.")
+  }
+  if (!"orig.ident" %in% colnames(seurat_obj@meta.data)) {
+    stop("'orig.ident' column not found in Seurat object.")
+  }
+    # 检查重复的orig.ident
+  if (any(duplicated(meta$orig.ident))) {
+    warning("Duplicate 'orig.ident' values found in meta. Using first occurrence.")
+    meta <- meta[!duplicated(meta$orig.ident), ]
+  }
+  # Map all columns from meta to Seurat's meta.data
+  for (colname in colnames(meta)) {
+    if (colname != "orig.ident") {
+      # Perform the mapping based on 'orig.ident'
+      seurat_obj@meta.data[[colname]] <- meta[[colname]][match(seurat_obj@meta.data$orig.ident, meta$orig.ident)]
+    }
+  }
+  
+  return(seurat_obj)
+}
 
 
 
