@@ -82,6 +82,7 @@ p1<- ggplot(tab.1, aes(x=Group, y=Estimate)) +
   theme(axis.title.y=element_text(size=13),strip.text = element_text(size = 13))+
   geom_errorbar(aes(ymin=lower, ymax=upper), width=.2,position=position_dodge(0.05))
 
+dir.create(paste(dir,"plot_ouf", sep=""))
 pdf(paste(dir,"plot_out/all_cell_across_treatment3.pdf", sep=""),width = 16,height = 5)
 p1+geom_point(data=table.plot,aes(x=Group, y=Estimate,color=Patient_ID),size = 1.5)
 dev.off()
