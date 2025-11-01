@@ -301,7 +301,31 @@ add_meta_from_dict_to_seurat <- function(seurat_obj, meta) {
 }
 
 
-
+mediangene_summary <- function(seurat_obj, sample_column = "orig.ident") {
+  if (!sample_column %in% names(seurat_obj@meta.data)) {
+    stop("在metadata中找不到列: '", sample_column, "'")
+  }
+  
+  meta_data <- seurat_obj@meta.data
+  meta_data$sample <- meta_data[[sample_column]]
+  
+  summary_table <- meta_data %>%
+    group_by(sample) %>%
+    summarise(
+      cells = n(),
+      median_genes = median(nFeature_RNA, na.rm = TRUE),
+      median_umi = median(nCount_RNA, na.rm = TRUE)
+    ) %>%
+    arrange(desc(cells))
+  
+  cat("=== Seurat对象样本统计 ===\n")
+  print(summary_table, n = Inf)
+  
+  cat("\n总计细胞数:", ncol(seurat_obj), "\n")
+  cat("样本数量:", length(unique(meta_data$sample)), "\n")
+  
+  return(invisible(as.data.frame(summary_table)))
+}
 
 
 
