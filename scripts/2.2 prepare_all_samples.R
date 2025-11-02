@@ -64,8 +64,8 @@ for (sample_name in sample_names) {
     count_df <- cbind(gene = rownames(count_df), count_df)
     
     data.table::fwrite(count_df, 
-                      file = file.path(output_dir, "count_matrix.txt"),
-                      sep = "\t", row.names = FALSE, quote = FALSE)
+                       file = file.path(output_dir, "count_matrix.txt"),
+                       sep = "\t", row.names = FALSE, quote = FALSE)
     
     # --------------------------------------------------------------------------
     # 2. 导出样本注释
@@ -77,17 +77,16 @@ for (sample_name in sample_names) {
       cell_id = rownames(meta_data),
       cell_type = if ("cell_type" %in% colnames(meta_data)) {
         meta_data$cell_type
-      } else if ("seurat_clusters" %in% colnames(meta_data)) {
-        paste0("cluster_", meta_data$seurat_clusters)
       } else {
-        "unknown"
+        # 使用 Idents() 获取细胞身份
+        as.character(Idents(sample_obj))
       },
       sample = sample_name
     )
     
     data.table::fwrite(sample_annot,
-                      file = file.path(output_dir, "sample_annotation.txt"),
-                      sep = "\t", row.names = FALSE, quote = FALSE)
+                       file = file.path(output_dir, "sample_annotation.txt"),
+                       sep = "\t", row.names = FALSE, quote = FALSE)
     
     # --------------------------------------------------------------------------
     # 3. 导出参考组文件
@@ -98,8 +97,8 @@ for (sample_name in sample_names) {
     # 智能识别正常细胞类型
     identify_normal_cells <- function(cell_types) {
       normal_patterns <- c("normal", "fibroblast","fibro", "endothelial", "t_cell", "b_cell", 
-                          "myeloid", "neutrophil", "stromal","pericyte", "immune")
-      cancer_patterns <- c("tumor", "cancer", "malignant", "carcinoma", "enothelial")
+                           "myeloid", "neutrophil", "stromal","pericyte", "immune")
+      cancer_patterns <- c("tumor", "cancer", "malignant", "carcinoma", "epithelial")
       
       normal_types <- character()
       
@@ -134,8 +133,8 @@ for (sample_name in sample_names) {
     
     ref_groups_df <- data.frame(ref_groups = normal_cell_types)
     data.table::fwrite(ref_groups_df,
-                      file = file.path(output_dir, "ref_groups.txt"),
-                      sep = "\t", row.names = FALSE, quote = FALSE)
+                       file = file.path(output_dir, "ref_groups.txt"),
+                       sep = "\t", row.names = FALSE, quote = FALSE)
     
     # --------------------------------------------------------------------------
     # 4. 生成质控报告
@@ -146,16 +145,16 @@ for (sample_name in sample_names) {
       total_cells = ncol(sample_obj),
       total_genes = nrow(sample_obj),
       median_umi = ifelse(!is.null(sample_obj$nCount_RNA), 
-                         median(sample_obj$nCount_RNA), 0),
+                          median(sample_obj$nCount_RNA), 0),
       median_genes = ifelse(!is.null(sample_obj$nFeature_RNA), 
-                           median(sample_obj$nFeature_RNA), 0),
+                            median(sample_obj$nFeature_RNA), 0),
       normal_cell_types = paste(normal_cell_types, collapse = ";"),
       date_processed = Sys.Date()
     )
     
     data.table::fwrite(qc_report,
-                      file = file.path(output_dir, "qc_report.txt"),
-                      sep = "\t", row.names = FALSE, quote = FALSE)
+                       file = file.path(output_dir, "qc_report.txt"),
+                       sep = "\t", row.names = FALSE, quote = FALSE)
     
     cat("✅ 成功处理样本:", sample_name, "\n")
     cat("   细胞数量:", ncol(sample_obj), "\n")
@@ -199,7 +198,7 @@ processing_log <- data.frame(
 # 创建日志目录
 dir.create("logs", showWarnings = FALSE)
 data.table::fwrite(processing_log, "logs/sample_preparation_log.txt", 
-                  sep = "\t", row.names = FALSE)
+                   sep = "\t", row.names = FALSE)
 
 cat("\n所有输出文件已保存到:", output_base_dir, "\n")
 cat("处理日志已保存到: logs/sample_preparation_log.txt\n")
