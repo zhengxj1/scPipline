@@ -1,0 +1,100 @@
+#!/usr/bin/env Rscript  创建一个 scripts/prepare_inputs.R 脚本
+
+# 从 Seurat 对象准备所有输入文件
+library(Seurat)
+library(data.table)
+library(dplyr)
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 2) {
+  stop("用法: Rscript prepare_inputs.R <seurat_rds> <dataset_name>")
+}
+
+seurat_file <- args[1]
+dataset_name <- args[2]
+output_dir <- paste0("data/input_", dataset_name)
+
+# 创建输出目录
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# 读取 Seurat 对象
+cat("读取 Seurat 对象:", seurat_file, "\n")
+seurat_obj <- readRDS(seurat_file)
+
+# ------------------------------------------------------------------------------
+# 1. 导出表达矩阵
+# ------------------------------------------------------------------------------
+cat("导出表达矩阵...\n")
+count_matrix <- GetAssayData(seurat_obj, slot = "counts")
+
+# 转换为数据框并保存
+count_df <- as.data.frame(as.matrix(count_matrix))
+count_df <- cbind(gene = rownames(count_df), count_df)
+
+write.table(count_df, 
+            file = paste0(output_dir, "/count_matrix.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+# ------------------------------------------------------------------------------
+# 2. 导出样本注释
+# ------------------------------------------------------------------------------
+cat("导出样本注释...\n")
+meta_data <- seurat_obj@meta.data
+
+# 创建样本注释文件
+sample_annot <- data.frame(
+  cell_id = rownames(meta_data),
+  cell_type = if ("cell_type" %in% colnames(meta_data)) {
+    meta_data$cell_type
+  } else if ("seurat_clusters" %in% colnames(meta_data)) {
+    paste0("cluster_", meta_data$seurat_clusters)
+  } else {
+    "unknown"
+  }
+)
+
+write.table(sample_annot,
+            file = paste0(output_dir, "/sample_annotation.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+# ------------------------------------------------------------------------------
+# 3. 导出参考组文件
+# ------------------------------------------------------------------------------
+cat("导出参考组文件...\n")
+
+# 自动识别可能的正常细胞类型
+cell_types <- unique(sample_annot$cell_type)
+normal_cell_types <- cell_types[!grepl("tumor|cancer|malignant|unknown", 
+                                      cell_types, ignore.case = TRUE)]
+
+# 如果没有明确的正常细胞，使用前几个细胞类型作为参考
+if (length(normal_cell_types) == 0) {
+  normal_cell_types <- head(cell_types, min(3, length(cell_types)))
+  cat("警告: 未检测到明确的正常细胞类型，使用前几个作为参考:", 
+      paste(normal_cell_types, collapse = ", "), "\n")
+}
+
+ref_groups_df <- data.frame(ref_groups = normal_cell_types)
+write.table(ref_groups_df,
+            file = paste0(output_dir, "/ref_groups.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+# ------------------------------------------------------------------------------
+# 4. 导出质量报告
+# ------------------------------------------------------------------------------
+cat("生成质量报告...\n")
+qc_report <- data.frame(
+  dataset = dataset_name,
+  total_cells = ncol(seurat_obj),
+  total_genes = nrow(seurat_obj),
+  median_umi = median(seurat_obj$nCount_RNA),
+  median_genes = median(seurat_obj$nFeature_RNA),
+  normal_cell_types = paste(normal_cell_types, collapse = ";")
+)
+
+write.table(qc_report,
+            file = paste0(output_dir, "/qc_report.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+cat("完成! 文件已保存到:", output_dir, "\n")
+cat("参考细胞类型:", paste(normal_cell_types, collapse = ", "), "\n")
