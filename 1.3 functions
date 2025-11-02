@@ -10,10 +10,9 @@ library(patchwork)
 
 run_seurat <- function(sc) {
   sc <-sc%>% NormalizeData() %>%
-    FindVariableFeatures()%>%
+    FindVariableFeatures(nfeatures = 3000)%>%
     ScaleData() %>%  
     RunPCA()  %>%
-    RunUMAP(dims = 1:15)
   return(sc)
 }
 
