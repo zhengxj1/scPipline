@@ -14,9 +14,9 @@ scdata=scdata %>% NormalizeData() %>%
     RunPCA()  %>%
     IntegrateLayers(HarmonyIntegration) %>%
     JoinLayers()%>%
-    FindNeighbors(reduction = 'harmony', dims = 1:15)%>%
-    RunUMAP(reduction = "harmony", dims = 1:15)
-seq <- c(seq(0.1, 1, by = 0.1))
+    FindNeighbors(reduction = 'harmony', dims = 1:30)%>%
+    RunUMAP(reduction = "harmony", dims = 1:30)
+seq <- c(seq(0.1,0.5, by = 0.1))
 for(res in seq){
     scdata=scdata%>%FindClusters(resolution = res)}
 
