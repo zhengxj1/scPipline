@@ -1,0 +1,50 @@
+prepare_copykat_input <- function(seurat_obj, 
+                                 output_dir = "copykat_input",
+                                 sample_column = "sample",
+                                 annotation_column = "celltype") {
+  
+  # 创建输出目录
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  
+  # 1. 准备表达矩阵
+  print("准备表达矩阵...")
+  raw_counts <- GetAssayData(seurat_obj, slot = "counts")
+  
+  # 转换为数据框并添加基因名
+  count_matrix <- as.data.frame(as.matrix(raw_counts))
+  count_matrix <- cbind(gene = rownames(count_matrix), count_matrix)
+  
+  # 保存表达矩阵
+  matrix_file <- file.path(output_dir, "expression_matrix.tsv")
+  fwrite(count_matrix, file = matrix_file, sep = "\t", col.names = TRUE)
+  
+  # 2. 准备细胞注释文件
+  print("准备细胞注释文件...")
+  meta_data <- seurat_obj@meta.data
+  
+  annotation_df <- data.frame(
+    cell_id = rownames(meta_data),
+    cell_type = meta_data[[annotation_column]]
+  )
+  
+  annotation_file <- file.path(output_dir, "cell_annotations.tsv")
+  fwrite(annotation_df, file = annotation_file, sep = "\t", col.names = FALSE)
+  
+  # 3. 准备参考组定义文件
+  print("准备参考组定义文件...")
+  # 假设所有非癌症细胞类型作为参考
+  cell_types <- unique(meta_data[[annotation_column]])
+  non_cancer_types <- cell_types[!grepl("cancer|tumor|malignant", 
+                                       cell_types, ignore.case = TRUE)]
+  
+  ref_groups_df <- data.frame(ref_groups = non_cancer_types)
+  ref_file <- file.path(output_dir, "reference_groups.tsv")
+  fwrite(ref_groups_df, file = ref_file, sep = "\t", col.names = TRUE)
+  
+  print(paste("文件已保存到:", output_dir))
+  
+  return(list(
+    matrix = matrix_file,
+    annotations = annotation_file,
+    ref_groups = ref_file
+  ))
