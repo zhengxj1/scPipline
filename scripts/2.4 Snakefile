@@ -1,0 +1,88 @@
+# Snakefile
+
+configfile: "config.yaml"
+
+# 自动检测所有样本
+import glob
+import os
+
+# 从数据目录自动发现所有样本
+input_dirs = glob.glob("data/input_*")
+SAMPLES = [os.path.basename(dir).replace("input_", "") for dir in input_dirs]
+
+print("检测到的样本:", SAMPLES)
+
+# 定义最终目标
+rule all:
+    input:
+        # CopyKat 输出
+        expand("results/output_{sample}/copykat/{sample}_copykat_prediction.txt", sample=SAMPLES),
+        # CopyKat 无参考输出
+        expand("results/output_{sample}/copykat_predict_cancer_cells/{sample}_copykat_prediction.txt", sample=SAMPLES),
+        # InferCNV 输出
+        expand("results/output_{sample}/infercnv/infercnv.observations.txt", sample=SAMPLES)
+
+# CopyKat 分析（有参考）
+rule run_copykat:
+    input:
+        matrix = "data/input_{dataset}/count_matrix.txt",
+        annot = "data/input_{dataset}/sample_annotation.txt",
+        ref_groups = "data/input_{dataset}/ref_groups.txt"
+    output:
+        cnv_file = "results/output_{dataset}/copykat/{dataset}_copykat_CNA_results.txt",
+        pred_file = "results/output_{dataset}/copykat/{dataset}_copykat_prediction.txt",
+        cnv_per_cell = "results/output_{dataset}/copykat/{dataset}_copykat_CNA_raw_results_gene_by_cell.txt"
+    log:
+        "logs/copykat_{dataset}.log"
+    benchmark:
+        "benchmarks/copykat_{dataset}_benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb = 32000
+    params:
+        time = "24:00:00"
+    script:
+        "scripts/copykat.R"
+
+# CopyKat 分析（无参考）
+rule run_copykat_predict_cancer_cells:
+    input:
+        matrix = "data/input_{dataset}/count_matrix.txt"
+    output:
+        cnv_file = "results/output_{dataset}/copykat_predict_cancer_cells/{dataset}_copykat_CNA_results.txt",
+        pred_file = "results/output_{dataset}/copykat_predict_cancer_cells/{dataset}_copykat_prediction.txt",
+        cnv_per_cell = "results/output_{dataset}/copykat_predict_cancer_cells/{dataset}_copykat_CNA_raw_results_gene_by_cell.txt"
+    log:
+        "logs/copykat_predict_{dataset}.log"
+    benchmark:
+        "benchmarks/copykat_predict_{dataset}_benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb = 32000
+    params:
+        time = "24:00:00"
+    script:
+        "scripts/copykat.R"
+
+# InferCNV 分析
+rule run_infercnv:
+    input:
+        matrix = "data/input_{dataset}/count_matrix.txt",
+        annot = "data/input_{dataset}/sample_annotation.txt",
+        ref_groups = "data/input_{dataset}/ref_groups.txt",
+        gene_pos = "data/annotations/hg38_gencode_v27.txt"
+    output:
+        cnv_file = "results/output_{dataset}/infercnv/infercnv.observations.txt",
+        states_file = "results/output_{dataset}/infercnv/infercnv.20_HMM_predHMMi6.leiden.hmm_mode-subclusters.Pnorm_0.5.repr_intensities.observations.txt"
+    log:
+        "logs/infercnv_{dataset}.log"
+    benchmark:
+        "benchmarks/infercnv_{dataset}_benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb = 32000
+    params:
+        time = "48:00:00",
+        expr_filter = "0.1"
+    script:
+        "scripts/inferCNV.R"
