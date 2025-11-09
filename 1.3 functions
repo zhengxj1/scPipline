@@ -326,7 +326,39 @@ mediangene_summary <- function(seurat_obj, sample_column = "orig.ident") {
   return(invisible(as.data.frame(summary_table)))
 }
 
+select_cell <- function(seurat_obj, identities) {
+  # 获取当前激活的细胞标识
+  current_idents <- as.character(Idents(seurat_obj))
+  
+  # 检查输入的细胞群是否存在于数据中
+  if (!all(identities %in% current_idents)) {
+    stop("部分指定的细胞群在当前的 Idents 中不存在。")
+  }
+  
+  # 选取匹配的细胞
+  selected_cells <- WhichCells(seurat_obj, idents = identities)
+  
+  # 返回子集
+  return(subset(seurat_obj, cells = selected_cells))
+}
 
+# 选择排除特定细胞群
+drop_cell <- function(seurat_obj, identities) {
+  # 获取当前激活的细胞标识
+  current_idents <- as.character(Idents(seurat_obj))
+  
+  # 检查输入的细胞群是否存在于数据中
+  if (!all(identities %in% current_idents)) {
+    stop("部分指定的细胞群在当前的 Idents 中不存在。")
+  }
+  
+  # 获取需要保留的细胞
+  keep_idents <- setdiff(unique(current_idents), identities)
+  kept_cells <- WhichCells(seurat_obj, idents = keep_idents)
+  
+  # 返回子集
+  return(subset(seurat_obj, cells = kept_cells))
+}
 
 
 
