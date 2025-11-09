@@ -9,7 +9,7 @@ JoinLayers和split命令，分别对应的是合并和分割layers，本质为�
 scdata[["RNA"]]=split(scdata[['RNA']],f=scdata$orig.ident)
 
 scdata=scdata %>% NormalizeData() %>%
-    FindVariableFeatures(nfeatures = 3000)%>%
+    FindVariableFeatures(nfeatures =2000)%>%
     ScaleData() %>%  
     RunPCA()  %>%
     IntegrateLayers(HarmonyIntegration) %>%
