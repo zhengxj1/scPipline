@@ -3,6 +3,7 @@ conda activate r_env2
 
 
 snakemake --cores 10 copykat_all
+snakemake --cores 10 infercnv_all
 
 # 或者运行所有样本的无参考CopyKat分析  
 snakemake --cores 10 copykat_predict_all
