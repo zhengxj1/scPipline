@@ -1,45 +1,61 @@
-library(future)
-# check the current active plan
-plan()
-plan("multisession",workers=80)
-plan()
-
-file_avg_matching_pseudobulk_mixture_matrix <- "avg_matching_pseudobulk_mixture_matrix"
-file_sum_matching_pseudobulk_mixture_matrix <- "sum_matching_pseudobulk_mixture_matrix"
-dirway='pseudobulk/'
-dir.create(dirway)
-sData <- SetIdent(sData, value = "orig.ident") 
-matAvgMatchingPseudoBulk <- Seurat::AverageExpression(sData, assays = "RNA", slot = "counts", return.seurat = F)
-
-# write mixture matrix
-write.table(matAvgMatchingPseudoBulk, file = paste0(dirway,file_avg_matching_pseudobulk_mixture_matrix), sep = "\t", col.names = NA, row.names = TRUE)
-
-
-# using summed expression in non-log count space
-# -----------------------
-dfMeta <- sData@meta.data
-dfMeta[, "barcode"] <- rownames(dfMeta)
-sampleIDs <- unique(dfMeta$orig.ident)
-
-dfAllSum <- NULL
-for(sampleID in sampleIDs)
-{
-  cell_barcodes <- dfMeta[dfMeta[, "orig.ident"] == sampleID, "barcode"]
-  sSample <- subset(sData, cells = cell_barcodes)
-  message(paste0("Extracted ", length(cell_barcodes), " cells and ", nrow(sSample), " genes from SAMPLE: ", sampleID))
+pseudobulk <- function(seurat_obj,
+                                     celltype_column = "Celltype",
+                                     specific_celltype = NULL,
+                                     sample_column = "orig.ident",
+                                     min_cells_per_sample = 50,
+                                     slot = "data",
+                                     assay = "RNA") {
   
-  # get summed gene counts
-  dfSum <- as.data.frame(rowSums(GetAssayData(sSample)))
-  colnames(dfSum) <- c(sampleID)
-  dfSum[, "gene"] <- rownames(dfSum)
-  if(is.null(dfAllSum)) {
-    dfAllSum <- dfSum
-  } else {
-    dfAllSum <- dplyr::left_join(dfAllSum, dfSum, by = "gene")
+  # 创建细胞的副本用于操作
+  seurat_subset <- seurat_obj
+  # 统计每个样本的细胞数
+  sample_counts <- table(seurat_subset@meta.data[[sample_column]])
+  valid_samples <- names(sample_counts)[sample_counts >= min_cells_per_sample]
+  
+  if (length(valid_samples) == 0) {
+    warning("没有样本的细胞数达到最小要求 (", min_cells_per_sample, ")")
+    return(NULL)
   }
+  
+  cat("找到 ", length(valid_samples), " 个有效样本 (细胞数 >= ", min_cells_per_sample, "):\n")
+  print(sample_counts[valid_samples])
+  
+  # 只保留有效样本的细胞
+  cells_keep <- colnames(seurat_subset)[seurat_subset@meta.data[[sample_column]] %in% valid_samples]
+  seurat_subset <- subset(seurat_subset, cells = cells_keep)
+  
+  # 使用PseudobulkExpression
+  pseudobulk_matrix <- PseudobulkExpression(
+    object = seurat_subset,
+    assays = assay,
+    slot = slot,
+    group.by = sample_column,  # 按样本分组
+    return.seurat = FALSE,     # 返回矩阵而不是Seurat对象
+    verbose = TRUE
+  )
+  
+  # PseudobulkExpression返回的是列表，提取第一个assay的结果
+  if (is.list(pseudobulk_matrix)) {
+    pseudobulk_matrix <- pseudobulk_matrix[[assay]]
+  }
+  
+  cat("成功创建pseudobulk矩阵: ", nrow(pseudobulk_matrix), " 个基因 x ", 
+      ncol(pseudobulk_matrix), " 个样本\n")
+  
+  return(pseudobulk_matrix)
 }
-# rearrange columns to fit CIBERSORTx format
-dfAllSum <- dfAllSum[, c("gene", sampleIDs)]
+pseudo=pseudobulk(scdata,slot='data',celltype_column = 'level1')
 
-# write mixture matrix
-write.table(dfAllSum, file = paste0(dirway,file_sum_matching_pseudobulk_mixture_matrix,),sep = "\t", row.names = F)
+
+
+
+
+
+
+
+
+
+
+
+
+
