@@ -20,6 +20,27 @@ seq <- c(seq(0.1,0.5, by = 0.1))
 for(res in seq){
     scdata=scdata%>%FindClusters(resolution = res)}
 
+scdata<- IntegrateLayers(
+  scdata,method = CCAIntegration,
+  orig.reduction = "pca", new.reduction = "integrated.cca",
+  verbose = FALSE
+)
+scdata<- IntegrateLayers(
+  scdata, method = RPCAIntegration,
+  orig.reduction = "pca", new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+scdata<- IntegrateLayers(
+  scdata, method = HarmonyIntegration,
+  orig.reduction = "pca", new.reduction = "harmony",
+  verbose = FALSE
+)
+scdata<- IntegrateLayers( scdata, method = FastMNNIntegration,
+  new.reduction = "integrated.mnn",
+  verbose = FALSE
+)
+
+
 scdata=cell_cycle(scdata)
 
   hpca.se <-celldex::HumanPrimaryCellAtlasData()
