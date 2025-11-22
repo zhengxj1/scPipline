@@ -99,7 +99,7 @@ for (sample_name in sample_names) {
     identify_normal_cells <- function(cell_types) {
       normal_patterns <- c("normal", "fibroblast","fibro", "endothelial", "t_cell", "b_cell", 
                            "myeloid", "neutrophil", "stromal","pericyte", "immune")
-      cancer_patterns <- c("tumor", "cancer", "malignant", "carcinoma", "enothelial")
+      cancer_patterns <- c("tumor", "cancer", "malignant", "carcinoma", "epithelial")
       
       normal_types <- character()
       
