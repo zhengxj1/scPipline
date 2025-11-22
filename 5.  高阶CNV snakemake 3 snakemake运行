@@ -1,5 +1,5 @@
-cd /home/jing/Desktop/snakemake/
-conda activate snakemake
+cd /home/jing/Desktop/snakemake/snakemake_cnv_pipeline/
+conda activate r_env2
 
 
 # 运行有参考的CopyKat分析
