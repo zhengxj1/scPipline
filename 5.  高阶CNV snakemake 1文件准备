@@ -86,7 +86,7 @@ for (sample_name in sample_names) {
     
     data.table::fwrite(sample_annot,
                        file = file.path(output_dir, "sample_annotation.txt"),
-                       sep = "\t", row.names = FALSE, quote = FALSE)
+                       sep = "\t", row.names = FALSE, quote = FALSE,col.names = F)
     
     # --------------------------------------------------------------------------
     # 3. 导出参考组文件
@@ -134,7 +134,7 @@ for (sample_name in sample_names) {
     ref_groups_df <- data.frame(ref_groups = normal_cell_types)
     data.table::fwrite(ref_groups_df,
                        file = file.path(output_dir, "ref_groups.txt"),
-                       sep = "\t", row.names = FALSE, quote = FALSE)
+                       sep = "\t", row.names = FALSE, quote = FALSE,col.names=TRUE)
     
     # --------------------------------------------------------------------------
     # 4. 生成质控报告
