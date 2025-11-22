@@ -1,0 +1,25 @@
+cd /home/jing/Desktop/snakemake/
+conda activate snakemake
+
+
+# 运行有参考的CopyKat分析
+snakemake --cores 40 run_copykat
+
+# 或者运行无参考的CopyKat分析
+snakemake --cores 40 run_copykat_predict_cancer_cells
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
