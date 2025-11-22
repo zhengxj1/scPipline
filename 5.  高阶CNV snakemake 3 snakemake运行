@@ -2,11 +2,10 @@ cd /home/jing/Desktop/snakemake/snakemake_cnv_pipeline/
 conda activate r_env2
 
 
-# 运行有参考的CopyKat分析
-snakemake --cores 40 run_copykat
+snakemake --cores 10 copykat_all
 
-# 或者运行无参考的CopyKat分析
-snakemake --cores 40 run_copykat_predict_cancer_cells
+# 或者运行所有样本的无参考CopyKat分析  
+snakemake --cores 10 copykat_predict_all
 
 
 
