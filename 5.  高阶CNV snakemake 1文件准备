@@ -61,11 +61,10 @@ for (sample_name in sample_names) {
     
     # 转换为数据框
     count_df <- as.data.frame(as.matrix(count_matrix))
-    count_df <- cbind(gene = rownames(count_df), count_df)
     
     data.table::fwrite(count_df, 
                        file = file.path(output_dir, "count_matrix.txt"),
-                       sep = "\t", row.names = FALSE, quote = FALSE)
+                       sep = "\t", row.names = T, quote = FALSE)
     
     # --------------------------------------------------------------------------
     # 2. 导出样本注释
