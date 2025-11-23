@@ -1,0 +1,85 @@
+library(NMF)
+library(ggplot2)
+library(pheatmap)
+library(dplyr)
+library(DESeq2)
+####数据处理####
+process_pseudobulk_for_nmf <- function(pseudobulk_matrix, min_samples_expressed = 3) {
+  cat("原始矩阵维度:", dim(pseudobulk_matrix), "\n")
+  
+  # 过滤在至少 min_samples_expressed 个样本中表达的基因
+  genes_to_keep <- rowSums(pseudobulk_matrix > 0) >= min_samples_expressed
+  pseudobulk_filtered <- pseudobulk_matrix[genes_to_keep, ]
+  
+  cat("过滤后矩阵维度:", dim(pseudobulk_filtered), "\n")
+  
+  return(pseudobulk_filtered)
+}
+
+process_pseudobulk=process_pseudobulk_for_nmf(pseudo)
+
+
+####Desq2标准化####
+normalize_with_deseq2 <- function(count_matrix) {
+  # 创建 DESeq2 对象
+  dds <- DESeqDataSetFromMatrix(
+    countData = count_matrix,
+    colData = data.frame(sample = colnames(count_matrix)),
+    design = ~ 1
+  )
+  
+  # 估算size factors并进行标准化
+  dds <- estimateSizeFactors(dds)
+  normalized_counts <- counts(dds, normalized = TRUE)
+  
+  # 方差稳定变换
+  vsd <- vst(dds, blind = TRUE)
+  vsd_matrix <- assay(vsd)
+  
+  # 确保非负（NMF要求）
+  vsd_matrix <- pmax(vsd_matrix, 0)
+  
+  return(vsd_matrix)
+}
+
+nmf_input=normalize_with_deseq2(process_pseudobulk)
+
+
+####NMF####
+run_nmf_analysis <- function(normalized_matrix, k_range = 2:6, nrun = 50) {
+  
+  # 评估不同k值的NMF
+  nmf_evaluation <- nmf(normalized_matrix, 
+                        rank = k_range, 
+                        method = "brunet", 
+                        nrun = nrun, 
+                        .options = "vP",
+                        seed = 123)
+  
+  # 绘制评估指标
+  pdf("NMF_evaluation_metrics.pdf", width = 10, height = 6)
+  plot(nmf_evaluation)
+  dev.off()
+  
+  # 选择最佳k值（基于轮廓系数）
+  silhouette_scores <- sapply(k_range, function(k) {
+    fit <- nmf_evaluation$fit[[as.character(k)]]
+    sil <- silhouette(fit, what = 'consensus')
+    mean(sil[, "sil_width"])
+  })
+  
+  best_k <- k_range[which.max(silhouette_scores)]
+  cat("最佳K值:", best_k, "\n")
+  
+  # 使用最佳k值运行最终NMF
+  final_nmf <- nmf(normalized_matrix, 
+                   rank = best_k, 
+                   method = "brunet", 
+                   nrun = 100,
+                   seed = 123)
+  
+  return(list(nmf_result = final_nmf, 
+              best_k = best_k, 
+              evaluation = nmf_evaluation,
+              silhouette_scores = silhouette_scores))
+}
