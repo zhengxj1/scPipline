@@ -3,7 +3,7 @@ pseudobulk <- function(seurat_obj,
                                      specific_celltype = NULL,
                                      sample_column = "orig.ident",
                                      min_cells_per_sample = 50,
-                                     slot = "data",
+                                     slot = "data",method="aggregate",
                                      assay = "RNA") {
   
   # 创建细胞的副本用于操作
@@ -26,7 +26,7 @@ pseudobulk <- function(seurat_obj,
   
   # 使用PseudobulkExpression
   pseudobulk_matrix <- PseudobulkExpression(
-    object = seurat_subset,
+    object = seurat_subset,method=method,
     assays = assay,
     slot = slot,
     group.by = sample_column,  # 按样本分组
@@ -44,8 +44,7 @@ pseudobulk <- function(seurat_obj,
   
   return(pseudobulk_matrix)
 }
-pseudo=pseudobulk(scdata,slot='data',celltype_column = 'level1')
-
+pseudo=pseudobulk(scdata,slot ='counts',celltype_column = 'level1')
 
 
 
