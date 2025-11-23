@@ -1,0 +1,181 @@
+library(tidyverse)
+library(biomaRt)
+
+# 1. 获取基因注释
+get_gene_info <- function(gene_names) {
+  ensembl <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+  
+  getBM(
+    attributes =c(
+      "hgnc_symbol",           # 基因符号
+      "chromosome_name",       # 染色体名称
+      "start_position",        # 起始位置
+      "end_position",          # 结束位置
+      "strand",                # 链方向
+      "gene_biotype",          # 基因类型
+      "ensembl_gene_id",       # Ensembl基因ID
+      "entrezgene_id",         # Entrez基因ID
+      "description"            # 基因描述
+    ),
+    filters = "hgnc_symbol", 
+    values = gene_names,
+    mart = ensembl
+  ) %>%
+    rename(gene = hgnc_symbol, chr = chromosome_name, gene_type = gene_biotype) %>%
+    mutate(chr = ifelse(chr == "MT", "M", paste0("chr", chr)))
+}
+filter_genes <- function(expr_matrix, 
+                         protein_coding_only = TRUE,
+                         remove_mitochondrial = TRUE,
+                         remove_ribosomal = TRUE, 
+                         remove_xy = TRUE,
+                         min_cpm = 1, 
+                         min_samples = 0.1) {
+  
+  # 获取基因注释
+  gene_info <- get_gene_info(rownames(expr_matrix))
+  
+  # 计算CPM并过滤低表达基因
+  cpm_matrix <- apply(expr_matrix, 2, function(x) (x/sum(x)) * 1e6)
+  keep_expr <- rowSums(cpm_matrix >= min_cpm) >= (ncol(expr_matrix) * min_samples)
+  filtered <- expr_matrix[keep_expr, ]
+  
+  # 构建过滤条件
+  keep_conditions <- rep(TRUE, nrow(gene_info))
+  
+  if(protein_coding_only) {
+    keep_conditions <- keep_conditions & (gene_info$gene_type == "protein_coding")
+  }
+  
+  if(remove_mitochondrial) {
+    keep_conditions <- keep_conditions & (gene_info$chr != "M")
+  }
+  
+  if(remove_ribosomal) {
+    keep_conditions <- keep_conditions & !str_detect(gene_info$gene, "^RPS|^RPL|^MRPS|^MRPL")
+  }
+  
+  if(remove_xy) {
+    keep_conditions <- keep_conditions & !(gene_info$chr %in% c("chrX", "chrY"))
+  }
+  
+  # 应用过滤
+  keep_genes <- gene_info$gene[keep_conditions]
+  final_matrix <- filtered[rownames(filtered) %in% keep_genes, ]
+  
+  # 输出统计信息
+  cat("原始基因:", nrow(expr_matrix), 
+      "→ 过滤后:", nrow(final_matrix), 
+      "(", round(nrow(final_matrix)/nrow(expr_matrix)*100, 1), "%)\n")
+  
+  return(final_matrix)
+}
+
+final_matrix=filter_genes(pseudo)
+
+library(edgeR)
+express_cpm <- log2(cpm(final_matrix)+ 1)
+
+library(NMF)
+k_range <- 2:7
+range(express_cpm)
+nmf_results <- nmf(express_cpm, 
+                   rank = k_range, 
+                   method = "brunet", 
+                   nrun = 50,
+                   .options = "vP",
+                   seed = 123)
+
+dir.create('nmf')
+pdf('nmf/rankplot.pdf')
+consensusmap(nmf_results)
+plot(nmf_results )
+
+
+
+view_gene_expression_by_cluster <- function(express_cpm, nmf_results, genes_of_interest) {
+  # 获取聚类结果
+  clusters <- nmf_results$clusters
+  n_clusters <- length(unique(clusters))
+  
+  # 检查基因是否存在
+  available_genes <- genes_of_interest[genes_of_interest %in% rownames(express_cpm)]
+  
+  if (length(available_genes) == 0) {
+    warning("没有找到任何目标基因")
+    return(NULL)
+  }
+  
+  # 提取基因表达数据
+  gene_expr <- express_cpm[available_genes, , drop = FALSE]
+  
+  # 创建按聚类分组的数据
+  expr_by_cluster <- list()
+  for (gene in available_genes) {
+    cluster_means <- tapply(gene_expr[gene, ], clusters, mean)
+    expr_by_cluster[[gene]] <- cluster_means
+  }
+  
+  # 转换为数据框
+  expr_df <- as.data.frame(expr_by_cluster)
+  expr_df$Cluster <- factor(rownames(expr_df))
+  
+  cat("基因在不同聚类中的平均表达 (log2CPM):\n")
+  print(expr_df)
+  
+  # 可视化
+  plot_gene_expression_by_cluster(expr_df, available_genes)
+  
+  return(expr_df)
+}
+view_gene_expression_by_cluster(final_matrix,nmf_results,genes_of_interest=features)
+
+# 可视化聚类表达
+plot_gene_expression_by_cluster <- function(expr_df, genes) {
+  library(ggplot2)
+  library(reshape2)
+  
+  # 转换数据格式
+  melted_expr <- melt(expr_df, id.vars = "Cluster", 
+                      variable.name = "Gene", value.name = "Expression")
+  
+  p <- ggplot(melted_expr, aes(x = Cluster, y = Expression, fill = Gene)) +
+    geom_bar(stat = "identity", position = "dodge") +
+    theme_minimal() +
+    labs(title = "Gene Expression by NMF Cluster",
+         x = "NMF Cluster", y = "Mean Expression (log2CPM)") +
+    scale_fill_brewer(palette = "Set1") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  print(p)
+  ggsave("gene_expression_by_cluster.pdf", p, width = 10, height = 6)
+  
+  # 热图版本
+  heatmap_data <- as.matrix(expr_df[, genes])
+  rownames(heatmap_data) <- expr_df$Cluster
+  
+  pheatmap(t(heatmap_data),
+           cluster_rows = FALSE,
+           cluster_cols = FALSE,
+           display_numbers = TRUE,
+           number_format = "%.2f",
+           main = "Gene Expression by Cluster",
+           color = colorRampPalette(c("blue", "white", "red"))(50))
+}
+
+
+
+seed = 20230118
+nmf.rank <- nmf(express_cpm, 
+                 rank = 6, 
+                 nrun=100,
+                 seed = seed, 
+                 method = "brunet")
+
+## 提取特征基因
+index <- extractFeatures(nmf.rank,"max") # 能给出选了哪些关键的基因，可以用这些基因再次聚类
+express_cpm1 = express_cpm[unlist(index),]#提取特征基因
+express_cpm1=na.omit(express_cpm1)
+
+group <- predict(nmf.rank) # 提出亚型
+table(group)
