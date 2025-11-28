@@ -108,8 +108,20 @@ n_genes=length(gene_mad)*0.3
   consensusmap(nmf_results)
   plot(nmf_results )
   dev.off()
+  select_best_k <- function(nmf_eval, k_range) {
+  # 基于轮廓系数选择
+  silhouette_scores <- sapply(k_range, function(k) {
+    fit <- nmf_eval$fit[[as.character(k)]]
+    sil <- silhouette(fit, what = 'consensus')
+    mean(sil[, "sil_width"])
+  })
   
-  
+  best_k <- k_range[which.max(silhouette_scores)]
+  cat("最佳K值:", best_k, "(基于轮廓系数)\n")
+  return(best_k)
+}
+best_k <- select_best_k(nmf_results, k_range)
+
   seed = 20230118
   nmf.rank <- nmf(hv_matrix, 
                   rank = 4, 
