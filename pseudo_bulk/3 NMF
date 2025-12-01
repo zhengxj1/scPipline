@@ -137,3 +137,70 @@ best_k <- select_best_k(nmf_results, k_range)
   group <- predict(nmf.rank) # 提出亚型
   table(group)
   meta=as.data.frame(group)
+
+genes_to_check= as.factor(c('ASCL1','TFF3','SOX4','KLF6',
+                            'NEUROD1','NEUROD4',
+                            'POU2F3','ASCL2','SOX9','YBX3','HOXC10',
+                            'YAP1','HNF4A',
+                            'MYC','MYCN','MYCL',
+                            'NOTCH1',
+                            "EPCAM","KRT8","KRT18",
+                            "COL1A1","DCN","LUM","FAP"),levels=c('ASCL1','TFF3','SOX4','KLF6',
+                            'NEUROD1','NEUROD4',
+                            'POU2F3','ASCL2','SOX9','YBX3','HOXC10',
+                            'YAP1','HNF4A',
+                            'MYC','MYCN','MYCL',
+                            'NOTCH1',
+                            "EPCAM","KRT8","KRT18",
+                            "COL1A1","DCN","LUM","FAP"))
+
+gene_expr <- express_cpm[genes_to_check, , drop = FALSE]
+
+# 创建分组注释
+annotation_df <- data.frame(Group = group)
+rownames(annotation_df) <- colnames(express_cpm)
+
+# 绘制热图
+pheatmap::pheatmap(
+  gene_expr,cluster_rows = T,
+  annotation_col = annotation_df,
+  show_colnames = FALSE,
+  scale = 'none',  # 按基因标准化
+  main = "Gene Expression by Group"
+)
+
+group_order <- order(group)
+gene_expr_ordered <- gene_expr[, group_order]
+annotation_df_ordered <- annotation_df[group_order, , drop = FALSE]
+pheatmap::pheatmap(
+  gene_expr_ordered,
+  annotation_col = annotation_df_ordered,
+  show_colnames = FALSE,
+  scale = "none",
+  cluster_cols = FALSE,  # 关闭列聚类，保持分组顺序
+  cluster_rows = TRUE,   # 行仍然聚类
+  main = "Gene Expression by Group (Group-Ordered)"
+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
