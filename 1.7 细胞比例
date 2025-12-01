@@ -60,10 +60,11 @@ ggplot(tab.1, aes(x=Group, y=Estimate)) +
 
 
 ###Calculate cell fractions in different groups(病人样本的比例)
-tab.2 <- cal_fraction(scdata,'level2','orig.ident')
+dir='cell_fraction'
+tab.2 <- cal_fraction(scdata,'level1','orig.ident')
 colnames(tab.2)[4] <- "Patient_ID"
 
-clin_info <- unique(scdata@meta.data[, c("orig.ident", "Patho")])
+clin_info <- unique(scdata@meta.data[, c("orig.ident", "ANP")])
 colnames(clin_info)[1] <- "Patient_ID"
 colnames(clin_info)[2] <- "Group"
 
@@ -71,67 +72,190 @@ table.plot <- merge(tab.2, clin_info, by = "Patient_ID")
 group_levels <- unique(table.plot$Group)
 group_levels <- sort(group_levels)  # 可选：让分组有序
 table.plot$Group <- factor(table.plot$Group, levels = group_levels)
-Group_color_panel <- setNames( c("#228B22","#FF4500","#757bc8"),group_levels)
+Group_color_panel <- setNames( c("#228B22","#FF4500","#757bc8",'red'),group_levels)
+patient_order <- unique(table.plot[order(table.plot$Group), "Patient_ID"])
+table.plot$Patient_ID <- factor(table.plot$Patient_ID, levels = patient_order)
+cell_type_colors <- setNames(
+  c("#A6CEE3", "#1F78B4", "#B2DF8A", "#33A02C", "#FB9A99", "#E31A1C", "#FDBF6F", "#FF7F00", "#CAB2D6", "#6A3D9A"), 
+  unique(table.plot$cell)
+)
 
-p1<- ggplot(tab.1, aes(x=Group, y=Estimate)) +
-  geom_bar(stat = "identity", aes(fill=Group)) +
-  scale_fill_manual(name = "Group", values = Group_color_panel) + facet_grid(~ cell) + 
-  theme_bw() + 
-  theme(axis.text.x = element_text(size=13,angle = 45, hjust=1, vjust=1), axis.text.y = element_text(size=13),axis.ticks.length = unit(0.2,"cm")) + 
-  xlab("") + ylab("Cellular fraction (%) of all cells") +
-  theme(axis.title.y=element_text(size=13),strip.text = element_text(size = 13))+
-  geom_errorbar(aes(ymin=lower, ymax=upper), width=.2,position=position_dodge(0.05))
+# --- 1. 左图：细胞比例百分比堆积条形图 (p1_stacked) ---
+p1_stacked_flip <- ggplot(table.plot, aes(y = Patient_ID, x = Estimate, fill = cell)) +
+  # 绘制堆积条形图，X 轴代表比例，Y 轴代表样本
+  geom_bar(stat = "identity", position = "fill", linewidth = 0.2, color = "white") + 
+  
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = cell_type_colors) +
+  
+  labs(
+    title = "", # 标题留给右图
+    y = "Patient ID (Ordered by Group)", # 在左图显示 Y 轴标签
+    x = "Cell Type Proportion",
+    fill = "Cell Type"
+  ) +
+  theme_classic() + 
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    # 保持 Y 轴可见
+    axis.text.y = element_text(size = 8), 
+    axis.ticks.y = element_line(color = "black"),
+    axis.line.y = element_line(color = "black"),
+    # 移除右侧边距和 Y 轴线，以便与右图无缝连接
+    axis.line.y.right = element_blank(),
+    plot.margin = unit(c(0.5, 0, 0.5, 0.5), "cm"), 
+    legend.position = "bottom" # 调整图例位置
+  )
 
-dir.create(paste(dir,"plot_ouf", sep=""))
-pdf(paste(dir,"plot_out/all_cell_across_treatment3.pdf", sep=""),width = 16,height = 5)
-p1+geom_point(data=table.plot,aes(x=Group, y=Estimate,color=Patient_ID),size = 1.5)
+# --- 2. 右图：样本总细胞数条形图 (p2_count_flip) ---
+# 翻转图表，Y 轴为 Patient_ID，X 轴为 Total_Cells
+
+p2_count_flip <- ggplot(cell_count_df, aes(y = Patient_ID, x = Total_Cells, fill = Group)) +
+  # 绘制条形图
+  geom_bar(stat = "identity", color = "gray20", linewidth = 0.3) + 
+  
+  scale_fill_manual(values = Group_color_panel) +
+  
+  labs(
+    title = "Sample Cell Count and Composition", # 整个组合图的主标题
+    y = "", # 移除 Y 轴标签，由左侧 p1_stacked_flip 显示
+    x = "Total Cells (N)",
+    fill = "Group"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    # 隐藏 Y 轴的标签和刻度，实现无间距连接
+    axis.text.y = element_blank(), 
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(), # 移除 Y 轴线
+    # 移除左侧边距，实现无间距连接
+    plot.margin = unit(c(0.5, 0.5, 0.5, 0), "cm"),
+    legend.position = "bottom" # 调整图例位置
+  )
+
+# --- 3. 组合图表 (使用 patchwork: 水平组合) ---
+# 组合顺序：p1_stacked_flip 在左，p2_count_flip 在右
+combined_plot_flip <- p1_stacked_flip + p2_count_flip + 
+  plot_layout(
+    widths = c(3, 1), # 设置相对宽度 (比例图占 3/4，计数图占 1/4)
+    guides = 'collect' 
+  ) 
+
+# --- 保存文件 ---
+dir.create(paste(dir,"plot_out", sep=""))
+# 调整宽度和高度适应翻转的图表
+pdf(paste(dir,"plot_out/celltype_group.pdf", sep=""), width = 12, height = 16) 
+print(combined_plot_flip)
 dev.off()
 
 
-ggplot(table.plot, aes(x=cell, y=Estimate,fill = Group)) +
-  stat_summary(fun.y = mean, fun.ymin = mean, fun.ymax = mean, 
-               geom = 'bar', width = 0.3, size = 0.3,fill = 'transparent') + 
-  stat_summary(fun.data = function(x) median_hilow(x, 0.5), 
-               geom = 'errorbar', width = 0.25, size = 0.2) +  
-  geom_jitter(size = 1.5, width = 0.2,stat = "identity") +  
-  scale_fill_manual(name = "Group", values = Group_color_panel) + facet_grid(~ cell) +
+####细胞亚群差异####
+group_levels <- c(unique(table.plot$Group)) # 确保顺序和名称正确
+comparison_list <- list()
+
+for (i in 1:(length(group_levels) - 1)) {
+  for (j in (i + 1):length(group_levels)) {
+    comparison_list <- append(comparison_list, list(c(group_levels[i], group_levels[j])))
+  }
+}
+stat.test <- table.plot %>%
+  group_by(cell) %>% 
+  wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
+  adjust_pvalue(method = "fdr") %>% 
+  add_xy_position(x = "cell", dodge = 0.8) %>% 
+  # 格式化 P 值，用于标签显示
+  mutate(label = format.pval(p.adj, digits = 3, eps = 0.001))
+
+p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
+  # 绘制箱线图
+  geom_boxplot(
+    aes(color = Group, outlier.colour = NA), 
+    width = 0.6, 
+    position = position_dodge(0.75)
+  ) +
+  geom_jitter(
+    aes(color = Group), 
+    size = 1.5, 
+    position = position_jitterdodge(dodge.width = 0.75)
+  ) +
+  stat_pvalue_manual(
+    stat.test, 
+    label = "label", 
+    tip.length = 0.01,
+    bracket.size = 0.4,
+    size = 4,
+    vjust = 0.5,
+    hide.ns = FALSE
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(scale = 1), # scale=1 意味着不对数据进行乘100的操作
+    expand = expansion(mult = c(0.05, 0.15))
+  ) +
+  # 颜色和比例设置
+  scale_color_manual(name = "Group", values = Group_color_panel) +
   theme_bw() + 
-  theme(axis.text.x = element_text(size=13,angle = 45, hjust=1, vjust=1), axis.text.y = element_text(size=13),axis.ticks.length = unit(0.2,"cm")) + 
-  xlab("") + ylab("Cellular fraction (%) of all cells") +
-  theme(axis.title.y=element_text(size=13),strip.text = element_text(size = 13))
+  theme(
+    axis.text.x = element_text(angle =90, hjust = 1),
+    axis.ticks.length = unit(0.3, "cm"),
+    plot.margin = unit(c(3, 1, 1, 1), "cm"), 
+    legend.position = "right"
+  ) + 
+  xlab("") + 
+  ylab("Cellular fraction (%) of all cells") +
+  theme(axis.title.y = element_text(size = 15))
 
-# plot
-p2<- ggplot(table.plot) +
-  geom_boxplot(aes(x=cell, y=Estimate,color=Group,outlier.colour = NA),width = 0.6,position=position_dodge(0.75))+
-  geom_jitter(aes(x=cell, y=Estimate,color=Group),size = 1.5, position = position_jitterdodge())+
-  scale_color_manual(name="Group",values = Group_color_panel)+
-  theme_bw() +  
-  theme(axis.text.x = element_text(size=13), axis.text.y = element_text(size=13),axis.ticks.length = unit(0.3,"cm")) + 
-  xlab("") + ylab("Cellular fraction (%) of all cells") +
-  theme(axis.title.y=element_text(size=15),strip.text = element_text(size = 13))
-# Save plot 
-ggsave(p2, filename = paste(dir,"plot_out/all_cell_across_treatment2.pdf", sep=""),width = 20, height = 6)
+pdf(paste(dir,"plot_out/celltype_group_pvalue.pdf", sep=""), width =6, height = 5) 
+print(p_final_manual)
+dev.off()
 
+####
+stat.test.all <- table.plot %>%
+  group_by(cell) %>% # 对每个细胞类型单独进行统计检验
+  wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
+  adjust_pvalue(method = "fdr") %>% # 多重检验校正
+  add_xy_position(x = "Group", dodge = 0.8) %>% # 自动计算支架的 X/Y 轴位置
+  # 格式化 P 值，确保它是一个可读的数值标签
+  mutate(label = format.pval(p.adj, digits = 3, eps = 0.001))
 
-library(ggsignif)
-compaired <- list(c("Chondro","Mix"),c("Chondro","Osteo"),c("Mix","Osteo"))
-ps <- list()
+# --- 2. 循环绘制并保存图表 (使用 stat_pvalue_manual) ---
+
+pdf(paste0(dir,"plot_out/all_cell_fraction_each_celltype.pdf"), height = 5, width = 4)
 for(i in unique(table.plot$cell)){
-  ps[[i]]<- ggplot(subset(table.plot,cell==i),aes(x=Group, y=Estimate,color=Group)) +
-    geom_boxplot(width = 0.5,position=position_dodge(0.75),outlier.colour = NA)+
-    geom_jitter(size = 1.5, position = position_jitterdodge())+
-    scale_color_manual(name="Group",values = Group_color_panel)+
-    theme_bw() +  
-    theme(axis.text.x = element_text(size=13,angle = 45, hjust=1, vjust=1), axis.text.y = element_text(size=13),axis.ticks.length = unit(0.3,"cm")) + 
-    labs(x="",y="Cellular fraction (%) of all cells",title=i) +
-    theme(axis.title.y=element_text(size=15),strip.text = element_text(size = 13))+
-    geom_signif(comparisons = compaired,step_increase = 0.1,map_signif_level = F,test = wilcox.test)
+  stat.temp <- subset(stat.test.all, cell == i)
+  p <- ggplot(subset(table.plot, cell == i), aes(x = Group, y = Estimate, color = Group)) +
+    geom_boxplot(width = 0.5, position = position_dodge(0.75), outlier.colour = NA) +
+    geom_jitter(size = 1.5, position = position_jitterdodge(dodge.width = 0.75)) +
+    stat_pvalue_manual(
+      stat.temp, 
+      label = "label", # 使用预计算的 P 值数值标签
+      y.position = stat.temp$y.position, # 使用 rstatix 计算出的 Y 轴位置
+      tip.length = 0.01,
+      bracket.size = 0.4,
+      size = 3,
+      vjust = 0.5,
+      hide.ns = FALSE # 强制显示所有 P 值，包括不显著的 (NS)
+    ) +
+    scale_color_manual(name = "Group", values = Group_color_panel) +
+    scale_y_continuous(
+      labels = scales::label_percent(scale = 1), # scale=1 意味着不对数据进行乘100的操作
+      expand = expansion(mult = c(0.05, 0.15))
+    ) +
+    theme_bw() + 
+    theme(
+      axis.text.x = element_text(size = 10, angle =90, hjust = 1, vjust = 1), 
+      axis.text.y = element_text(size = 10),
+      axis.ticks.length = unit(0.3, "cm"),
+      axis.title.y = element_text(size = 12),
+      plot.margin = unit(c(1.5, 0.5, 0.5, 0.5), "cm"), # 增大顶部边距
+      legend.position = "none" # 在循环图中通常隐藏图例
+    ) + 
+    labs(x = "", y = "Cellular fraction of all cells", title = i)
+  
+  print(p)
 }
 
-pdf(paste0(dir,"plot_out/all_cell_fraction_each_cell.pdf"),height=5,width=4)
-for(i in unique(table.plot$cell)){print(ps[[i]])}
 dev.off()
-
 
 # plot
 p3<- ggplot(table.plot) +
