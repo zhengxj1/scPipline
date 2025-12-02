@@ -4,6 +4,8 @@ conda activate r_env2
 
 snakemake --cores 10 copykat_all
 snakemake --cores 10 infercnv_all
+snakemake --cores 10 copykat_all
+snakemake --cores 160 copykat_predict_all
 
 snakemake --cores 10 copykat_all --rerun-incomplete
 snakemake --cores 10 copykat_all --rerun-incomplete
