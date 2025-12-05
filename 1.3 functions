@@ -360,9 +360,54 @@ drop_cell <- function(seurat_obj, identities) {
   return(subset(seurat_obj, cells = kept_cells))
 }
 
+func_bar = function(var_df, var_x, var_fill, var_pos, var_cols, celltype) {
+  # create barplot
+  p1 = ggplot(var_df) +
+    geom_bar(aes_string(x = var_x, fill = var_fill), position = var_pos) + 
+    xlab("") + ylab("") + scale_fill_manual(values = var_cols) +
+    theme(axis.ticks.x = element_blank(), axis.title.y = element_blank(), 
+          panel.background = element_blank(),axis.title.x = element_blank(), 
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, margin = margin(2,0,0,0, "pt")), axis.ticks = element_blank(), 
+          legend.title = element_blank())
+  # theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+  #         legend.text = element_text(),
+  #         panel.background = element_blank())
+  
+  # save the plot
+  ggsave(p1, file = paste0(save_path, "/p_bar", celltype,"_", var_pos, "_", var_fill, "_", var_x, ".pdf"), width = 4, height = 3) #12, 6.5
+  ggsave(p1, file = paste0(save_path, "/p_bar", celltype,"_", var_pos, "_", var_fill, "_", var_x, ".png"), width = 4, height = 3) #12, 6.5
+  return(p1)
+}
 
+func_cluster_vst = function(tum_int = seu_object, var_split = var_split, dims = dims, k.param = k.param, markers1 = fts1, markers2 = fts2, 
+                            markers3 = fts3, markers4 = fts4,
+                            var_scale = var_scale,
+                            cols = colors_canv,
+                            ref_set = NULL,
+                            save_path = save_path){
+  
+  DefaultAssay(tum_int) <- "RNA"
+  message("splitting object....1/8")
+  tum.sep.list   <- SplitObject(object = tum_int, split.by = var_split)
+  reference.list <- tum.sep.list[names(tum.sep.list)]
+  
+  #var_regex = '^HLA-|^IG[HJKL]|^RNA|^MT|^RP'
+  var_regex = "TR[ABDG][VDJ]|^IG[HJKL]|PLCG2"
+  stress_sig = list(c("JUNB", "JUN", "FOS","FOSB", "DNAJB1", "HSPA1A", "HSPA1B", "CXCL8","CXCL1","HMOX1","SAT1","SOD2","CXCL3","AKR1C1","GAPDH","TXN","CXCL2","EDNRB","MEDAG","CD59",    
+                  "EIF5A","CLEC2B","TXNRD1","TPI1","SERPINE1", "SLC43A3","PRDX1","PGAM1","WTAP","ADRM1","EIF3I","PRELID1","RAD23A",  
+                  "TUBB","PSMB2","ATP1A1","MPZL1","NEAT1","PIM3","AKR1C2","HSPA5"))
+  
+  message("normalizing object....2/8")
+  for (i in 1:length(tum.sep.list)) {
+    message(i)
+    reference.list[[i]] <- NormalizeData(reference.list[[i]])
+    reference.list[[i]] <- AddModuleScore(reference.list[[i]], features = stress_sig, assay = "RNA", name = "stress_mod_rna")
+    reference.list[[i]] <- FindVariableFeatures(reference.list[[i]], selection.method = "vst", nfeatures = 5000)
+    reference.list[[i]]@assays$RNA@var.features = reference.list[[i]]@assays$RNA@var.features[!str_detect(reference.list[[i]]@assays$RNA@var.features, var_regex)]
+    reference.list[[i]]@assays$RNA@var.features = reference.list[[i]]@assays$RNA@var.features[!reference.list[[i]]@assays$RNA@var.features %in% stress_sig]
+  }
 
-
+  tum.integrated.ns = ScaleData(tum.integrated.ns, assay = "integrated", vars.to.regress = var_scale, features = rownames(tum.integrated.ns@assays$integrated@data)) # no scaling # no scaling
 
 
 
