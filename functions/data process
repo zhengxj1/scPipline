@@ -1,25 +1,3 @@
-get_gene_info <- function(gene_names) {
-  ensembl <- biomaRt::useMart("ensembl", dataset = "hsapiens_gene_ensembl")
-  
-  biomaRt::getBM(
-    attributes =c(
-      "hgnc_symbol",           # 基因符号
-      "chromosome_name",       # 染色体名称
-      "start_position",        # 起始位置
-      "end_position",          # 结束位置
-      "strand",                # 链方向
-      "gene_biotype",          # 基因类型
-      "ensembl_gene_id",       # Ensembl基因ID
-      "entrezgene_id",         # Entrez基因ID
-      "description"            # 基因描述
-    ),
-    filters = "hgnc_symbol", 
-    values = gene_names,
-    mart = ensembl
-  ) %>%
-    rename(gene = hgnc_symbol, chr = chromosome_name, gene_type = gene_biotype) %>%
-    mutate(chr = ifelse(chr == "MT", "M", paste0("chr", chr)))
-}
 filter_genes <- function(expr_matrix, 
                          protein_coding_only = TRUE,
                          remove_mitochondrial = TRUE,
@@ -29,31 +7,66 @@ filter_genes <- function(expr_matrix,
                          min_samples = 0.1) {
   
   # 获取基因注释
-  gene_info <- get_gene_info(rownames(expr_matrix)) 
+  detailed_info <- org.Hs.eg.db::select(org.Hs.eg.db,
+                          keys = rownames(expr_matrix),
+                          columns = c("SYMBOL", "GENENAME", "GENETYPE", 
+                                      "CHR", "CHRLOC", "CHRLOCEND", 
+                                      "ENSEMBL", "ENTREZID", "UNIPROT"),
+                          keytype = "SYMBOL")
+  
+  
   # 计算CPM并过滤低表达基因
   cpm_matrix <- apply(expr_matrix, 2, function(x) (x/sum(x)) * 1e6)
   keep_expr <- rowSums(cpm_matrix >= min_cpm) >= (ncol(expr_matrix) * min_samples)
   filtered <- expr_matrix[keep_expr, ]
   # 构建过滤条件
+  gene_info=detailed_info
   keep_conditions <- rep(TRUE, nrow(gene_info))
   if(protein_coding_only) {
-    keep_conditions <- keep_conditions & (gene_info$gene_type == "protein_coding")
-  }
-  if(remove_mitochondrial) {
-    keep_conditions <- keep_conditions & (gene_info$chr != "M")
+    keep_conditions <- keep_conditions & (gene_info$GENETYPE == "protein-coding")
   }
   if(remove_ribosomal) {
-    keep_conditions <- keep_conditions & !str_detect(gene_info$gene, "^RPS|^RPL|^MRPS|^MRPL")
+    keep_conditions <- keep_conditions & !str_detect(gene_info$SYMBOL, "^RPS|^RPL|^MRPS|^MRPL|^MT")
   }
+  
   if(remove_xy) {
-    keep_conditions <- keep_conditions & !(gene_info$chr %in% c("chrX", "chrY"))
+    keep_conditions <- keep_conditions & !(gene_info$CHR %in% c("X", "Y"))
   }
+  
   # 应用过滤
-  keep_genes <- gene_info$gene[keep_conditions]
+  keep_genes <- gene_info$SYMBOL[keep_conditions]
   final_matrix <- filtered[rownames(filtered) %in% keep_genes, ]
+  
   # 输出统计信息
   cat("原始基因:", nrow(expr_matrix), 
       "→ 过滤后:", nrow(final_matrix), 
       "(", round(nrow(final_matrix)/nrow(expr_matrix)*100, 1), "%)\n")
+  
   return(final_matrix)
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
