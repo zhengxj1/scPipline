@@ -1,4 +1,4 @@
-function(df, sample_col, category_cols, title = "Sankey Diagram") {
+plot_sankey=function(df, sample_col, category_cols, title = "Sankey Diagram") {
     # 1. 数据清洗：选择需要的列并去除含 NA 的行
     df_clean <- df %>%
         dplyr::select(all_of(c(sample_col, category_cols))) %>%
