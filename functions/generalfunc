@@ -40,6 +40,49 @@ function(df, sample_col, category_cols, title = "Sankey Diagram") {
     return(p)
 }
 
+library(mclust)      # 用于计算 ARI
+library(aricode)    # 用于计算 NMI (速度比其他包快)
+library(vcd)        # 用于计算 Cramer's V
+library(pheatmap)   # 用于热图可视化
+library(dplyr)
+
+calculate_group_consistency <- function(df, category_cols) {
+  # 确保列名存在并剔除缺失值
+  data <- df %>%
+    dplyr::select(all_of(category_cols)) %>%
+    tidyr::drop_na()
+  
+  # 1. 计算成对的一致性矩阵
+  n <- length(category_cols)
+  ari_matrix <- matrix(1, n, n, dimnames = list(category_cols, category_cols))
+  nmi_matrix <- matrix(1, n, n, dimnames = list(category_cols, category_cols))
+  
+  for (i in 1:(n - 1)) {
+    for (j in (i + 1):n) {
+      col1 <- as.character(data[[category_cols[i]]])
+      col2 <- as.character(data[[category_cols[j]]])
+      
+      # 计算 ARI 和 NMI
+      ari_val <- mclust::adjustedRandIndex(col1, col2)
+      nmi_val <- aricode::NMI(col1, col2)
+      
+      ari_matrix[i, j] <- ari_matrix[j, i] <- ari_val
+      nmi_matrix[i, j] <- nmi_matrix[j, i] <- nmi_val
+    }
+  }
+  
+  # 2. 打印卡方检验 P 值 (仅针对前两列作为演示，或者循环输出)
+  cat("--- Pairwise Association Tests (Chi-square) ---\n")
+  if(n >= 2) {
+    tab <- table(data[[category_cols[1]]], data[[category_cols[2]]])
+    chi <- chisq.test(tab)
+    cat(paste0("Comparison: ", category_cols[1], " vs ", category_cols[2], "\n"))
+    cat(paste0("P-value: ", format.pval(chi$p.value), "\n\n"))
+  }
+  
+  # 3. 返回结果列表
+  return(list(ARI = ari_matrix, NMI = nmi_matrix))
+}
 
 
 
