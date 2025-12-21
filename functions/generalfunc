@@ -1,0 +1,49 @@
+function(df, sample_col, category_cols, title = "Sankey Diagram") {
+    # 1. 数据清洗：选择需要的列并去除含 NA 的行
+    df_clean <- df %>%
+        dplyr::select(all_of(c(sample_col, category_cols))) %>%
+        tidyr::drop_na()
+    
+    # 2. 统计频数
+    # 我们需要计算每一条“路径”上的样本总数
+    sankey_data <- df_clean %>%
+        dplyr::group_by(across(all_of(category_cols))) %>%
+        dplyr::summarise(Freq = n(), .groups = "drop")
+    
+    # 3. 构造映射关系
+    # ggalluvial 在处理多列时，aes(axis1=..., axis2=...) 需要明确指定
+    # 为了动态处理，我们将数据转换为长格式（lodes）
+    data_long <- to_lodes_form(
+        as.data.frame(sankey_data),
+        key = "Survey",
+        value = "Response",
+        id = "Cohort",
+        axes = 1:length(category_cols)
+    )
+    
+    # 4. 绘图
+    p <- ggplot(data_long,
+                aes(x = Survey, stratum = Response, alluvium = Cohort, y = Freq)) +
+        # 绘制流向（连线）
+        geom_alluvium(aes(fill = Response), width = 1/4, alpha = 0.5) +
+        # 绘制矩形块（柱子）
+        geom_stratum(width = 1/4, fill = "white", color = "grey") +
+        # 添加文字标签
+        geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+        # 调整坐标轴
+        scale_x_discrete(limits = category_cols, expand = c(.05, .05)) +
+        theme_minimal() +
+        labs(title = title, y = "Sample Count", x = "") +
+        theme(panel.grid = element_blank(), 
+              legend.position = "none") # 类别多时建议关闭图例，直接看柱子上的标签
+    
+    return(p)
+}
+
+
+
+
+
+
+
+
