@@ -25,6 +25,90 @@ degs = data.table(markes)
 dir.create(save_path)
 saveRDS(degs, file =paste0(save_path,'/degs_malignant_cluster.rds') )
 
+library(scRNAtoolVis)
+jjVolcano(diffData = degs,
+          log2FC.cutoff = 0.25, 
+          size  = 3.5, #设置点的大小
+          fontface = 'italic', #设置字体形式
+          #aesCol = c('purple','orange'), #设置点的颜色
+          tile.col = Cat_Col, #设置cluster的颜色
+          #col.type = "adjustP", #设置矫正方式
+          topGeneN = 5 #设置展示topN的基因
+)
+ggsave("jjVolcano.pdf",path = "./Allmakers and GSEA/VolcanoPlot")
+
+top10 <- degs%>% group_by(cluster) %>%  filter(avg_log2FC > 0& p_val_adj<0.05) %>%top_n(w =avg_log2FC, n =10)
+write.csv(top10,file="./Allmakers and GSEA/Allmakers.csv")
+####Heatmap####
+library(ComplexHeatmap)
+group.by="NMF3"
+heatmap_plot_markers=function(scRNA_harmony,markers,group.by=group.by){
+  dir.create("./Allmakers and GSEA")
+  mean_gene_exp <- AverageExpression(scRNA_harmony,assays = 'RNA',slot = 'data',
+                                     features = markers,
+                                     group.by = group.by) %>%data.frame() %>%as.matrix()
+  # add colnames
+  colnames(mean_gene_exp) <-str_sub(colnames(mean_gene_exp),5)
+  colnames(mean_gene_exp)=gsub("\\.\\.", "_", colnames(mean_gene_exp))
+  mean_gene_exp=as.matrix(mean_gene_exp)
+  # Z-score
+  mean_gene_matrix <- as.matrix(mean_gene_exp)
+  a=t(mean_gene_matrix)
+  scaled_matrix <- scale(a, center = TRUE, scale = TRUE)
+  htdf <- t(scaled_matrix)
+  # color
+  col_fun =colorRamp2::colorRamp2(c(min(htdf), median(htdf), max(htdf)), c("#0099CC", "white", "#CC0033"))
+  anno_col <-Cat_Col[1:length(colnames(htdf))]
+  names(anno_col) <- as.character(colnames(htdf))
+  column_ha = HeatmapAnnotation(cluster = colnames(htdf), col =list(cluster = anno_col))
+  pdf(file="./Allmakers and GSEA/Heatmap of averge allmarkers.pdf",width =5height =length(anno_col)*2)
+  print(Heatmap(htdf,name = "Z-score",top_annotation = column_ha,
+                cluster_columns = F,cluster_rows = T,
+                row_title = "Marker genes",
+                row_names_gp = gpar(fontface = 'italic',fontsize = 10),
+                row_names_side = 'left',
+                border = T,
+                rect_gp = gpar(col = "white", lwd = 1),
+                column_names_side = 'top',
+                column_names_rot = 45,
+                col = col_fun))
+  dev.off()
+}
+top=top10$gene
+heatmap_plot_tops=function(scRNA_harmony,group.by=group.by){
+  mean_gene_exp <- AverageExpression(scRNA_harmony,assays = 'RNA',
+                                     features = top,
+                                     group.by = group.by,
+                                     slot = 'data') %>%data.frame() %>%as.matrix()
+  # add colnames
+  colnames(mean_gene_exp) <-str_sub(colnames(mean_gene_exp),5)
+  colnames(mean_gene_exp)=gsub("\\.\\.", "_", colnames(mean_gene_exp))
+  mean_gene_exp=as.matrix(mean_gene_exp)
+  # Z-score
+  mean_gene_matrix <- as.matrix(mean_gene_exp)
+  a=t(mean_gene_matrix)
+  scaled_matrix <- scale(a, center = TRUE, scale = TRUE)
+  htdf <- t(scaled_matrix)
+  # color
+  col_fun =colorRamp2::colorRamp2(c(min(htdf), median(htdf), max(htdf)), c("#0099CC", "white", "#CC0033"))
+  anno_col <-Cat_Col[1:length(colnames(htdf))]
+  names(anno_col) <- as.character(colnames(htdf))
+  column_ha = HeatmapAnnotation(cluster = colnames(htdf), col =list(cluster = anno_col))
+  pdf(file="./Allmakers and GSEA/Heatmap of tops.pdf",width = 5,height =length(anno_col))
+  print(Heatmap(htdf,name = "Z-score",top_annotation = column_ha,
+                  cluster_columns = F,cluster_rows =T,
+                row_title = "TOP DEGs",
+                row_names_gp = gpar(fontface = 'italic',fontsize = 6),
+                row_names_side = 'left',
+                border = T,
+                rect_gp = gpar(col = "white", lwd = 1),
+                column_names_side = 'top',
+                column_names_rot = 45,
+                col = col_fun))
+  dev.off()
+}
+heatmap_plot_markers(sc,markers,group.by)
+heatmap_plot_tops(sc,group.by)
 
 ### EnrichR ####
 deg_type = 'sc' 
@@ -432,11 +516,7 @@ degs_sc = readRDS(file = 'degs_malignant_cluster.rds')
 degs_sc = degs_sc[avg_log2FC > 0.5 & pct.1 > pct.2]
 
 sele_sc = NULL
-for(cl0 in 0:5){
-  degs0 = degs_sc[cluster == cl0]
-  degs1 = degs_limma[cluster == cl0]
-  sele_sc = unique(c(sele_sc, degs0$gene[1:15]))
-}
+
 seurat.rna = ScaleData(seurat.rna, features = csele_sc)
 seurat.down = subset(seurat.rna, down = 100)
 pd <- DoHeatmap(seurat.down, features = sele_sc, disp.min = -2, disp.max = 2) +
