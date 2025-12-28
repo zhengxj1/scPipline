@@ -1,13 +1,13 @@
 .libPaths()
-
-
-
-
-
-linux
-.libPaths('/home/jing/anaconda3/lib/R/library') #base Seurat V5
-
-.libPaths('/home/jing/anaconda3/envs/R4.2/lib/R/library') #Seurat V4
-
-.libPaths('/home/jing/anaconda3/envs/SCP_env/lib/R/library') #SCP Seurat V5
-
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+.libPaths("//home/jing/anaconda3/envs/R4.2/lib/R/library")
