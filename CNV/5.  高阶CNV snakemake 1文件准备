@@ -58,3 +58,4 @@ results <- sapply(sample_names, function(x) {
 
 # --- 简易日志 ---
 cat("完成:", sum(results), "成功,", sum(!results), "失败\n")
+
