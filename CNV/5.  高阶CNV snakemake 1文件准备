@@ -30,7 +30,7 @@ process_sample <- function(sn, obj) {
   
   # 3. 导出注释 (cell_id, cell_type, sample)
   meta <- smp@meta.data
-  cell_types <- if("cell_type" %in% colnames(meta)) meta$cell_type else paste0("cluster_", Idents(smp))
+  cell_types <- if("celltypes" %in% colnames(meta)) meta$celltypes else paste0("cluster_", Idents(smp))
   
   annot <- data.frame(cell_id = rownames(meta), cell_type = cell_types, sample = sn)
   fwrite(annot, file.path(out, "sample_annotation.txt"), 
