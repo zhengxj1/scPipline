@@ -1,7 +1,13 @@
-####mycolor#####source("F:/BaiduSyncdisk/R code/mycolors.R")
 colorlist <- list(
   color_qualitative = list(
     C_5=c("#89c8e8","#caa2f4","#1f78b4","#6a3d9a","#8acc72"),
+    C_Set1_9=c("#E41A1C","#377EB8","#4DAF4A","#984EA3","#FF7F00",
+               "#FFFF33","#A65628","#F781BF","#999999"),
+    C_Set2_8=c("#66C2A5", "#FC8D62", "#8DA0CB", "#E78AC3", "#A6D854",
+               "#FFD92F", "#E5C494", "#B3B3B3"),
+    C_Set3_12=c("#8DD3C7", "#FFFFB3", "#BEBADA", "#FB8072", 
+                "#80B1D3", "#FDB462", "#B3DE69", "#FCCDE5",
+                "#D9D9D9", "#BC80BD", "#CCEBC5", "#FFED6F"),
     C_9=c("#ebd57c","#e18748","#ed4437","#fe9e37","#b24646",
             "#96873b","#b49d99","#b37557","#fc9a9a"),
     C_12=c("#ea5c6f","#f7905a","#e187cb","#fb948d","#e2b159",
@@ -21,7 +27,6 @@ colorlist <- list(
     color=c('#00FFFF', '#222222', '#F3C300', '#875692', '#F38400', '#A1CAF1',
             '#BE0032', '#C2B280', '#848482', '#008856', '#E68FAC', '#0067A5', '#F99379', '#604E97', '#F6A600',
             '#B3446C', '#DCD300', '#882D17', '#8DB600', '#654522', '#E25822', '#2B3D26'),
-    
     C_36 = c('#E5D2DD', '#53A85F', '#F1BB72', '#F3B1A0', '#D6E7A3',
                 '#57C3F3', '#476D87', '#E95C59', '#E59CC4', '#AB3282',
                 '#23452F', '#BD956A', '#8C549C', '#585658', '#9FA3A8',
@@ -70,6 +75,9 @@ colorlist <- list(
     color_gradient = list(
       color_gradient1 = c("#350048", "#FCE51D"), # 简单的深紫到亮黄
       color_gradient3 = colorRampPalette(c("#3288BD", "white", "#D53E4F"))(50), # 蓝-白-红 渐变（50级）
-      color_gradient4 = "viridis_magma_dark_high" # Placeholder for scCustomize or a specific R color palette
+      color_gradient4 = "viridis_magma_dark_high", # Placeholder for scCustomize or a specific R color palette
+      color_gradient5 =c('#330066','#336699','#66CC66','#FFCC33')
     )
 )
+
+              
