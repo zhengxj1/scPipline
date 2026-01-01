@@ -14,19 +14,30 @@ if (!file.exists(seurat_file)) stop("文件不存在")
 seurat_obj <- qs::qread(seurat_file)
 sample_names <- unique(seurat_obj$orig.ident)
 
-# --- 核心处理函数 ---
+library(data.table)
+library(Seurat)
 process_sample <- function(sn, obj) {
   # 1. 子集提取与目录创建
   message("Processing: ", sn)
   smp <- subset(obj, orig.ident == sn)
   out <- file.path(output_base_dir, paste0("input_", sn))
   dir.create(out, recursive = TRUE, showWarnings = FALSE)
-  
   # 2. 导出表达矩阵 (保持稀疏格式以节省内存和空间)
   # 注意：许多软件需要 dense 格式，若必须 txt 则使用 Matrix 快速转换
+  original_barcodes <- sapply(strsplit(colnames(smp), split = "_"), function(x) tail(x, 1))
+  # 如果你的 BAM 里 Barcode 带有 "-1" 后缀（10x 常见格式），而 Seurat 里没有，
+  # 则需要在这里补上：original_barcodes <- paste0(original_barcodes, "-1")
+  # 将 Seurat 对象的列名替换为原始名
+  colnames(smp) <- original_barcodes
   counts <- GetAssayData(smp, slot = "counts")
+  # 【新增】计算行和，保留和大于 0 的基因
+  # 对于稀疏矩阵，Matrix::rowSums 非常高效
+  keep_genes <- Matrix::rowSums(counts) > 0
+  counts <- counts[keep_genes, ]
+  keep_cells <- Matrix::colSums(counts > 0) >= 200
+  counts <- counts[, keep_cells]
   fwrite(as.data.frame(as.matrix(counts)), file.path(out, "count_matrix.txt"), 
-         sep = "\t", row.names = FALSE, quote = FALSE,col.names = F)
+         sep = "\t", row.names = T, quote = FALSE,col.names = F)
   
   # 3. 导出注释 (cell_id, cell_type, sample)
   meta <- smp@meta.data
@@ -49,13 +60,8 @@ process_sample <- function(sn, obj) {
   
   return(TRUE)
 }
-
-
-# --- 执行循环 ---
 results <- sapply(sample_names, function(x) {
-  tryCatch(process_sample(x, seurat_obj), error = function(e) { message("Error ", x, ": ", e$message); return(FALSE) })
+  tryCatch(process_sample(x, scdata), error = function(e) { message("Error ", x, ": ", e$message); return(FALSE) })
 })
 
-# --- 简易日志 ---
-cat("完成:", sum(results), "成功,", sum(!results), "失败\n")
 
