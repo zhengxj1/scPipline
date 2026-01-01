@@ -1,0 +1,93 @@
+library(scQCgenes)
+res=filter_seurat_genes(merged_sc,  remove_types = c("mito", "ribo"),
+                        species = "human",
+                        return_removed_genes = TRUE)
+
+seu_obj=res$seurat_obj
+pseudo_counts <- AggregateExpression(
+  seu_obj, 
+  group.by = c("ANP", "orig.ident"), 
+  assays = "RNA", 
+  slot = "counts", 
+  return.seurat = FALSE
+)
+# 提取 count 矩阵
+cts <- pseudo_counts$RNA
+final_matrix=filter_genes(as.matrix(cts))
+# 2. 构造样本水平的元数据 (colData)
+# 这里的列名通常是 "Subtype_PatientID" 的格式
+colData <- data.frame(samples = colnames(final_matrix)) %>%
+  separate(samples, into = c("subtype", "patient_id"), sep = "_", remove = FALSE) %>%
+  column_to_rownames("samples")
+
+# 确保 subtype 是因子类型，方便后续比较
+colData$subtype <- as.factor(colData$subtype)
+
+dds <- DESeqDataSetFromMatrix(
+  countData = final_matrix,
+  colData = colData,
+  design = ~ subtype  # 我们的研究目标是亚型间的差异
+)
+save(dds,file='dds.rda')
+# 2. 过滤低表达基因 (在 pseudobulk 中也需要过滤掉噪音)
+keep <- rowSums(counts(dds)) >= 10
+dds <- dds[keep,]
+dds <- DESeq(dds)
+
+get_subtype_markers <- function(target_subtype, dds_obj) {
+  # 1. 创建分类标签
+  colData(dds_obj)$comparison <- ifelse(colData(dds_obj)$subtype == target_subtype, "Target", "Others")
+  # 2. 【核心修复】：转换为 Factor，并指定 "Others" 为参考级（对照组）
+  # 这样 Target vs Others 的结果中，正值的 LogFC 就代表在 Target 中高表达
+  colData(dds_obj)$comparison <- factor(colData(dds_obj)$comparison, levels = c("Others", "Target"))
+  # 3. 更新设计公式
+  design(dds_obj) <- ~ comparison
+  # 4. 运行 DESeq
+  # 注意：如果你的样本量很大，重新运行 DESeq(dds_res) 可能会慢
+  dds_res <- DESeq(dds_obj, quiet = TRUE)
+  # 5. 提取结果
+  res <- results(dds_res, name = "comparison_Target_vs_Others")
+  # 转换为 Dataframe
+  res_df <- as.data.frame(res) %>%
+    rownames_to_column("gene") %>%
+    filter(padj < 0.05 & log2FoldChange > 1) %>% 
+    arrange(desc(log2FoldChange))
+  return(res_df)
+}
+
+# 循环获取四个亚型的结果
+subtypes <- levels(colData$subtype)
+all_subtype_results <- lapply(subtypes, function(s) get_subtype_markers(s, dds))
+save(all_subtype_results,file='all_subtype_results.rda')
+names(all_subtype_results) <- subtypes
+gene_list <- lapply(all_subtype_results, function(df) df$gene)
+# 2. 计算基因出现的频次
+gene_freq <- table(unlist(gene_list))
+# 3. 筛选只出现过 1 次的基因
+unique_genes <- names(gene_freq[gene_freq == 1])
+
+# 4. 得到最终的 scSubtype Signatures
+scSubtype_signatures <- lapply(gene_list, function(g) {
+  intersect(g, unique_genes)
+})
+
+# 查看每个亚型最终拿到了多少个特异性基因
+lapply(scSubtype_signatures, length)
+save(scSubtype_signatures,file='scSubtype_signatures_pseudo.rda')
+save(all_markers,file='all_markers.rda')
+
+seu_obj=seu_obj[rownames(final_matrix),]
+all_markers <- FindAllMarkers(seu_obj, only.pos = TRUE, logfc.threshold = 0.25, test.use = "wilcox")
+all_markers_list <- split(all_markers$gene, all_markers$cluster)
+robust_signatures <- list()
+# 确保两个列表的名称（亚型名）是对齐的
+common_subtypes <- intersect(names(scSubtype_signatures), names(all_markers_list))
+for (st in common_subtypes) {
+  # 取两个结果的交集
+  intersect_genes <- intersect(scSubtype_signatures[[st]], all_markers_list[[st]])
+  robust_signatures[[st]] <- intersect_genes
+}
+# 查看最终每个亚型剩下的“精英基因”数量
+lapply(robust_signatures, length)
+
+save(robust_signatures,file='robust_signatures.rda')
