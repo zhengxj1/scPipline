@@ -1,3 +1,7 @@
+library(tidyverse)
+library(biomaRt)
+
+# 1. 获取基因注释
 filter_genes <- function(expr_matrix, 
                          protein_coding_only = TRUE,
                          remove_mitochondrial = TRUE,
@@ -5,7 +9,7 @@ filter_genes <- function(expr_matrix,
                          remove_xy = TRUE,
                          min_cpm = 1, 
                          min_samples = 0.1) {
-  
+  library(org.Hs.eg.db)
   # 获取基因注释
   detailed_info <- select(org.Hs.eg.db,
                           keys = rownames(expr_matrix),
