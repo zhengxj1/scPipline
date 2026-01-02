@@ -1,3 +1,4 @@
+source("scripts/lib.R")
 base_results_dir <- "/home/jing/Desktop/snakemake/snakemake_cnv_pipeline/results"
 # 搜索所有样本目录
 sample_dirs <- list.dirs(base_results_dir, recursive = FALSE, full.names = TRUE)
