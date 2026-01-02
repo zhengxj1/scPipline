@@ -1,6 +1,20 @@
 library(SeuratDisk)
 library(Seurat)
 library(dior)
+
+########1 seasy########
+devtools::install_github("cellgeni/sceasy")
+objV5[["RNA"]] <- as(objV5[["RNA"]], "Assay")
+sceasy::convertFormat(objV5, from="seurat", to="anndata", outFile='objV5.h5ad')
+sce = anndata.read_h5ad('objV5.h5ad')
+
+
+
+
+
+
+
+
 ####R export####
 SaveH5Seurat(scRNA_harmony, filename = "scRNA_harmony.h5Seurat")
 Convert("scRNA_harmony.h5Seurat", dest = "h5ad")
