@@ -37,7 +37,7 @@ process_sample <- function(sn, obj) {
   keep_cells <- Matrix::colSums(counts > 0) >= 200
   counts <- counts[, keep_cells]
   fwrite(as.data.frame(as.matrix(counts)), file.path(out, "count_matrix.txt"), 
-         sep = "\t", row.names = T, quote = FALSE,col.names = F)
+         sep = "\t", row.names = T, quote = FALSE,col.names = T)
   
   # 3. 导出注释 (cell_id, cell_type, sample)
   meta <- smp@meta.data
@@ -45,7 +45,7 @@ process_sample <- function(sn, obj) {
   
   annot <- data.frame(cell_id = rownames(meta), cell_type = cell_types, sample = sn)
   fwrite(annot, file.path(out, "sample_annotation.txt"), 
-         sep = "\t", row.names = FALSE, quote = FALSE,col.names = F)
+         sep = "\t", row.names = FALSE, quote = FALSE,col.names =T)
   
   # 4. 智能识别参考细胞 (Normal)
   # 简化逻辑：排除肿瘤/上皮/未知关键词，其余视为正常
@@ -63,5 +63,6 @@ process_sample <- function(sn, obj) {
 results <- sapply(sample_names, function(x) {
   tryCatch(process_sample(x, scdata), error = function(e) { message("Error ", x, ": ", e$message); return(FALSE) })
 })
+
 
 
