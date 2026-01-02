@@ -1,0 +1,25 @@
+base_results_dir <- "/home/jing/Desktop/snakemake/snakemake_cnv_pipeline/results"
+# 搜索所有样本目录
+sample_dirs <- list.dirs(base_results_dir, recursive = FALSE, full.names = TRUE)
+sample_dirs <- sample_dirs[grepl("output_", basename(sample_dirs))]
+# 用于存储所有样本结果的列表
+
+read_copykat_predict <- function(base_dir) {
+  library(data.table
+  # 自动搜索所有样本的分类结果文件
+  files <- list.files(base_dir, pattern = "_copykat_prediction.txt", 
+                      recursive = TRUE, full.names = TRUE)
+  # 循环读取、添加前缀并合并
+  rbindlist(lapply(files, function(f) {
+    sample_id <- gsub("_copykat_prediction.txt", "", basename(f))
+    dt <- fread(f)
+    # 返回统一格式的 data.table
+    data.table(
+      sample = sample_id,
+      full_cell_id = paste0(sample_id, "_", dt[[1]]), # 样本名_细胞名
+      copykat_pred = dt[[2]]                          # 预测状态
+    )
+  }))
+}
+
+
