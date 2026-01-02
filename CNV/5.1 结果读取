@@ -5,7 +5,7 @@ sample_dirs <- sample_dirs[grepl("output_", basename(sample_dirs))]
 # 用于存储所有样本结果的列表
 
 read_copykat_predict <- function(base_dir) {
-  library(data.table
+  library(data.table)
   # 自动搜索所有样本的分类结果文件
   files <- list.files(base_dir, pattern = "_copykat_prediction.txt", 
                       recursive = TRUE, full.names = TRUE)
