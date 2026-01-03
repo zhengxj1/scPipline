@@ -68,7 +68,7 @@ sudo docker run -it --rm \
 -v /home/jing/Desktop/biopipline/SCENIC:/scenicdata \
 aertslab/pyscenic:0.12.1 \
 pyscenic grn \
---num_workers 60 \
+--num_workers 20 \
 --output /scenicdata/adj.sample.tsv \
 --method grnboost2 \
 /scenicdata/SCENIC.loom \
@@ -82,7 +82,7 @@ pyscenic   ctx \
 --expression_mtx_fname /scenicdata/SCENIC.loom \
 --mode "dask_multiprocessing" \
 --output /scenicdata/reg.csv \
---num_workers 60 \
+--num_workers 20 \
 --mask_dropouts
 
 sudo docker run -it --rm -v /home/jing/Desktop/biopipline/SCENIC:/scenicdata  aertslab/pyscenic:0.12.1 \
