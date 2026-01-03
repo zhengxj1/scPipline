@@ -1,0 +1,94 @@
+####Step1 convert R to h5ad####
+export_for_scenic <- function(sce_V4, out_file = "/home/jing/Desktop/biopipline/SCENIC/SCENIC_input.h5ad") {
+  library(Seurat)
+  library(SeuratDisk)
+  out_file <- path.expand(out_file) 
+  out_dir <- dirname(out_file)
+  if (!dir.exists(out_dir)) {
+    dir.create(out_dir, recursive = TRUE)
+    message("已创建目录: ", out_dir)
+  }
+  # 1. 确保使用的是 RNA assay
+  DefaultAssay(sce_V4) <- "RNA"
+  # 【核心改进】：使用 DietSeurat 剔除 data 和 scale.data，只保留 counts 和 metadata
+  # dimreducs = F 会剔除 PCA/UMAP，进一步减小体积；如果 SCENIC 不需要可视化可设为 F
+  message("正在精简对象，仅保留 counts 和 metadata...")
+  sce_lite <- DietSeurat(sce_V4, assays = "RNA", counts = TRUE, data = FALSE, scale.data = FALSE)
+  # 2. 转换并保存
+  temp_h5 <- file.path(out_dir, "temp.h5Seurat")
+  # 使用精简后的 sce_lite 导出
+  SaveH5Seurat(sce_lite, filename = temp_h5, overwrite = TRUE)
+  Convert(temp_h5, dest = "h5ad", overwrite = TRUE)
+  # 3. 更名与清理
+  temp_ad <- file.path(out_dir, "temp.h5ad") # Convert 默认生成的临时文件名
+  if (file.exists(out_file)) file.remove(out_file) 
+  file.rename(temp_ad, out_file)
+  file.remove(temp_h5)
+  message("导出完成，只包含 counts 和 metadata。文件位于: ", out_file)
+}
+
+# 调用函数 (传入你的 Seurat 对象名)
+export_for_scenic(sce_V4 = sce_V4)
+
+####Step2 convert h5ad to loom####
+cd /home/jing/Desktop/biopipline/SCENIC/ 
+  conda activate pyscenic   
+python convert_h5ad_to_loom.py
+
+import scanpy as sc
+import loompy as lp
+import numpy as np
+
+def convert_h5ad_to_loom(h5ad_path, loom_path):
+  # 1. 读取 h5ad (支持稀疏矩阵，内存占用极低)
+  adata = sc.read_h5ad(h5ad_path)
+
+# 2. 提取 SCENIC 要求的属性
+# 注意：adata.X 通常是 (Cells, Genes)
+row_attrs = {"Gene": np.array(adata.var_names)}
+col_attrs = {"CellID": np.array(adata.obs_names)}
+
+# 3. 创建 Loom
+# adata.X.T 转置后变为 (Genes, Cells)
+lp.create(loom_path, adata.X.T, row_attrs, col_attrs)
+print(f"Loom 文件已生成: {loom_path}")
+
+# 运行
+convert_h5ad_to_loom("SCENIC_input.h5ad", "SCENIC.loom")
+
+####Step3 Run pyscenic####
+sudo docker pull aertslab/pyscenic:0.12.1
+
+conda activate pyscenic
+cd /home/jing/Desktop/biopipline/SCENIC
+
+nohup run_docker_pyscenic.sh
+
+sudo docker run -it --rm \
+-v /home/jing/Desktop/biopipline/SCENIC:/scenicdata \
+aertslab/pyscenic:0.12.1 \
+pyscenic grn \
+--num_workers 60 \
+--output /scenicdata/adj.sample.tsv \
+--method grnboost2 \
+/scenicdata/SCENIC.loom \
+/scenicdata/allTFs_hg38.txt
+
+sudo docker run -it --rm -v /home/jing/Desktop/biopipline/SCENIC:/scenicdata  aertslab/pyscenic:0.12.1 \
+pyscenic   ctx \
+/scenicdata/adj.sample.tsv \
+/scenicdata/hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.genes_vs_motifs.rankings.feather \
+--annotations_fname /scenicdata/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl \
+--expression_mtx_fname /scenicdata/SCENIC.loom \
+--mode "dask_multiprocessing" \
+--output /scenicdata/reg.csv \
+--num_workers 60 \
+--mask_dropouts
+
+sudo docker run -it --rm -v /home/jing/Desktop/biopipline/SCENIC:/scenicdata  aertslab/pyscenic:0.12.1 \
+pyscenic  aucell \
+/scenicdata/SCENIC.loom \
+/scenicdata/reg.csv \
+--output /scenicdata/out_SCENIC.loom \
+--num_workers 60
+
