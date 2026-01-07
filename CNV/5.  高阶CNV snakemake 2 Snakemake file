@@ -87,10 +87,9 @@ rule run_infercnv:
     script:
         "scripts/inferCNV.R"
 
-# 定义 Infercnvpy 的总目标
 rule infercnvpy_all:
     input:
-        expand("results/output_{sample}/infercnvpy/infercnvpy_obj.h5ad", sample=SAMPLES),
+        expand("results/output_{sample}/infercnvpy/infercnvpy_prediction.txt", sample=SAMPLES),
         expand("results/output_{sample}/infercnvpy/figures/heatmap.png", sample=SAMPLES)
 
 # Infercnvpy 分析规则
@@ -99,23 +98,18 @@ rule run_infercnvpy:
         matrix = "data/input_{dataset}/count_matrix.txt",
         annot = "data/input_{dataset}/sample_annotation.txt",
         ref_groups = "data/input_{dataset}/ref_groups.txt",
-        # 复用 inferCNV 用的基因位置文件
-        gene_pos = "data/annotations/hg38_gencode_v27.txt" 
+        gene_pos = "data/annotations/hg38_gencode_v27.txt"
     output:
         h5ad = "results/output_{dataset}/infercnvpy/infercnvpy_obj.h5ad",
-        # 注意: scanpy/infercnvpy 的 save 参数通常会自动加上 "figures/" 前缀或扩展名，
-        # 为了 Snakemake 能够正确捕获，我们在脚本中保存时会处理路径，
-        # 但这里为了保险，我们把整个 output 目录作为预期，或者指定确切文件。
-        # 脚本中 save="heatmap.png" 会默认存到 "figures/heatmap.png" (如果未修改设置)
-        # 这里为了稳健，我们在脚本里用绝对路径或相对路径控制，
-        # 在此规则中，我们预期脚本产生的热图文件路径如下：
+        # 【新增】预测结果文件
+        pred_file = "results/output_{dataset}/infercnvpy/infercnvpy_prediction.txt",
         heatmap = "results/output_{dataset}/infercnvpy/figures/heatmap.png"
     log:
         "logs/infercnvpy_{dataset}.log"
     benchmark:
         "benchmarks/infercnvpy_{dataset}_benchmark.txt"
-    threads: 20  # Infercnvpy 可以并行，但主要是 numpy/scipy 运算，不需要设太大
+    threads: 10
     resources:
-        mem_mb = 64000 # Python 读取大文本矩阵比较耗内存
+        mem_mb = 32000
     script:
         "scripts/run_infercnvpy.py"
