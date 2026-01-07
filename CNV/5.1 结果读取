@@ -23,4 +23,38 @@ read_copykat_predict <- function(base_dir) {
   }))
 }
 
-
+read_infercnvpy_predict <- function(base_dir) {
+  # 自动搜索所有 infercnvpy 的预测文件
+  # 注意：这里的 pattern 对应 Snakefile output 中定义的文件名
+  files <- list.files(base_dir, pattern = "infercnvpy_prediction.txt", 
+                      recursive = TRUE, full.names = TRUE)
+  if(length(files) == 0) {
+    warning("未找到 infercnvpy 结果文件")
+    return(NULL)
+  }
+  
+  # 循环读取并合并
+  rbindlist(lapply(files, function(f) {
+    # 假设路径结构是 .../output_{sample}/infercnvpy/file.txt
+    # 提取 output_ 后面的 sample 名
+    # 也可以用 basename(dirname(dirname(f))) 这种方式，视具体路径深度而定
+    # 这里用正则从路径中提取 output_xxx 中的 xxx
+    sample_id <- gsub(".*output_([^/]+)/.*", "\\1", f)
+    
+    dt <- fread(f)
+    
+    # 返回统一格式
+    data.table(
+      sample = sample_id,
+      # 构造唯一的 cell id (与 Seurat 里的命名习惯保持一致)
+      full_cell_id = paste0(sample_id, "_", dt$cell_id), 
+      
+      # Infercnvpy 的特有结果
+      infercnvpy_score = dt$cnv_score,
+      infercnvpy_cluster = dt$cnv_leiden,
+      
+      # 最终的二分类预测 (aneuploid / diploid)
+      infercnvpy_pred = dt$infercnvpy_pred
+    )
+  }))
+}
