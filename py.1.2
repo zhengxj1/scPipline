@@ -3,6 +3,7 @@ sc.pp.filter_cells(adata, min_genes=200)
 sc.pp.filter_genes(adata, min_cells=30)
 sc.pp.calculate_qc_metrics(adata, inplace=True)
 sc.pl.highest_expr_genes(adata, n_top=20 )
+adata = adata.copy()
 
 os.makedirs("1-DataPre",exist_ok=True)
 adata.write('./1-DataPre/adata_raw.h5ad')
@@ -54,6 +55,7 @@ def basic_qc(adata):
 def preprocess_data(adata):
     sc.pp.normalize_total(adata, target_sum=1e4)
     sc.pp.log1p(adata)
+    adata.raw = adata
     adata.layers["scaled"] = adata.X.toarray()
     s_genes = [
     "MCM5", "PCNA", "TYMS", "FEN1", "MCM2", "MCM4", "RRM1",
