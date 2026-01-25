@@ -40,7 +40,8 @@ scdata<- IntegrateLayers( scdata, method = FastMNNIntegration,
   verbose = FALSE
 )
 
-
+allmarkers=FindAllMarkers(scdata,only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+top10 <- allmarkers%>% group_by(cluster) %>% top_n(n = 10, wt = avg_log2FC)
 scdata=cell_cycle(scdata)
 
   hpca.se <-celldex::HumanPrimaryCellAtlasData()
