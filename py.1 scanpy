@@ -13,8 +13,13 @@ import time
 import cosg as cosg
 %matplotlib inline
 import pickle
-files=os.listdir()
+np.object = object
+np.bool = bool
+np.int = int
+np.float = float
 
+
+files=os.listdir()
 ###读取10X mtx
 adata_dict = {}
 for i in tqdm(files):
@@ -240,6 +245,16 @@ adata=adata.raw.to_adata()
 result_file="osteosarcomaall.h5ad"
 adata.write(result_file)
 sc.pl.umap(adata, color=["HEY1", "IGFBP3"],use_raw=False)
+
+
+to_remove = ['1', '3', '12']
+adata_subset = adata[~adata.obs['leiden'].isin(to_remove)].copy()
+adata_subset = adata[adata.obs['leiden'] != '2'].copy()
+if hasattr(adata.obs['leiden'], 'cat'):
+    adata.obs['leiden'] = adata.obs['leiden'].cat.remove_unused_categories()
+
+
+
 
 
 
