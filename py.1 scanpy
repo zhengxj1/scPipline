@@ -253,7 +253,7 @@ adata_subset = adata[adata.obs['leiden'] != '2'].copy()
 if hasattr(adata.obs['leiden'], 'cat'):
     adata.obs['leiden'] = adata.obs['leiden'].cat.remove_unused_categories()
 
-
+adata_subset = adata[adata.obs['celltypist'].isin(['Fibroblast', 'Pericyte'])].copy()
 
 
 
