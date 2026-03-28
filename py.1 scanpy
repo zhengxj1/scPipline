@@ -68,6 +68,7 @@ adata = sc.concat(adata_dict,label='orig.ident', join='outer',index_unique='_')
 #adata = sc.concat(adata_dict,label='orig.ident', join='inner',index_unique='_')
 
 adata.obs['orig.ident'].value_counts()
+adata.obs['orig.ident'].nunique()
 adata.obs_names_make_unique()
 adata.var_names_make_unique()
 
