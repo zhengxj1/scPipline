@@ -26,19 +26,27 @@ for i in tqdm(files):
     sc.pp.filter_genes(adata, min_cells=3)
     adata.var_names_make_unique()
     adata.obs_names_make_unique()
-    adata_dict sample_name] = adata
+    adata.obs_names = f"{sample_name}_" + adata.obs_names
+    data_dic[sample_name] = adata
+
+for key, adata in data_dic.items():
+    print(f"{key} has shape: {adata.shape}")
+adata = sc.concat(data_dic,label='orig.ident')
+  
 
 #读取h5
-adata_dict = {}
+data_dic = {}
 for i in tqdm(files):
     sample_name = i[:-3]
     # cache=True 会存储读取文件时候的缓存，下次再读取就很快了
     adata =sc.read_10x_h5(i)
-    sc.pp.filter_cells(adata, min_genes=200)
-    sc.pp.filter_genes(adata, min_cells=3)
     adata.var_names_make_unique()
     adata.obs_names_make_unique()
-    adata_dict[sample_name] = adata
+    adata.obs_names = f"{sample_name}_" + adata.obs_names
+    data_dic[sample_name] = adata
+    
+adata = sc.concat(data_dic,label='orig.ident')  
+adata.obs['orig.ident'].value_counts()
 
 #读取R 导出的h5
 adata_dict = {}
