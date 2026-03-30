@@ -74,3 +74,21 @@ adata = sc.concat(adata_dict,label='orig.ident', join='outer',index_unique='_')
 adata.obs['orig.ident'].value_counts()
 adata.obs_names_make_unique()
 adata.var_names_make_unique()
+
+
+添加metadata
+metadata = pd.read_csv("meta20260330.csv", index_col=0)
+common_cells = adata.obs_names.intersection(metadata.index)
+print(f"adata 原有细胞数: {adata.n_obs}")
+print(f"metadata 中有的细胞数: {len(metadata)}")
+print(f"两者匹配上的共有细胞数: {len(common_cells)}")
+adata_filtered = adata[common_cells].copy()
+# 使用 join 方法是最安全的，它会严格按照细胞名 (Index) 进行一对一映射拼接
+adata_filtered.obs = adata_filtered.obs.join(metadata, rsuffix='_new')
+
+
+
+
+
+
+
