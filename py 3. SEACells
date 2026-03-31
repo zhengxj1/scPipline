@@ -1,0 +1,131 @@
+import matplotlib
+import matplotlib.colors
+import matplotlib.pyplot as plt
+import palantir
+import SEACells
+import scanpy as sc
+import pandas as pd
+import numpy as np
+import anndata
+
+# 假设 adata 是你包含了所有样本的完整 AnnData 对象
+# 假设 'sample_id' 是区分不同样本的列名
+adata=sc.read('adata_epi2026-3-30.h5ad')
+adata.raw=adata
+adata.layers["counts"] = adata.X.copy()
+adata.X=adata.layers['counts'].copy()
+# 存放每个样本跑完 SEACells 后的模型和结果
+seacell_results = {}
+mac_adatas = []
+
+for sample in adata.obs['orig.ident'].unique():
+    print(f"正在处理样本: {sample}")
+    
+    # 1. 提取单样本的子集
+    adata_sub = adata[adata.obs['orig.ident'] == sample].copy()
+    
+    # 2. 如果子集细胞数太少（比如小于200），可以选择跳过或特殊处理
+    n_cells = adata_sub.n_obs
+    if n_cells < 200:
+        print(f"样本 {sample} 细胞数过少，跳过。")
+        continue
+    
+    # 3. 计算该样本应有的 metacell 数量 (以每个 metacell 包含约 75 个细胞为目标)
+    n_SEACells = int(np.round(n_cells / 75.0))
+    
+    adata_sub.layers['counts'] = adata_sub.X.copy()
+    sc.pp.normalize_total(adata_sub, target_sum=1e4)
+    sc.pp.log1p(adata_sub)
+    # 挑出该样本内部变异最大的 2000 个基因来主导 PCA
+    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=False)
+    sc.pp.scale(adata_sub, max_value=10)
+    sc.tl.pca(adata_sub, svd_solver='arpack')    
+    # 4. 构建模型
+    model = SEACells.core.SEACells(
+        adata_sub, 
+        build_kernel_on='X_pca',  
+        n_SEACells=n_SEACells, 
+        n_waypoint_eigs=10,
+        convergence_epsilon=1e-4  # 放宽一点点精度要求
+    )
+    
+    # 5. 初始化并拟合模型 (只保留这一个正确的版本)
+    model.construct_kernel_matrix()
+    model.initialize_archetypes()
+    
+    try:
+        model.fit(min_iter=10, max_iter=150) 
+    except RuntimeWarning:
+        print(f"提示: 样本 {sample} 达到 150 次迭代，虽未完美收敛但已足够接近，继续进行...")
+
+    # 6. 提取分配结果并汇总表达矩阵
+    adata_sub.obs['SEACell'] = model.get_hard_assignments()['SEACell']
+    
+    # 加上 summarize_layer='counts'，确保聚合的是给 PySCENIC 用的 Raw counts
+    mac_adata_sub = SEACells.core.summarize_by_SEACell(
+        adata_sub, 
+        SEACells_label='SEACell', 
+        summarize_layer='counts'
+    )
+    
+    # 加上样本来源标记，方便后续区分
+    mac_adata_sub.obs['orig.ident'] = sample
+    
+    # 保存结果
+    seacell_results[sample] = model
+    mac_adatas.append(mac_adata_sub)
+
+# 7. 合并所有 metacell
+combined_mac_adata = anndata.concat(mac_adatas)
+combined_mac_adata.obs['sample_SEACell'] = combined_mac_adata.obs['orig.ident'] + '_' + combined_mac_adata.obs.index
+combined_mac_adata.obs_names = combined_mac_adata.obs['sample_SEACell']
+print(f"全部整合完毕！最终生成了 {combined_mac_adata.n_obs} 个 Metacells。")
+
+cell_assignments = []
+
+for sample, model in seacell_results.items():
+    # 方法1：调用 get_hard_assignments() 方法（返回DataFrame）
+    hard_assign = model.get_hard_assignments()   # 通常返回包含 'SEACell' 列的 DataFrame
+    assign = hard_assign[['SEACell']].copy()
+    assign['sample'] = sample
+    assign['cell_barcode'] = assign.index
+    cell_assignments.append(assign)
+
+cell_assignments = pd.concat(cell_assignments)
+print(cell_assignments.head())
+cell_assignments['sample_SEACell'] = cell_assignments['sample'] + '_' + cell_assignments['SEACell'].astype(str)
+cell_assignments[['sample', 'SEACell', 'sample_SEACell']].head()
+cell_assignments.to_csv('cell_assignments_with_index.csv')
+
+adata.obs['sample_SEACell'] = cell_assignments['sample_SEACell']
+
+# 设定你要映射的注释列名，假设叫 'cell_type' (包含 A/N/P/Y 等信息)
+anno_column = 'SCSubtypeCall' 
+
+# A. 计算身份：取每个 Metacell 中出现频率最高的注释
+metacell_identities = adata.obs.groupby('sample_SEACell')[anno_column].agg(
+    lambda x: x.value_counts().index[0]  # 出现频率最高的类型
+)
+
+# B. 计算纯度：该 Metacell 中主要身份细胞所占的比例
+# 纯度越高，说明这个 Metacell 越能代表单一的细胞状态
+def get_purity(x):
+    counts = x.value_counts()
+    return counts.max() / counts.sum()   # 最高类型所占比例
+
+metacell_purity = adata.obs.groupby('sample_SEACell')[anno_column].agg(get_purity)
+
+# C. 将结果映射到你的 combined_mac_adata 对象中
+combined_mac_adata.obs[anno_column] = combined_mac_adata.obs_names.map(metacell_identities)
+combined_mac_adata.obs['purity'] = combined_mac_adata.obs_names.map(metacell_purity)
+
+print("注释信息映射完成！")
+
+# 通常建议保留纯度 > 0.8 的 Metacell
+# 这样能确保你后续分析的 TF 调控网络是特异针对某一亚型的
+mac_qc = combined_mac_adata[combined_mac_adata.obs['purity'] >= 0.8].copy()
+
+print(f"过滤前 Metacell 数量: {combined_mac_adata.n_obs}")
+print(f"过滤后（纯度>=0.8）Metacell 数量: {mac_qc.n_obs}")
+combined_mac_adata.write('SEACells_purity.h5ad')
+mac_qc.write('SEACells_purity_filtered.h5ad')
