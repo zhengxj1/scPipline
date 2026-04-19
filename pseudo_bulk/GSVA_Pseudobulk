@@ -1,0 +1,234 @@
+library(Seurat)
+library(GSVA)
+library(tidyverse)
+library(ggpubr)
+library(reshape2)
+
+save_path <- "./Analysis_Results/GSVA_Pseudobulk"
+dir.create(save_path)
+#' 基于病人的 Pseudobulk GSVA 分析与可视化 (Updated)
+#' @param scdata Seurat对象
+#' @param gene_sets 自定义基因集列表 (List, 名字为通路名, 内容为基因向量)
+#' @param patient_col 伪体块汇聚的列名, 默认为 "orig.ident"
+#' @param group_col 用于分组对比的列名 (如 "group", "condition", "bone_met")
+#' @param celltype_filter 可选, 指定分析某种特定细胞类型 (如 "CAF", "Tumor")
+#' @param assay 使用的 Assay, 默认为 "RNA"
+run_pseudobulk_gsva_plot = function(scdata, 
+                                    gene_sets, 
+                                    patient_col = "orig.ident", 
+                                    group_col = "group",
+                                    celltype_filter = NULL,
+                                    assay = "RNA") {
+  
+  # 1. 筛选特定细胞类型 (如果指定了 celltype_filter)
+  scdata_sub <- scdata
+  if(!is.null(celltype_filter)) {
+    message(glue::glue(">>> Filtering for cell type: {celltype_filter}"))
+    # 确保当前 scdata 的 Identity 或某列包含 celltype 信息
+    # 这里假设信息在 'celltypes' 列中，你可以根据实际情况修改列名
+    scdata_sub <- subset(scdata, subset = celltypes == celltype_filter)
+  }
+  
+  # 2. 构建 Pseudobulk 矩阵 (按病人/样本 ID 取平均值)
+  message(glue::glue(">>> Generating Pseudobulk matrix by {patient_col}..."))
+  # 使用 AverageExpression 模拟 Pseudobulk 分布
+  pb_matrix <- AverageExpression(scdata_sub, 
+                                 group.by = patient_col, 
+                                 assays = assay, 
+                                 slot = "data")[[1]]
+  raw_ids <- as.character(unique(scdata_sub@meta.data[[patient_col]]))
+  sanitized_ids <- gsub("_", "-", raw_ids) # 模拟 Seurat 的错误改名方式
+  # 将当前 pb_matrix 的列名（带连字符的）匹配回 raw_ids（带下划线的）
+  correct_idx <- match(colnames(pb_matrix), sanitized_ids)
+  colnames(pb_matrix) <- raw_ids[correct_idx]
+  # 基础清洗：过滤全为0的基因
+  pb_matrix <- pb_matrix[rowSums(pb_matrix) > 0, ]
+  # 统一转为大写，防止因大小写不匹配导致评分失败
+  rownames(pb_matrix) <- toupper(rownames(pb_matrix))
+  gene_sets <- lapply(gene_sets, toupper)
+  
+  # 3. 运行 GSVA 计算
+  message(">>> Calculating GSVA scores (Method: Gaussian)...")
+  params <- gsvaParam(
+    exprData = as.matrix(pb_matrix),
+    geneSets = gene_sets,
+    kcdf = "Gaussian",
+    maxDiff = TRUE
+  )
+  gsva_results <- gsva(params)
+  # 4. 提取并对齐元数据
+  message(">>> Aligning metadata...")
+  # 从原对象中提取病人 ID 和对应的分组信息
+  meta_info <- scdata@meta.data %>%
+    dplyr::select(all_of(c(patient_col, group_col))) %>%
+    distinct() %>%
+    # 强制去掉任何潜在的行名，确保它只是一个纯净的列数据框
+    as_tibble()
+  
+  # 5. 格式转换 (宽表转长表，以便 ggplot2 绘图)
+  plot_df <- as.data.frame(t(gsva_results)) %>%
+    rownames_to_column(patient_col) %>%
+    # 直接根据 patient_col 进行关联
+    left_join(meta_info, by = patient_col) %>%
+    # 转换为长格式以便绘图
+    melt(id.vars = c(patient_col, group_col), variable.name = "Pathway", value.name = "Score")
+  # 6. 绘图：小提琴图 + 箱线图 + 统计检验
+  message(">>> Generating plots...")
+  # 自动获取分组的所有两两组合用于统计检验
+  group_names <- as.character(unique(plot_df[[group_col]]))
+  if(length(group_names) < 2) {
+    stop("Error: group_col 必须包含至少两个不同的分组以便进行比较。")
+  }
+  my_comparisons <- combn(group_names, 2, simplify = FALSE)
+  
+  p <- ggplot(plot_df, aes_string(x = group_col, y = "Score", fill = group_col)) +
+    geom_violin(trim = FALSE, alpha = 0.8, color = "black", size = 0.3) +
+    geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA, color = "black", size = 0.3) +
+    geom_jitter(width = 0.15, size = 1.2, alpha = 0.6) +
+    facet_wrap(~Pathway, scales = "free_y",nrow = 1) +
+    theme_pubr() + # 出版级简洁主题
+    stat_compare_means(comparisons = my_comparisons, 
+                       label = "p.signif", 
+                       method = "wilcox.test",
+                       tip.length = 0.02) +
+    scale_fill_manual(values = color_maping)+
+    labs(y = "GSVA",x=NULL) +
+    theme(strip.background = element_blank(), 
+          strip.text = element_text(face = "bold", size = 10),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+  print(p)
+  n_pathways <- length(unique(plot_df$Pathway))
+  dynamic_width <- max(8, n_pathways * 3.5) # 根据通路数量动态计算宽度
+  ggsave(glue("{save_path}/GSVA_Violin_OneRow.pdf"), p, width = dynamic_width, height = 5, limitsize = FALSE)
+  ggsave(glue("{save_path}/GSVA_Violin_OneRow.png"), p, width = dynamic_width, height = 5, dpi = 300, limitsize = FALSE)
+  save(plot_df,file=glue(save_path,'GSVArests.rda'))
+  message(">>> [完成] 结果已保存至: ", save_path)
+  return(list(data = plot_df, plot = p, matrix = gsva_results))
+}
+
+
+
+针对您的需求，核心修改逻辑在于：在进行 AverageExpression 之前，需要先在元数据中创建一个结合了样本 ID（orig.ident）和分组（group）的临时交集列。这样，即使同一个样本包含不同组的细胞，也会被拆分成独立的“伪体块（Pseudobulk）”单位。
+
+以下是修改后的完整函数：
+
+R
+library(Seurat)
+library(GSVA)
+library(tidyverse)
+library(ggpubr)
+library(reshape2)
+library(glue)
+
+run_pseudobulk_gsva_plot = function(scdata, 
+                                    gene_sets, 
+                                    patient_col = "orig.ident", 
+                                    group_col = "group",
+                                    celltype_filter = NULL,
+                                    save_path = "./GSVA_Output",
+                                    color_maping = NULL,
+                                    assay = "RNA") {
+  
+  # 0. 检查并创建目录
+  if (!dir.exists(save_path)) dir.create(save_path, recursive = TRUE)
+  
+  # 1. 筛选特定细胞类型
+  scdata_sub <- scdata
+  if(!is.null(celltype_filter)) {
+    message(glue(">>> Filtering for cell type: {celltype_filter}"))
+    # 假设细胞类型列名为 celltypes，请根据实际情况调整
+    scdata_sub <- subset(scdata, subset = celltypes == celltype_filter)
+  }
+  
+  # 2. 【核心修改】构建样本与分组的“交集 ID”
+  # 使用一个特殊分隔符（如 _JOIN_）来连接，方便后续拆分
+  message(">>> Creating intersection ID for pseudobulk...")
+  scdata_sub$PB_INTERSECT_ID <- paste0(scdata_sub@meta.data[[patient_col]], 
+                                       "_JOIN_", 
+                                       scdata_sub@meta.data[[group_col]])
+  
+  # 3. 构建 Pseudobulk 矩阵
+  message(glue(">>> Generating Pseudobulk matrix by intersection of {patient_col} and {group_col}..."))
+  
+  # 获取原始 ID 以便修正 Seurat 的改名问题
+  raw_pb_ids <- as.character(unique(scdata_sub$PB_INTERSECT_ID))
+  
+  pb_matrix <- AverageExpression(scdata_sub, 
+                                 group.by = "PB_INTERSECT_ID", 
+                                 assays = assay, 
+                                 slot = "data")[[1]]
+  
+  # 修正下划线变连字符的问题
+  sanitized_ids <- gsub("_", "-", raw_pb_ids)
+  correct_idx <- match(colnames(pb_matrix), sanitized_ids)
+  colnames(pb_matrix) <- raw_pb_ids[correct_idx]
+  
+  # 基础清洗
+  pb_matrix <- pb_matrix[rowSums(pb_matrix) > 0, ]
+  rownames(pb_matrix) <- toupper(rownames(pb_matrix))
+  gene_sets <- lapply(gene_sets, toupper)
+  
+  # 4. 运行 GSVA 计算
+  message(">>> Calculating GSVA scores...")
+  params <- gsvaParam(
+    exprData = as.matrix(pb_matrix),
+    geneSets = gene_sets,
+    kcdf = "Gaussian",
+    maxDiff = TRUE
+  )
+  gsva_results <- gsva(params)
+  
+  # 5. 格式转换与元数据拆分
+  message(">>> Processing metadata and splitting IDs...")
+  plot_df <- as.data.frame(t(gsva_results), check.names = FALSE) %>%
+    rownames_to_column("PB_ID") %>%
+    # 将交集 ID 重新拆回原始的两列
+    separate(PB_ID, into = c(patient_col, group_col), sep = "_JOIN_", remove = FALSE) %>%
+    # 过滤掉可能的无效分组
+    filter(!(!!sym(group_col) %in% c(NA, "NA", "unknown", ""))) %>% 
+    melt(id.vars = c("PB_ID", patient_col, group_col), 
+         variable.name = "Pathway", 
+         value.name = "Score")
+  
+  # 6. 绘图：小提琴图 + 箱线图 + 统计检验
+  message(">>> Generating plots...")
+  group_names <- as.character(unique(plot_df[[group_col]]))
+  if(length(group_names) < 2) {
+    stop("Error: 过滤后剩余分组不足两个，无法进行比较。")
+  }
+  my_comparisons <- combn(group_names, 2, simplify = FALSE)
+  
+  p <- ggplot(plot_df, aes_string(x = group_col, y = "Score", fill = group_col)) +
+    geom_violin(trim = FALSE, alpha = 0.8, color = "black", size = 0.3) +
+    geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA, color = "black", size = 0.3) +
+    # 这里的每个点代表一个【样本-分组】组合
+    geom_jitter(width = 0.15, size = 1.2, alpha = 0.6) +
+    facet_wrap(~Pathway, scales = "free_y", nrow = 1) +
+    theme_pubr() + 
+    stat_compare_means(comparisons = my_comparisons, 
+                       label = "p.signif", 
+                       method = "wilcox.test",
+                       tip.length = 0.02) +
+    scale_fill_manual(values = color_maping) +
+    labs(y = "GSVA Score", x = NULL) +
+    theme(strip.background = element_blank(), 
+          strip.text = element_text(face = "bold", size = 10),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  # 7. 打印并保存
+  print(p)
+  
+  n_pathways <- length(unique(plot_df$Pathway))
+  dynamic_width <- max(8, n_pathways * 3.5)
+  
+  ggsave(glue("{save_path}/GSVA_Violin_OneRow.pdf"), p, width = dynamic_width, height = 5, limitsize = FALSE)
+  ggsave(glue("{save_path}/GSVA_Violin_OneRow.png"), p, width = dynamic_width, height = 5, dpi = 300, limitsize = FALSE)
+  
+  # 按照您的要求保存结果
+  save(plot_df, gsva_results, file = glue("{save_path}/GSVA_Results_Full.rda"))
+  write.csv(plot_df, file = glue("{save_path}/GSVA_Plot_Data_Long.csv"), row.names = FALSE)
+  
+  message(">>> [完成] 结果已保存至: ", save_path)
+  
+  return(list(data = plot_df, plot = p, matrix = gsva_results))
+}
