@@ -1,4 +1,6 @@
-##绘制不同分组样本的细胞比例差异###
+#细胞比例差异####
+
+#1 环境设置####
 library(rcompanion)
 library(tidyr)
 library(reshape)
@@ -8,6 +10,13 @@ library(GGally)
 library(ggrepel)
 library(qdapTools)
 library(REdaS)
+library(rstatix)
+library(ggpubr)
+
+save_path='./'
+dir.create(save_path)
+
+
 cal_fraction <- function(SeuratObj, cluster_col, group_col) {
   # 提取指定的列
   meta.temp <- SeuratObj@meta.data[, c(cluster_col, group_col)]
@@ -45,14 +54,14 @@ cal_fraction <- function(SeuratObj, cluster_col, group_col) {
   return(tab.1)
 }
 
-#1 整体分布####
+#2.计算整体细胞比例####
 tab.1=cal_fraction(scdata,'level1','Sample_type')
 ggplot(tab.1, aes(x=Group, y=Estimate)) +
   geom_bar(stat = "identity", aes(fill=Group)) + facet_grid(cols =  vars(cell)) + 
   labs( x = NULL, y = "Cell Prop") +
-  scale_fill_manual(values = my_cols) +
+  scale_fill_manual(values = color_maping) +
   theme_science()
-ggsave('Group_celltype1.pdf',width = 4,height = 5)
+ggsave('Group_celltype1.pdf',width = 10,height = 5)
 
 ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
   # position = "fill" 会自动将 Y 轴归一化为 1 (100%)，展示比例
@@ -60,13 +69,10 @@ ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
   geom_bar(stat = "identity", position = "fill", width = 0.7, color = "white", linewidth = 0.1) +
   labs(x = NULL, y = "Relative Proportion", fill = "Cell Type") +
   scale_fill_manual(values = color_maping) +
-  theme_science() +
-  # 堆叠图通常需要显示图例
-  theme(legend.position = "right", 
-        legend.text = element_text(size = 8))
+  theme_science()
 ggsave('Group_celltype2.pdf',width = 4,height = 5)
 
-###2.(病人样本的比例)
+#3.1 计算各样本组间细胞比例差异(例如疾病VS对照)####
 dir='cell_fraction'
 tab.2 <- cal_fraction(scdata,'level1','orig.ident')
 colnames(tab.2)[4] <- "Patient_ID"
@@ -130,7 +136,8 @@ pdf(paste(dir,"plot_out/celltype_group.pdf", sep=""), width = 12, height = 16)
 print(combined_plot_flip)
 dev.off()
 
-#3 细胞亚群差异####
+#3.2 细胞亚群差异####
+
 group_levels <- c(unique(table.plot$Group)) # 确保顺序和名称正确
 comparison_list <- list()
 for (i in 1:(length(group_levels) - 1)) {
@@ -178,11 +185,11 @@ p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
   ylab("Cellular fraction (%) of all cells") +
   theme(axis.title.y = element_text(size = 15))
 
-pdf(paste(dir,"plot_out/celltype_group_pvalue.pdf", sep=""), ,width = 4,height = 5) 
+pdf(paste(dir,"plot_out/celltype_group_pvalue.pdf", sep=""), ,width = 6,height = 5) 
 print(p_final_manual)
 dev.off()
 
-####
+#3.3 每个样本类型单独####
 stat.test.all <- table.plot %>%
   group_by(cell) %>% # 对每个细胞类型单独进行统计检验
   wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
@@ -237,7 +244,6 @@ ggsave(p3, filename = paste(dir,"plot_out/all_cell_across_treatment2.pdf", sep="
 RNA@meta.data$Group <- factor(RNA@meta.data$Group,levels=c("TN","MPR","NMPR"))
 p <- DimPlot(RNA, reduction = "umap", label = F, group.by = "all_cluster_annotation",split.by="Group") + NoLegend()
 ggsave("plot_out/all_cell_group_split.png",p,width=9,height=4)
-
 
 
 
