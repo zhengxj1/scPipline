@@ -90,6 +90,8 @@ adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
 #### diopy Python Export, R inport####
 diopy.output.write_h5(adata, 
                       file = 'data_py.h5')
+
+options(Seurat.object.assay.version = "v3")
 scRNA_harmony <- read_h5(file = "data_py.h5",
                 assay.name = 'RNA', 
                 target.object = 'seurat')
