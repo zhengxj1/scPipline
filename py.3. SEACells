@@ -1,3 +1,5 @@
+@author: Jing
+"""
 import matplotlib
 import matplotlib.colors
 import matplotlib.pyplot as plt
@@ -129,3 +131,29 @@ print(f"过滤前 Metacell 数量: {combined_mac_adata.n_obs}")
 print(f"过滤后（纯度>=0.8）Metacell 数量: {mac_qc.n_obs}")
 combined_mac_adata.write('SEACells_purity.h5ad')
 mac_qc.write('SEACells_purity_filtered.h5ad')
+
+
+
+
+###loom
+import loompy as lp
+import numpy as np
+expr_matrix = mac_qc.X
+if hasattr(expr_matrix, 'toarray'):
+    expr_matrix = expr_matrix.toarray()
+
+expr_matrix_T = expr_matrix.T
+
+row_attrs = {
+    "Gene": np.array(mac_qc.var_names)
+}
+
+col_attrs = {
+    "CellID": np.array(mac_qc.obs_names),
+}
+
+lp.create("SEACells_metacells.loom", expr_matrix_T, row_attrs, col_attrs)
+print("Loom file saved.")
+
+
+
