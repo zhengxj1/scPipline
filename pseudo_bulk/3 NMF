@@ -69,7 +69,14 @@ n_genes=length(gene_mad)*0.3
   
   # 方法1: 简单检查存在性
   genes_to_check %in% hv_genes
-  
+
+# 假设 hv_matrix 是你已经 log2(CPM+1) 且筛选了 HVG 的矩阵
+# 1. 行中心化与标准化 (Z-score)
+hv_matrix_scaled <- t(scale(t(hv_matrix)))
+# 2. 将负值设为 0 (符合非负矩阵分解要求)
+hv_matrix_scaled[hv_matrix_scaled < 0] <- 0
+# 3. 过滤掉因为全为负值而被清零的行（防止 NMF 报错）
+hv_matrix_scaled <- hv_matrix_scaled[rowSums(hv_matrix_scaled) > 0, ]  
 ####NMF#### 
   library(NMF)
   k_range <- 2:7
