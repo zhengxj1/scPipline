@@ -106,6 +106,7 @@ run_pseudobulk_gsva_plot = function(scdata,
   return(list(data = plot_df, plot = p, matrix = gsva_results))
 }
 
+#gene HEATmap 样本单位####
 run_gene_heatplot = function(scdata, 
                              gene_sets, 
                              patient_col = "orig.ident", 
@@ -206,7 +207,7 @@ run_gene_heatplot = function(scdata,
   
   # 保存
   dir.create(save_path, showWarnings = FALSE, recursive = TRUE)
-  pdf(glue("{save_path}/ANHPY_Heatmap_{celltype_filter}.pdf"), width = 12, height = 10)
+  pdf(glue("{save_path}/gene_Heatmap.pdf"), width = 12, height = 10)
   draw(ht, merge_legend = TRUE)
   dev.off()
   message(glue(">>> Heatmap saved to {save_path}"))
