@@ -106,13 +106,113 @@ run_pseudobulk_gsva_plot = function(scdata,
   return(list(data = plot_df, plot = p, matrix = gsva_results))
 }
 
+run_gene_heatplot = function(scdata, 
+                             gene_sets, 
+                             patient_col = "orig.ident", 
+                             group_col = "group",
+                             celltype_filter = NULL,
+                             assay = "RNA",
+                             color_maping = NULL, # 建议设为参数
+                             save_path = ".") {   # 建议设为参数
+  
+  # 1. 筛选特定细胞类型
+  scdata_sub <- scdata
+  if(!is.null(celltype_filter)) {
+    message(glue(">>> Filtering for cell type: {celltype_filter}"))
+    # 假设信息在 'celltypes' 列中，请确保该列存在
+    scdata_sub <- subset(scdata, subset = celltypes == celltype_filter)
+  }
+  
+  # 2. 构建 Pseudobulk 矩阵
+  message(glue(">>> Generating Pseudobulk matrix by {patient_col}..."))
+  pb_matrix <- AverageExpression(scdata_sub, 
+                                 group.by = patient_col, 
+                                 assays = assay, 
+                                 slot = "data")[[1]]
+  
+  # 修复 Seurat 改名问题：将连字符匹配回原始 ID
+  raw_ids <- as.character(unique(scdata_sub@meta.data[[patient_col]]))
+  sanitized_ids <- gsub("_", "-", raw_ids)
+  correct_idx <- match(colnames(pb_matrix), sanitized_ids)
+  colnames(pb_matrix) <- raw_ids[correct_idx]
+  
+  # 基础清洗
+  pb_matrix <- pb_matrix[rowSums(pb_matrix) > 0, ]
+  rownames(pb_matrix) <- toupper(rownames(pb_matrix))
+  gene_sets <- lapply(gene_sets, toupper)
+  
+  # 3. 基因与元数据严格对齐
+  # 只保留矩阵中存在的基因，并维持模块顺序
+  valid_gene_sets <- lapply(gene_sets, function(x) intersect(x, rownames(pb_matrix)))
+  selected_genes <- unlist(valid_gene_sets)
+  
+  # 排序元数据：这是实现“对角线”分布的关键
+  # 定义分型顺序：A -> N -> H -> P -> Y
+  subtype_order <- c("ASCL1", "NEUROD1", "HNF4A", "ASCL2", "YAP1")
+  
+  meta_info_sorted <- scdata@meta.data %>%
+    dplyr::select(all_of(c(patient_col, group_col))) %>%
+    distinct() %>%
+    # 过滤掉矩阵中没有的样本
+    filter(!!sym(patient_col) %in% colnames(pb_matrix)) %>%
+    # 按照预定义的亚型顺序排序
+    mutate(!!sym(group_col) := factor(!!sym(group_col), levels = subtype_order)) %>%
+    arrange(!!sym(group_col)) 
+  
+  # 提取并排序矩阵
+  plot_mat <- pb_matrix[selected_genes, meta_info_sorted[[patient_col]]]
+  
+  # 4. Z-score 归一化
+  plot_mat_scaled <- t(scale(t(plot_mat)))
+  plot_mat_scaled[plot_mat_scaled > 2] <- 2
+  plot_mat_scaled[plot_mat_scaled < -2] <- -2
+  
+  # 5. 准备可视化注释
+  # 准备行切分标签 (A/N/H/P/Y 模块)
+  row_split_vec <- factor(rep(names(valid_gene_sets), lengths(valid_gene_sets)), 
+                          levels = names(gene_sets))
+  
+  col_anno <- columnAnnotation(
+    Subtype = meta_info_sorted[[group_col]],
+    col = list(Subtype = color_maping), 
+    show_annotation_name = FALSE,
+    border = TRUE
+  )
+  
+  # 6. 绘图
+  message(">>> Generating Heatmap...")
+  
+  ht <- Heatmap(plot_mat_scaled, 
+                name = "Z-score Exp", 
+                top_annotation = col_anno,
+                
+                # 列逻辑：按亚型切分并禁止再聚类（保持排序）
+                column_split = meta_info_sorted[[group_col]],
+                cluster_columns = FALSE, 
+                show_column_names = TRUE,
+                column_names_gp = gpar(fontsize = 7),
+                
+                # 行逻辑：按功能模块切分
+                row_split = row_split_vec,
+                cluster_rows = FALSE, 
+                row_title_rot = 0,
+                row_names_gp = gpar(fontsize = 9, fontface = "bold.italic"),
+                
+                # 颜色与样式
+                col = colorRamp2(c(-2, 0, 2), c("#313695", "white", "#a50026")),
+                rect_gp = gpar(col = "white", lwd = 0.5), # 白色网格线增加 CNS 质感
+                border = TRUE,
+                column_title = glue("{celltype_filter} ANHPY Master TFs (Pseudobulk)"))
+  
+  # 保存
+  dir.create(save_path, showWarnings = FALSE, recursive = TRUE)
+  pdf(glue("{save_path}/ANHPY_Heatmap_{celltype_filter}.pdf"), width = 12, height = 10)
+  draw(ht, merge_legend = TRUE)
+  dev.off()
+  message(glue(">>> Heatmap saved to {save_path}"))
+}
 
 
-针对您的需求，核心修改逻辑在于：在进行 AverageExpression 之前，需要先在元数据中创建一个结合了样本 ID（orig.ident）和分组（group）的临时交集列。这样，即使同一个样本包含不同组的细胞，也会被拆分成独立的“伪体块（Pseudobulk）”单位。
-
-以下是修改后的完整函数：
-
-R
 library(Seurat)
 library(GSVA)
 library(tidyverse)
