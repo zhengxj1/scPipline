@@ -1,0 +1,248 @@
+"""
+import diopy
+import scanpy as sc
+import numpy as np 
+import pandas as pd 
+from glob import glob
+import re
+import seaborn as sns
+import matplotlib.pyplot as plt 
+from tqdm import tqdm
+import os
+from collections import Counter
+import time
+import cosg as cosg
+%matplotlib inline
+import pickle
+from scipy.stats import median_abs_deviation as mad
+import scipy
+
+np.object = object
+np.bool = bool
+np.int = int
+np.float = float
+
+sc.pp.filter_cells(adata, min_genes=200)
+sc.pp.filter_genes(adata, min_cells=30)
+sc.pp.calculate_qc_metrics(adata, inplace=True)
+sc.pl.highest_expr_genes(adata, n_top=20 )
+adata
+
+
+
+
+sc.set_figure_params(
+    scanpy=True, 
+    dpi=150,             # 屏幕显示清晰度
+    dpi_save=300,        # 保存图片的高清度 (出版要求)
+    frameon=False,       # 【关键】去掉丑陋的方框
+    vector_friendly=True,# 方便后期在 AI 里编辑
+    fontsize=12,
+    facecolor='white'    # 避免背景是透明的
+)
+
+os.makedirs("1-DataPre",exist_ok=True)
+adata.write('./1-DataPre/adata_raw.h5ad')
+adata=sc.read('./1-DataPre/adata_raw.h5ad')
+
+#%%Quality Control
+# mitochondrial genes, "MT-" for human, "Mt-" for mouse
+sc.settings.figdir = 'qc'
+adata.var["mt"] = adata.var_names.str.startswith("MT-")
+# ribosomal genes
+adata.var["ribo"] = adata.var_names.str.startswith(("RPS", "RPL"))
+# hemoglobin genes
+adata.var["hb"] = adata.var_names.str.contains("^HB[^(P)]")
+sc.pp.calculate_qc_metrics(adata, qc_vars=["mt", "ribo", "hb"], inplace=True, log1p=False)
+if not os.path.isdir('qc'):
+    os.mkdir('qc')
+sc.pl.violin(adata,keys=['n_genes_by_counts','total_counts'],groupby='orig.ident',save='_vlnplot1.png')
+sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_ribo','pct_counts_hb'],groupby='orig.ident',save='_vlnplot2.png')
+sc.pl.scatter(adata,x='total_counts', y='n_genes_by_counts',color='orig.ident',legend_loc='none',save='scatter.pdf')
+sc.pl.highest_expr_genes(adata,n_top=20,show = False,save='TOP20_most_expressed_gene.pdf')
+
+def basic_qc(adata):
+    print('过滤前：',adata.shape)
+    adata = adata[adata.obs.n_genes_by_counts < 7500, :]
+    adata = adata[adata.obs.pct_counts_mt < 20, :]
+    adata = adata[adata.obs.pct_counts_ribo > 3, :]
+    adata = adata[adata.obs.pct_counts_ribo < 60, :]
+    adata = adata[adata.obs.pct_counts_hb < 1, :]
+    print('过滤后：',adata.shape)
+    # 可视化过滤后的结果
+    sc.pl.violin(adata,keys=['n_genes_by_counts','total_counts'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot1_filtered.pdf')
+    sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot2_filtered.pdf')
+    adata.write('./1-DataPre/qc/adata_qc.h5ad')
+    return adata
+
+adata=basic_qc(adata)
+
+#%%Doublet detection####
+sc.pp.scrublet(adata, batch_key="orig.ident")
+
+#%%Normalization####
+adata.layers["counts"] = adata.X.copy()
+# Normalizing to median total counts
+sc.pp.normalize_total(adata)
+# Logarithmize the data
+sc.pp.log1p(adata)
+s_genes = [
+"MCM5", "PCNA", "TYMS", "FEN1", "MCM2", "MCM4", "RRM1",
+"UNG", "GINS2", "MCM6", "CDCA7", "DTL", "PRIM1", "UHRF1",
+"HELLS", "RFC2", "RPA2", "NASP", "RAD51AP1", "GMNN", "WDR76",
+"SLBP", "CCNE2", "UBR7", "POLD3", "MSH2", "ATAD2", "RAD51",
+"RRM2", "CDC45", "CDC6", "EXO1", "TIPIN", "DSCC1", "BLM",
+"CASP8AP2", "USP1", "CLSPN", "POLA1", "CHAF1B", "BRIP1", "E2F8"]
+g2m_genes = [
+"HMGB2", "CDK1", "NUSAP1", "UBE2C", "BIRC5", "TPX2", "TOP2A", "NDC80",
+"CKS2", "NUF2", "CKS1B", "MKI67", "TMPO", "CENPF", "TACC3", "SMC4",
+"CCNB2", "CKAP2L", "CKAP2", "AURKB", "BUB1", "KIF11", "ANP32E", "TUBB4B",
+"GTSE1", "KIF20B", "HJURP", "CDCA3", "CDC20", "TTK", "CDC25C", "KIF2C",
+"RANGAP1", "NCAPD2", "DLGAP5", "CDCA2", "CDCA8", "ECT2", "KIF23", "HMMR",
+"AURKA", "PSRC1", "ANLN", "LBR", "CKAP5", "CENPE", "CTCF", "NEK2",
+"G2E3", "GAS2L3", "CBX5", "CENPA"]
+sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, g2m_genes=g2m_genes)
+    
+adata.raw = adata
+sc.pp.highly_variable_genes(adata, n_top_genes=2000, batch_key="orig.ident")
+sc.pl.highly_variable_genes(adata)
+adata.layers["scaled"] = adata.X.toarray()
+sc.pp.regress_out(adata, ["total_counts", "pct_counts_mt"], layer="scaled")
+adata_hvg = adata[:, adata.var.highly_variable].copy()
+sc.pp.scale(adata_hvg, max_value=10, layer="scaled")
+adata_hvg.write('./1-DataPre/adata_hvg.h5ad')
+adata_hvg=sc.read('./1-DataPre/adata_hvg.h5ad')
+
+#%%Dimensionality Reduction and Nearest neighbor graph construction and visualization
+sc.pp.pca(adata_hvg, layer="scaled", svd_solver="arpack")
+sc.pl.pca_variance_ratio(adata_hvg, n_pcs=50, log=True)
+sc.pl.pca(
+    adata_hvg,
+    color=["orig.ident", "orig.ident", "pct_counts_mt", "pct_counts_mt"],
+    dimensions=[(0, 1), (2, 3), (0, 1), (2, 3)],
+    ncols=2,
+    size=2,
+)
+sc.pp.neighbors(adata_hvg)
+sc.tl.umap(adata_hvg)
+# 传回 PCA 坐标
+adata.obsm['X_pca'] = adata_hvg.obsm['X_pca']
+# 传回 UMAP 坐标
+adata.obsm['X_umap'] = adata_hvg.obsm['X_umap']
+# 传回邻接矩阵信息（绘图和轨迹分析需要）
+adata.uns['neighbors'] = adata_hvg.uns['neighbors']
+adata.obsp['distances'] = adata_hvg.obsp['distances']
+adata.obsp['connectivities'] = adata_hvg.obsp['connectivities']
+
+sc.settings.figdir = 'intergrate'
+sc.pl.umap(adata,color="orig.ident",size=2)
+sc.pl.umap(adata, color = ['orig.ident','Platform','tech'],save="_orig.pdf",title="Orig.ident")
+ 
+#%%Integrating data
+def signature_score_robust(adata, genes, score_name='score'):
+    """
+    模拟 R 中的 signatureScore_zscore_robust
+    公式: z = (x - median) / (0.5 * std + 0.5 * mad)
+    """
+    # 过滤不在矩阵中的基因
+    valid_genes = [g for g in genes if g in adata.var_names]
+    
+    # 提取表达矩阵 (假设已经过 log 标准化)
+    mtx = adata[:, valid_genes].X.toarray() if scipy.sparse.issparse(adata.X) else adata[:, valid_genes].X
+    
+    def rzscore(x):
+        std_val = np.std(x)
+        mad_val = mad(x)
+        sd_robust = std_val / 2 + mad_val / 2
+        if sd_robust <= 0:
+            return x - np.median(x)
+        return (x - np.median(x)) / sd_robust
+
+    # 对每个基因进行鲁棒 Z-score 转换
+    z_mtx = np.apply_along_axis(rzscore, 0, mtx)
+    # 计算细胞平均分
+    scores = np.mean(z_mtx, axis=1)
+    adata.obs[score_name] = scores
+    return adata
+
+# --- 模块二：Gini 系数计算 (用于过滤病人特异基因) ---
+def calculate_gini(x):
+    """计算数组的基尼系数"""
+    # 将 pandas Series 转换为 numpy array
+    # 使用 .values 获取数据，它本质上就是 1D 的，不需要 flatten
+    array = np.array(x).astype(float) 
+    
+    if np.amin(array) < 0:
+        array -= np.amin(array)
+    
+    array += 0.0000001 # 避免除以 0
+    array = np.sort(array)
+    n = array.shape[0]
+    index = np.arange(1, n + 1)
+    
+    # 基尼系数计算公式
+    return ((np.sum((2 * index - n - 1) * array)) / (n * np.sum(array)))
+
+def run_harmony(adata, batch_key, n_neighbors=15, n_pcs=30):
+    sc.external.pp.harmony_integrate(adata,key=batch_key)
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors,n_pcs=n_pcs,use_rep='X_pca_harmony')
+    sc.tl.umap(adata)
+    os.mkdir('intergrate')
+    adata.write('intergrate/adata_harmony.h5ad')
+    return adata
+
+
+def run_bbknn(adata, batch_key, n_neighbors=15, n_pcs=30):
+    sc.external.pp.bbknn(
+        adata, 
+        batch_key=batch_key,
+        n_pcs=n_pcs,
+        neighbors_within_batch=n_neighbors  # 设置每个批次内的邻居数
+    )
+    sc.tl.umap(adata) 
+    # 使用不同分辨率运行Leiden聚类
+    if not os.path.isdir('intergrate'):
+        os.mkdir('intergrate')
+    adata.write('intergrate/adata_bbknn.h5ad')   
+    return adata
+
+
+
+patient_expr = pd.DataFrame(index=adata.var_names)
+for pt in adata.obs['orig.ident'].unique():
+    patient_expr[pt] = np.ravel(adata[adata.obs['orig.ident'] == pt].X.sum(axis=0))
+
+gini_scores = patient_expr.apply(calculate_gini, axis=1)
+pt_specific_genes = gini_scores[gini_scores > 0.8].index.tolist()
+
+sc.pp.highly_variable_genes(adata, n_top_genes=2500, subset=False, batch_key="orig.ident")
+# 剔除那些高基尼系数的基因
+adata.var['highly_variable'] = adata.var['highly_variable'] & ~adata.var_names.isin(pt_specific_genes)
+
+
+sc.pp.scale(adata)
+sc.tl.pca(adata, svd_solver='arpack', use_highly_variable=True)
+# 使用外部 harmonypy 进行整合
+sc.external.pp.harmony_integrate(adata_int, key='orig.ident') 
+
+# 6. 聚类与可视化
+sc.pp.neighbors(adata, use_rep='X_harmony', n_dims=20)
+sc.tl.umap(adata)
+sc.tl.leiden(adata, resolution=0.2)
+
+
+
+
+
+
+batch_key=["orig.ident"]
+adata=run_harmony(adata,batch_key=batch_key)
+sc.pl.umap(adata, color = ['orig.ident','Platform_y','tech_y'],save="_bacth_harmony.pdf",title="Orig.ident")
+adata=run_bbknn(adata,batch_key=batch_key)
+sc.pl.umap(adata, color = ['orig.ident','Platform_y','tech_y'],save="_bacth_bbknn.pdf",title="Orig.ident")
+    # 设置不同分辨率
+    for i in [0.1, 0.2, 0.3, 0.4, 0.5]:
+        sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
+    if not os.path.isdir('intergrate'):
