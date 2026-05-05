@@ -72,6 +72,48 @@ def basic_qc(adata):
     sc.pl.violin(adata,keys=['n_genes_by_counts','total_counts'],groupby='orig.ident',show = False)
     plt.savefig('qc/vlnplot1_filtered.pdf')
     sc.pl.violin(adata,keys=['pct_counts_mt','pct_counts_rp','pct_counts_hb'],groupby='orig.ident',show = False)
+    plt.savefig('qc/vlnplot2_filtered.pdf')
+    adata.write('./1-DataPre/qc/adata_qc.h5ad')
+    return adata
+
+adata=basic_qc(adata)
+
+#%%Doublet detection####
+sc.pp.scrublet(adata, batch_key="orig.ident")
+
+#%%Normalization####
+adata.layers["counts"] = adata.X.copy()
+# Normalizing to median total counts
+sc.pp.normalize_total(adata)
+# Logarithmize the data
+sc.pp.log1p(adata)
+s_genes = [
+"MCM5", "PCNA", "TYMS", "FEN1", "MCM2", "MCM4", "RRM1",
+"UNG", "GINS2", "MCM6", "CDCA7", "DTL", "PRIM1", "UHRF1",
+"HELLS", "RFC2", "RPA2", "NASP", "RAD51AP1", "GMNN", "WDR76",
+"SLBP", "CCNE2", "UBR7", "POLD3", "MSH2", "ATAD2", "RAD51",
+"RRM2", "CDC45", "CDC6", "EXO1", "TIPIN", "DSCC1", "BLM",
+"CASP8AP2", "USP1", "CLSPN", "POLA1", "CHAF1B", "BRIP1", "E2F8"]
+g2m_genes = [
+"HMGB2", "CDK1", "NUSAP1", "UBE2C", "BIRC5", "TPX2", "TOP2A", "NDC80",
+"CKS2", "NUF2", "CKS1B", "MKI67", "TMPO", "CENPF", "TACC3", "SMC4",
+"CCNB2", "CKAP2L", "CKAP2", "AURKB", "BUB1", "KIF11", "ANP32E", "TUBB4B",
+"GTSE1", "KIF20B", "HJURP", "CDCA3", "CDC20", "TTK", "CDC25C", "KIF2C",
+"RANGAP1", "NCAPD2", "DLGAP5", "CDCA2", "CDCA8", "ECT2", "KIF23", "HMMR",
+"AURKA", "PSRC1", "ANLN", "LBR", "CKAP5", "CENPE", "CTCF", "NEK2",
+"G2E3", "GAS2L3", "CBX5", "CENPA"]
+sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, g2m_genes=g2m_genes)
+    
+adata.raw = adata
+sc.pp.highly_variable_genes(adata, n_top_genes=2000, batch_key="orig.ident")
+sc.pl.highly_variable_genes(adata)
+adata.layers["scaled"] = adata.X.toarray()
+sc.pp.regress_out(adata, ["total_counts", "pct_counts_mt"], layer="scaled")
+adata_hvg = adata[:, adata.var.highly_variable].copy()
+sc.pp.scale(adata_hvg, max_value=10, layer="scaled")
+adata_hvg.write('./1-DataPre/adata_hvg.h5ad')
+adata_hvg=sc.read('./1-DataPre/adata_hvg.h5ad')
+
 #%%Dimensionality Reduction and Nearest neighbor graph construction and visualization
 sc.pp.pca(adata_hvg, layer="scaled", svd_solver="arpack")
 sc.pl.pca_variance_ratio(adata_hvg, n_pcs=50, log=True)
@@ -177,7 +219,41 @@ pt_specific_genes = gini_scores[gini_scores > 0.8].index.tolist()
 sc.pp.highly_variable_genes(adata, n_top_genes=2500, subset=False, batch_key="orig.ident")
 # 剔除那些高基尼系数的基因
 adata.var['highly_variable'] = adata.var['highly_variable'] & ~adata.var_names.isin(pt_specific_genes)
+print(f"剔除样本特异基因后，剩余 HVG 数量: {adata.var['highly_variable'].sum()}")
+# 提取过滤后的高变基因数据
+adata_hvg = adata[:, adata.var.highly_variable].copy()
+sc.pp.scale(adata_hvg, max_value=10)
+sc.tl.pca(adata_hvg, svd_solver='arpack')
 
+batch_key = "orig.ident"
+adata_hvg = run_harmony(adata_hvg, batch_key=batch_key)
+
+resolutions = [0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 1.0]
+for res in resolutions:
+    key_name = f'leiden_{res}'
+    sc.tl.leiden(adata_hvg, resolution=res, key_added=key_name)
+    
+    # 可视化每个分辨率的结果
+    sc.pl.umap(adata_hvg, color=key_name, 
+               title=f"Leiden Resolution {res}", 
+               show=False, save=f"_leiden_{res}.png")
+
+# 绘制整合后的批次效果图
+sc.pl.umap(adata_hvg, color=['orig.ident', 'leiden_0.5'], 
+           save="_harmony_final_check.pdf", title=["Batch", "Cluster (res 0.5)"])
+
+# ==========================================
+# 5. 将结果传回原始 adata (可选)
+# ==========================================
+# 如果后续分析需要用到全部基因，将降维和聚类信息同步回大对象
+adata.obsm['X_pca_harmony'] = adata_hvg.obsm['X_pca_harmony']
+adata.obsm['X_umap'] = adata_hvg.obsm['X_umap']
+for res in resolutions:
+    adata.obs[f'leiden_{res}'] = adata_hvg.obs[f'leiden_{res}']
+
+# 保存最终结果
+adata_hvg.write('./1-DataPre/intergrate/adata_final_hvg.h5ad')
+print("分析完成，数据已保存至 ./1-DataPre/intergrate/adata_final_hvg.h5ad")
 
 sc.pp.scale(adata)
 sc.tl.pca(adata, svd_solver='arpack', use_highly_variable=True)
@@ -203,3 +279,4 @@ sc.pl.umap(adata, color = ['orig.ident','Platform_y','tech_y'],save="_bacth_bbkn
     for i in [0.1, 0.2, 0.3, 0.4, 0.5]:
         sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
     if not os.path.isdir('intergrate'):
+
