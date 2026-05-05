@@ -140,6 +140,8 @@ sc.pl.umap(adata,color="orig.ident",size=2)
 sc.pl.umap(adata, color = ['orig.ident','Platform','tech'],save="_orig.pdf",title="Orig.ident")
  
 #%%Integrating data
+os.mkdir('intergrate')
+
 def signature_score_robust(adata, genes, score_name='score'):
     """
     模拟 R 中的 signatureScore_zscore_robust
@@ -188,7 +190,6 @@ def run_harmony(adata, batch_key, n_neighbors=15, n_pcs=30):
     sc.external.pp.harmony_integrate(adata,key=batch_key)
     sc.pp.neighbors(adata, n_neighbors=n_neighbors,n_pcs=n_pcs,use_rep='X_pca_harmony')
     sc.tl.umap(adata)
-    os.mkdir('intergrate')
     adata.write('intergrate/adata_harmony.h5ad')
     return adata
 
@@ -201,13 +202,8 @@ def run_bbknn(adata, batch_key, n_neighbors=15, n_pcs=30):
         neighbors_within_batch=n_neighbors  # 设置每个批次内的邻居数
     )
     sc.tl.umap(adata) 
-    # 使用不同分辨率运行Leiden聚类
-    if not os.path.isdir('intergrate'):
-        os.mkdir('intergrate')
     adata.write('intergrate/adata_bbknn.h5ad')   
     return adata
-
-
 
 patient_expr = pd.DataFrame(index=adata.var_names)
 for pt in adata.obs['orig.ident'].unique():
@@ -225,58 +221,39 @@ adata_hvg = adata[:, adata.var.highly_variable].copy()
 sc.pp.scale(adata_hvg, max_value=10)
 sc.tl.pca(adata_hvg, svd_solver='arpack')
 
+#bbknn
 batch_key = "orig.ident"
-adata_hvg = run_harmony(adata_hvg, batch_key=batch_key)
+adata_hvg=run_bbknn(adata_hvg,batch_key=batch_key)
+adata.obsm['X_umap_bbknn'] = adata_hvg.obsm['X_umap'].copy()
+adata.uns['neighbors_bbknn'] = adata_hvg.uns['neighbors'].copy()
+adata_hvg.write('./1-DataPre/intergrate/adata_bbknn_hvg.h5ad')
 
+#harmony
+adata_hvg = run_harmony(adata_hvg, batch_key=batch_key)
+adata.obsm['X_pca_harmony'] = adata_hvg.obsm['X_pca_harmony'].copy()
+adata.obsm['X_umap_harmony'] = adata_hvg.obsm['X_umap'].copy()
+# 查看 Harmony 的结果
+sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'batch1', 'batch2'], title='Harmony Integration')
+# 查看 BBKNN 的结果
+sc.pl.embedding(adata, basis='X_umap_bbknn',  color=['orig.ident', 'batch1', 'batch2'], title='BBKNN Integration')
+
+#sure intergration method,such as harmony
 resolutions = [0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 1.0]
 for res in resolutions:
     key_name = f'leiden_{res}'
     sc.tl.leiden(adata_hvg, resolution=res, key_added=key_name)
-    
     # 可视化每个分辨率的结果
     sc.pl.umap(adata_hvg, color=key_name, 
                title=f"Leiden Resolution {res}", 
                show=False, save=f"_leiden_{res}.png")
 
-# 绘制整合后的批次效果图
-sc.pl.umap(adata_hvg, color=['orig.ident', 'leiden_0.5'], 
-           save="_harmony_final_check.pdf", title=["Batch", "Cluster (res 0.5)"])
-
-# ==========================================
 # 5. 将结果传回原始 adata (可选)
-# ==========================================
-# 如果后续分析需要用到全部基因，将降维和聚类信息同步回大对象
-adata.obsm['X_pca_harmony'] = adata_hvg.obsm['X_pca_harmony']
-adata.obsm['X_umap'] = adata_hvg.obsm['X_umap']
 for res in resolutions:
-    adata.obs[f'leiden_{res}'] = adata_hvg.obs[f'leiden_{res}']
+    adata.obs[f'leiden_harmony_{res}'] = adata_hvg.obs[f'leiden_{res}']
 
 # 保存最终结果
-adata_hvg.write('./1-DataPre/intergrate/adata_final_hvg.h5ad')
-print("分析完成，数据已保存至 ./1-DataPre/intergrate/adata_final_hvg.h5ad")
-
-sc.pp.scale(adata)
-sc.tl.pca(adata, svd_solver='arpack', use_highly_variable=True)
-# 使用外部 harmonypy 进行整合
-sc.external.pp.harmony_integrate(adata_int, key='orig.ident') 
-
-# 6. 聚类与可视化
-sc.pp.neighbors(adata, use_rep='X_harmony', n_dims=20)
-sc.tl.umap(adata)
-sc.tl.leiden(adata, resolution=0.2)
-
-
-
-
-
-
-batch_key=["orig.ident"]
-adata=run_harmony(adata,batch_key=batch_key)
-sc.pl.umap(adata, color = ['orig.ident','Platform_y','tech_y'],save="_bacth_harmony.pdf",title="Orig.ident")
-adata=run_bbknn(adata,batch_key=batch_key)
-sc.pl.umap(adata, color = ['orig.ident','Platform_y','tech_y'],save="_bacth_bbknn.pdf",title="Orig.ident")
-    # 设置不同分辨率
-    for i in [0.1, 0.2, 0.3, 0.4, 0.5]:
-        sc.tl.leiden(adata,resolution=i, flavor="igraph", n_iterations=2,key_added='leiden {}'.format(i))
-    if not os.path.isdir('intergrate'):
-
+os.makedirs('./1-DataPre/intergrate', exist_ok=True)
+adata_hvg.write('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
+adata.write('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
+sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'Platform', 'tech'], title='Harmony Integration')
+#%%
