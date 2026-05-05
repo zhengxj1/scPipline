@@ -15,6 +15,7 @@ import cosg as cosg
 import pickle
 from scipy.stats import median_abs_deviation as mad
 import scipy
+import rapids_singlecell as rsc
 
 np.object = object
 np.bool = bool
@@ -229,6 +230,7 @@ adata.uns['neighbors_bbknn'] = adata_hvg.uns['neighbors'].copy()
 adata_hvg.write('./1-DataPre/intergrate/adata_bbknn_hvg.h5ad')
 
 #harmony
+batch_key = ["orig.ident",'Platform']
 adata_hvg = run_harmony(adata_hvg, batch_key=batch_key)
 adata.obsm['X_pca_harmony'] = adata_hvg.obsm['X_pca_harmony'].copy()
 adata.obsm['X_umap_harmony'] = adata_hvg.obsm['X_umap'].copy()
@@ -256,4 +258,4 @@ os.makedirs('./1-DataPre/intergrate', exist_ok=True)
 adata_hvg.write('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
 adata.write('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
 sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'Platform', 'tech'], title='Harmony Integration')
-#%%
+sc.pl.embedding(adata, basis='X_umap_bbknn', color=['orig.ident', 'Platform', 'tech'], title='BBKNN Integration')
