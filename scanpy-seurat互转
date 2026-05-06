@@ -2,6 +2,48 @@ library(SeuratDisk)
 library(Seurat)
 library(dior)
 
+
+###构建mtx##########################################################################################################
+library(Matrix)
+# 导出原始计数矩阵
+counts_matrix <- scdata[["RNA"]]$counts
+writeMM(counts_matrix, file="counts.mtx")
+# 导出细胞名和基因名
+write.table(colnames(scdata), file="cells.csv", sep=",", quote=F, col.names=F, row.names=F)
+write.table(rownames(scdata), file="genes.csv", sep=",", quote=F, col.names=F, row.names=F)
+# 第四步：导出元数据 (MetaData, 包含 orig.ident, 病人信息等)
+write.csv(scdata@meta.data, file = "metadata.csv", quote = F)
+
+import scanpy as sc
+import pandas as pd
+# 1. 读取矩阵 (注意：mtx 读进来通常需要转置，因为 R 和 Python 的维度习惯相反)
+adata = sc.read_mtx("counts.mtx").T
+# 2. 载入基因名和细胞名
+genes = pd.read_csv("genes.csv", header=None)[0].values
+cells = pd.read_csv("cells.csv", header=None)[0].values
+adata.var_names = genes
+adata.obs_names = cells
+# 3. 载入之前在 R 里做好的元数据 (这一步最关键，保留你的样本分组信息)
+metadata = pd.read_csv("metadata.csv", index_col=0)
+# 确保元数据和矩阵的细胞顺序完全一致
+adata.obs = metadata.loc[adata.obs_names].copy()
+# 4. 验证数据是否真的是原始整数 (确保没有 log 和 normalize)
+print(f"检查数据完整性: 最大值 {adata.X.max()}, 细胞数 {adata.n_obs}")
+# 5. 备份原始 counts 层，准备开始 Scrublet 流程
+adata.layers["counts"] = adata.X.copy()
+####################################################################################################################
+
+
+
+
+
+
+
+
+
+
+
+
 ########1 seasy########
 devtools::install_github("cellgeni/sceasy")
 objV5[["RNA"]] <- as(objV5[["RNA"]], "Assay")
