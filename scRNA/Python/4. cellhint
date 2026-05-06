@@ -1,0 +1,149 @@
+#https://github.com/Teichlab/celltypist
+#
+
+
+import scanpy as sc
+import cellhint
+import os
+import pandas as pd
+import celltypist
+from celltypist import models
+
+os.mkdir("figures/umapScanpy_plot/")
+path = "figures/umapScanpy_plot/"
+
+adata = sc.read('scRNA_harmony.h5ad')
+adata = sc.read('scRNA_harmony.h5')
+adata=adata.raw.to_adata()
+adata
+adata.obs.celltypes
+adata.obs['orig.ident'].value_counts()
+adata.obs['maintype'].value_counts()
+
+sc.pp.filter_cells(adata, min_genes=200)
+sc.pp.filter_genes(adata, min_cells=3)
+
+def remove_small_batches(adata, batch_key, min_cells):
+    cell_counts = adata.obs[batch_key].value_counts()
+    valid_batches = cell_counts[cell_counts >= min_cells].index
+    adata_filtered = adata[adata.obs[batch_key].isin(valid_batches)].copy()
+    return adata_filtered
+
+def select_celltypes(adata, batch, selected_celltypes):
+    selected_cells = adata.obs[batch].isin(selected_celltypes)
+    adata_subset = adata[selected_cells]
+    return adata_subset
+
+def exclude_celltypes(adata,  batch, selected_celltypes):
+    unselected_cells = ~adata.obs[batch].isin(selected_celltypes)
+    adata_subset = adata[unselected_cells].copy()
+    return adata_subset
+
+def celltype_celltype_table(adata, celltype1, celltype2):
+    celltype_counts = adata.obs[celltype1].value_counts()
+    table_df = pd.DataFrame(index=celltype_counts.index)
+    table_df['Total Counts'] = celltype_counts.values
+    celltype2_counts = adata.obs.groupby([celltype1, celltype2]).size().unstack(fill_value=0)
+    table_df = pd.concat([table_df, celltype2_counts], axis=1)
+    return table_df
+
+
+# Example usage:
+selected_celltypes = ['Macrophages','CD16+ NK cells','NK cells']
+adata_subset = exclude_celltypes(adata, selected_celltypes, 'majority_voting')
+
+adata=adata_subset
+adata= remove_small_batches(adata, 'orig.ident', min_cells=11)
+
+
+
+adata=adata.copy()
+sc.pp.normalize_total(adata, target_sum = 1e4)
+sc.pp.log1p(adata)
+adata.raw = adata
+adata.X.expm1().sum(axis = 1)[:10]
+model = models.Model.load(model = 'Immune_All_Low.pkl')
+model = models.Model.load(model = 'celltypist_Myeloid.pkl')
+model = models.Model.load(model = 'celltypist_All_maintype.pkl')
+model = models.Model.load(model = 'celltypist_All_secondtype.pkl')
+model = models.Model.load(model = 'celltypist_All_secondtype.pkl')
+model = models.Model.load(model = 'MSC.pkl')
+model = models.Model.load(model = 'celltypist_OS.pkl')
+model = models.Model.load(model = 'celltypist_TNK.pkl')
+model = models.Model.load(model = 'celltypist_Myeloid_os.pkl')
+model = models.Model.load(model = 'celltypist_Endothelium.pkl')
+model = models.Model.load(model = 'celltypist_OC.pkl')
+model.cell_types
+adata = celltypist.annotate(adata, model = model, majority_voting = True).to_adata()
+marker_genes=myeloids
+marker_genes_to_keep = [gene for gene in marker_genes if gene in adata.var_names]
+sc.pl.dotplot(adata, marker_genes_to_keep, groupby='majority_voting', save='celltypes.pdf')
+sc.pl.dotplot(adata, marker_genes_to_keep, groupby='predicted_labels', save='celltypes2.pdf')
+
+adata.obs['celltypist'] = adata.obs['majority_voting'].copy()
+adata.obs['majority_voting'] = adata.obs['majority_voting'].astype(str)
+adata.obs['predicted_labels'] = adata.obs['predicted_labels'].astype(str)
+adata.obs['celltypist'] = adata.obs['celltypist'].astype('category')
+adata.obs['celltypist'] = adata.obs['celltypist'].cat.add_categories('Unassigned')
+adata.obs.loc[adata.obs['majority_voting'] != adata.obs['predicted_labels'], 'celltypist'] = 'Unassigned'
+adata.obs['celltypist'].value_counts()
+adata.obs['majority_voting'].value_counts()
+adata.obs['predicted_labels'].value_counts()
+adata= remove_small_batches(adata, 'majority_voting', min_cells=150)
+
+sc.pp.highly_variable_genes(adata, subset = True)
+sc.pp.scale(adata, max_value = 10)
+sc.tl.pca(adata, svd_solver='arpack', n_comps=100)
+sc.pp.neighbors(adata)
+sc.tl.umap(adata)
+sc.pl.umap(adata, color = ['orig.ident', 'majority_voting'], wspace = 0.5)
+sc.pl.umap(adata, color = ['predicted_labels', 'celltypist'], wspace = 0.5)
+sc.pl.umap(adata, color = ['orig.ident', 'maintype'])
+sc.pl.umap(adata, color = ['orig.ident', 'secondtype'])
+
+cellhint.integrate(adata, 'orig.ident', 'level3')
+cellhint.integrate(adata,'orig.ident','celltypist',use_rep='X_harmony')
+cellhint.integrate(adata,'orig.ident','maintype')
+cellhint.integrate(adata,'orig.ident','majority_voting')
+cellhint.integrate(adata,'orig.ident','celltypist',n_meta_neighbors = 2) 
+cellhint.integrate(adata,'orig.ident') 
+cellhint.integrate(adata,'SampleID',"cluster") 
+cellhint.integrate(adata,'SampleID') 
+cellhint.integrate(adata,"tissue") 
+cellhint.integrate(adata,'orig.ident','secondtype')
+
+
+sc.tl.umap(adata)
+sc.pl.umap(adata, color = ['orig.ident'])
+sc.pl.umap(adata, color = ['level3'])
+sc.pl.umap(adata, color = ['celltypist'])
+sc.pl.umap(adata, color = ['majority_voting'])
+sc.pl.umap(adata, color = ['tissue'])
+sc.pl.umap(adata, color = ['secondtype'])
+sc.pl.umap(adata, color = ['maintype'])
+sc.pl.umap(adata, color = ['leiden'])
+sc.pl.umap(adata, color = ['majority_voting'])##, legend_loc='on data'
+sc.pl.umap(adata, color = ['predicted_labels'])
+sc.pl.dendrogram(adata, groupby="majority_voting")
+sc.pl.dendrogram(adata, groupby="MetaTiME")
+sc.tl.leiden(adata,resolution=1)
+sc.pl.umap(adata, color='leiden',  title='', frameon=False,legend_loc='on data') #legend_loc='on data'
+sc.pl.umap(adata, color = ['MKI67','TOP2A'],use_raw=True,ncols=3)
+sc.pl.umap(adata, color = ["LILRA4","GZMB",'IL3RA',   "SCT","CLIC3","LRRC26","PACSIN1","CLEC4C","MAP1A","PTCRA","C12orf75"],use_raw=True,ncols=3)
+sc.pl.umap(adata, color = ["RUNX2","ALPL"],use_raw=True,ncols=3)
+sc.pl.dotplot(adata, marker_genes, groupby='leiden', save='celltypes.pdf')
+sc.pl.dotplot(adata, marker_genes, groupby='majority_voting',use_raw=True, save='celltypes.pdf')
+sc.pl.dotplot(adata, marker_genes, groupby='celltypes', save='celltypes.pdf')
+sc.pl.dotplot(adata, marker_genes, groupby='leiden', save='leiden.pdf')
+sc.pl.dotplot(adata, marker_genes, groupby='predicted_labels', save='celltypes.pdf')
+sc.pl.stacked_violin(adata, marker_genes, groupby='majority_voting', swap_axes=False,cmap='Paired_r')
+sc.pl.stacked_violin(adata, marker_genes, groupby='leiden', swap_axes=False,cmap='Paired_r')
+del adata.var
+del adata.uns
+del adata.obsm
+result_file="MSC_ENDO.h5ad"
+adata.write(result_file)
+
+metadata=adata.obs
+metadata.to_csv("metadata.csv")
+adata.obs['majority_voting'].cat.categories
