@@ -27,9 +27,8 @@ sc.pp.filter_genes(adata, min_cells=30)
 sc.pp.calculate_qc_metrics(adata, inplace=True)
 sc.pl.highest_expr_genes(adata, n_top=20 )
 adata
-
-
-
+adata.X.max()
+print(adata.X.sum(axis=1)[:100])
 
 sc.set_figure_params(
     scanpy=True, 
@@ -191,7 +190,6 @@ def run_harmony(adata, batch_key, n_neighbors=15, n_pcs=30):
     sc.external.pp.harmony_integrate(adata,key=batch_key)
     sc.pp.neighbors(adata, n_neighbors=n_neighbors,n_pcs=n_pcs,use_rep='X_pca_harmony')
     sc.tl.umap(adata)
-    adata.write('intergrate/adata_harmony.h5ad')
     return adata
 
 
@@ -206,6 +204,7 @@ def run_bbknn(adata, batch_key, n_neighbors=15, n_pcs=30):
     adata.write('intergrate/adata_bbknn.h5ad')   
     return adata
 
+##patient specicfic gene
 patient_expr = pd.DataFrame(index=adata.var_names)
 for pt in adata.obs['orig.ident'].unique():
     patient_expr[pt] = np.ravel(adata[adata.obs['orig.ident'] == pt].X.sum(axis=0))
@@ -213,9 +212,33 @@ for pt in adata.obs['orig.ident'].unique():
 gini_scores = patient_expr.apply(calculate_gini, axis=1)
 pt_specific_genes = gini_scores[gini_scores > 0.8].index.tolist()
 
-sc.pp.highly_variable_genes(adata, n_top_genes=2500, subset=False, batch_key="orig.ident")
+##other gene
+var_regex = (
+    r"TR[ABDG][VDJ]|^IG[HJKL]|^HLA-|"  # 免疫重排与多态性
+    r"^MT-|^RP[SL]|^HB[AB]|"           # 线粒体、核糖体、血红蛋白
+    r"^AC[0-9]|^AL[0-9]|^AP[0-9]|"     # 无名克隆 (BAC/PAC)
+    r"^BX[0-9]|^FP[0-9]|^LINC[0-9]|"   # 其他测序中心克隆与泛表达 LincRNA
+    r"PLCG2"                           # 特定排除基因
+)
+# 识别匹配正则的基因
+blacklist_mask = adata.var_names.str.contains(var_regex, regex=True)
+# 识别应激基因 (你提供的 stress_sig 列表)
+stress_genes = ["JUNB", "JUN", "FOS", "FOSB", "DNAJB1", "HSPA1A", "HSPA1B", "CXCL8", 
+                "CXCL1", "HMOX1", "SAT1", "SOD2", "CXCL3", "AKR1C1", "GAPDH", "TXN", 
+                "CXCL2", "EDNRB", "MEDAG", "CD59", "EIF5A", "CLEC2B", "TXNRD1", "TPI1", 
+                "SERPINE1", "SLC43A3", "PRDX1", "PGAM1", "WTAP", "ADRM1", "EIF3I", 
+                "PRELID1", "RAD23A", "TUBB", "PSMB2", "ATP1A1", "MPZL1", "NEAT1", 
+                "PIM3", "AKR1C2", "HSPA5"]
+stress_mask = adata.var_names.isin(stress_genes)
+
+sc.pp.highly_variable_genes(adata, n_top_genes=3000, subset=False, batch_key="orig.ident")
 # 剔除那些高基尼系数的基因
-adata.var['highly_variable'] = adata.var['highly_variable'] & ~adata.var_names.isin(pt_specific_genes)
+adata.var['highly_variable'] = (
+    adata.var['highly_variable'] &    # 必须原本是高变基因
+    ~blacklist_mask &                 # 且不在正则黑名单中
+    ~stress_mask &                    # 且不是应激基因
+    ~adata.var_names.isin(pt_specific_genes) # 且不是病人特异基因
+)
 print(f"剔除样本特异基因后，剩余 HVG 数量: {adata.var['highly_variable'].sum()}")
 # 提取过滤后的高变基因数据
 adata_hvg = adata[:, adata.var.highly_variable].copy()
@@ -230,8 +253,9 @@ adata.uns['neighbors_bbknn'] = adata_hvg.uns['neighbors'].copy()
 adata_hvg.write('./1-DataPre/intergrate/adata_bbknn_hvg.h5ad')
 
 #harmony
-batch_key = ["orig.ident",'Platform']
+batch_key = ["orig.ident"]
 adata_hvg = run_harmony(adata_hvg, batch_key=batch_key)
+sc.pl.umap(adata_hvg,color=['orig.ident', 'Platform'])
 adata.obsm['X_pca_harmony'] = adata_hvg.obsm['X_pca_harmony'].copy()
 adata.obsm['X_umap_harmony'] = adata_hvg.obsm['X_umap'].copy()
 # 查看 Harmony 的结果
@@ -240,7 +264,7 @@ sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'batch1', 'b
 sc.pl.embedding(adata, basis='X_umap_bbknn',  color=['orig.ident', 'batch1', 'batch2'], title='BBKNN Integration')
 
 #sure intergration method,such as harmony
-resolutions = [0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 1.0]
+resolutions = [0.1]
 for res in resolutions:
     key_name = f'leiden_{res}'
     sc.tl.leiden(adata_hvg, resolution=res, key_added=key_name)
@@ -256,6 +280,11 @@ for res in resolutions:
 # 保存最终结果
 os.makedirs('./1-DataPre/intergrate', exist_ok=True)
 adata_hvg.write('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
+adata_hvg=sc.read('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
 adata.write('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
 sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'Platform', 'tech'], title='Harmony Integration')
 sc.pl.embedding(adata, basis='X_umap_bbknn', color=['orig.ident', 'Platform', 'tech'], title='BBKNN Integration')
+adata=sc.read('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
+#%%
+
+
