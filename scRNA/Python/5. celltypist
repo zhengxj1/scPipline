@@ -1,0 +1,57 @@
+import scanpy as sc
+import cellhint
+import os
+import pandas as pd
+import celltypist
+from celltypist import models
+import numpy as np
+
+adata_model
+sc.pp.filter_cells(adata_model, min_genes=200)
+sc.pp.filter_genes(adata_model, min_cells=10)
+adata_model.raw = adata_model
+sc.pp.normalize_total(adata_model, target_sum = 1e4)
+sc.pp.log1p(adata_model)
+adata_model.X.expm1().sum(axis = 1)[:10]
+adata_model
+
+
+labels="secondtype"
+new_model = celltypist.train(adata_model, labels = labels, n_jobs = 10, feature_selection = True)
+new_model.write('celltypist_Osteosarcoma_maintype.pkl')
+
+
+sc.pp.normalize_total(adata, target_sum = 1e4)
+sc.pp.log1p(adata)
+adata.raw = adata
+adata.X.expm1().sum(axis = 1)[:10]
+model = models.Model.load(model = 'Immune_All_Low.pkl')
+model = models.Model.load(model = 'celltypist_Myeloid.pkl')
+model = models.Model.load(model = 'celltypist_All_maintype.pkl')
+model = models.Model.load(model = 'celltypist_All_secondtype.pkl')
+model = models.Model.load(model = 'celltypist_All_secondtype.pkl')
+model = models.Model.load(model = 'celltypist_MSC.pkl')
+model = models.Model.load(model = 'celltypist_OS.pkl')
+model = models.Model.load(model = 'celltypist_TNK.pkl')
+model = models.Model.load(model = 'celltypist_Myeloid_os.pkl')
+model = models.Model.load(model = 'celltypist_Endothelium.pkl')
+model = models.Model.load(model = 'celltypist_OC.pkl')
+model.cell_types
+adata = celltypist.annotate(adata, model = model, majority_voting = True).to_adata()
+
+sc.pl.umap(adata, color = ['orig.ident', 'majority_voting'], wspace = 0.5)
+sc.pl.umap(adata, color = ['majority_voting'], wspace = 0.5)
+
+adata.obs['celltypist'] = adata.obs['majority_voting'].copy()
+adata.obs['majority_voting'] = adata.obs['majority_voting'].astype(str)
+adata.obs['predicted_labels'] = adata.obs['predicted_labels'].astype(str)
+adata.obs['celltypist'] = adata.obs['celltypist'].astype('category')
+adata.obs['celltypist'] = adata.obs['celltypist'].cat.add_categories('Unassigned')
+adata.obs.loc[adata.obs['majority_voting'] != adata.obs['predicted_labels'], 'celltypist'] = 'Unassigned'
+adata.obs['celltypist'].value_counts()
+adata.obs['majority_voting'].value_counts()
+adata.obs['predicted_labels'].value_counts()
+
+sc.pl.umap(adata, color = ['celltypist'], wspace = 0.5)
+adata1= adata[adata.obs['celltypist'] != 'Unassigned'].copy()
+sc.pl.umap(adata1, color = ['celltypist'], wspace = 0.5)
