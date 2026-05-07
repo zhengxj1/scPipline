@@ -285,6 +285,15 @@ adata.write('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
 sc.pl.embedding(adata, basis='X_umap_harmony', color=['orig.ident', 'Platform', 'tech'], title='Harmony Integration')
 sc.pl.embedding(adata, basis='X_umap_bbknn', color=['orig.ident', 'Platform', 'tech'], title='BBKNN Integration')
 adata=sc.read('./1-DataPre/intergrate/adata_harmony_bbknn.h5ad')
-#%%
 
+#%%
+adata.obsm['X_umap'] = adata.obsm['X_umap_harmony']
+sc.pl.umap(adata, color = ['leiden_harmony_0.1'],save="_celltypes.pdf",title="Celltypes")
+adata.obs["leiden"] = adata.obs["leiden_harmony_0.1"].copy()
+sc.tl.rank_genes_groups(adata, "leiden", mask_var="highly_variable", method="t-test")
+sc.pl.rank_genes_groups(adata, n_genes=25, sharey=False)
+pd.DataFrame(adata.uns["rank_genes_groups"]["names"]).head(5)
+pd.DataFrame(adata.uns["rank_genes_groups"]["names"]).head(20)
+qc_summary = adata.obs.groupby('leiden_harmony_0.1')[['pct_counts_mt', 'n_genes_by_counts']].mean()
+print(qc_summary)
 
