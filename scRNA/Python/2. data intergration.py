@@ -16,6 +16,7 @@ import pickle
 from scipy.stats import median_abs_deviation as mad
 import scipy
 import rapids_singlecell as rsc
+import scvi
 
 np.object = object
 np.bool = bool
@@ -277,7 +278,27 @@ for res in resolutions:
 for res in resolutions:
     adata.obs[f'leiden_harmony_{res}'] = adata_hvg.obs[f'leiden_{res}']
 
+# 1.SCVI
+adata_for_scvi = adata[:, adata.var.highly_variable].copy()
+# 2. 设置 scVI 运行环境
+# 指定 'orig.ident' 作为批次键，解决 52 个样本间的差异 
+# 如果想进一步消除平台差异，可以同时指定 'Platform' 
+scvi.model.SCVI.setup_anndata(adata_for_scvi, batch_key="orig.ident")
+model = scvi.model.SCVI(adata_for_scvi, n_layers=2, n_latent=10, gene_likelihood="nb")
+# 4. 训练模
+# 如果有 GPU，设置 accelerate=True。在大数据集上建议增加训练轮数
+model.train(max_epochs=None, check_val_every_n_epoch=1)
+adata.obsm["X_scVI"] = model.get_latent_representation()
+# 6. 基于 scVI 空间计算邻居和 UMAP
+# 这里的 n_neighbors 调大（如 50-100）可以让宏观结构（NEC/AC/Stemness）更聚拢
+sc.pp.neighbors(adata, use_rep="X_scVI", n_neighbors=50)
+sc.tl.umap(adata) # min_dist 较小时，群内部会更紧凑
+sc.pl.umap(adata) 
+sc.tl.leiden(adata, resolution=0.1) #
+
+
 # 保存最终结果
+adata.X=adata.layers["counts"].copy()
 os.makedirs('./1-DataPre/intergrate', exist_ok=True)
 adata_hvg.write('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
 adata_hvg=sc.read('./1-DataPre/intergrate/adata_harmony_hvg.h5ad')
