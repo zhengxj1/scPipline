@@ -37,11 +37,13 @@ jjVolcano(diffData = degs,
 )
 ggsave("jjVolcano.pdf",path = "./Allmakers and GSEA/VolcanoPlot")
 
+topDEGs <- degs%>% group_by(cluster) %>%  filter(avg_log2FC > 0& p_val_adj<0.05) %>%top_n(w =avg_log2FC, n =100)
 top10 <- degs%>% group_by(cluster) %>%  filter(avg_log2FC > 0& p_val_adj<0.05) %>%top_n(w =avg_log2FC, n =10)
-write.csv(top10,file="./Allmakers and GSEA/Allmakers.csv")
+write.csv(topDEGs,file="./Allmakers and GSEA/Allmakers.csv")
+write.csv(top10,file="./Allmakers and GSEA/top10.csv")
 ####Heatmap####
 library(ComplexHeatmap)
-group.by="NMF3"
+group.by="group"
 heatmap_plot_markers=function(scRNA_harmony,markers,group.by=group.by){
   dir.create("./Allmakers and GSEA")
   mean_gene_exp <- AverageExpression(scRNA_harmony,assays = 'RNA',slot = 'data',
@@ -118,8 +120,6 @@ if(deg_type == 'sc'){
   degs[, 'pct.diff' := pct.1 - pct.2]
   degs = degs[avg_log2FC > 0.5 & p_val < 0.001 & pct.diff > 0]
 }
-
-
 
 library(enrichR)
 listEnrichrSites()
