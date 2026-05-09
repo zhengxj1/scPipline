@@ -3,28 +3,190 @@ res=filter_seurat_genes(merged_sc,  remove_types = c("mito", "ribo"),
                         species = "human",
                         return_removed_genes = TRUE)
 
-seu_obj=res$seurat_obj
+
+
+
 pseudo_counts <- AggregateExpression(
   seu_obj, 
-  group.by = c("ANP", "orig.ident"), 
+  group.by = c("orig.ident"), 
   assays = "RNA", 
   slot = "counts", 
   return.seurat = FALSE
 )
-# 提取 count 矩阵
+# 提取并处理 count 矩阵
 cts <- pseudo_counts$RNA
-final_matrix=filter_genes(as.matrix(cts))
-# 2. 构造样本水平的元数据 (colData)
-# 这里的列名通常是 "Subtype_PatientID" 的格式
-colData <- data.frame(samples = colnames(final_matrix)) %>%
-  separate(samples, into = c("subtype", "patient_id"), sep = "_", remove = FALSE) %>%
-  column_to_rownames("samples")
+final_matrix <- filter_genes_matrix(as.matrix(cts))
+final_matrix <- round(final_matrix) # 确保 DESeq2 接收的是纯整数
 
-# 确保 subtype 是因子类型，方便后续比较
+save(final_matrix, file = 'pseudobulk_for_DEG.rda')
+# 从单细胞 metadata 中直接提取 orig.ident 和 subtype 的唯一映射字典
+colData <- unique(seu_obj@meta.data[, c('orig.ident', 'subtype')])
+rownames(colData) <- colData$orig.ident
+rownames(colData)
+colnames(final_matrix)
+colnames(final_matrix) <- gsub("-", "_", colnames(final_matrix))
+colData <- colData[colnames(final_matrix), , drop = FALSE]
 colData$subtype <- as.factor(colData$subtype)
+# 最终核对：确保列名与行名绝对一致
+stopifnot(all(colnames(final_matrix) == rownames(colData)))
 
+#2. 差异分析前PCA及tSNE####
+group_list=colData$subtype
+condition = factor(group_list)
+dir.create("data.processing")
+#标准化及boxplot
+dat=as.data.frame(log2(edgeR::cpm(final_matrix)+1))
+png(filename="data.processing/boxplot.png",width=480,height=480)  
+boxplot(dat)
+dev.off()
+dat_t=t(dat)
+pca.ncg<-pca_analysis (data = dat_t,
+                       is.log =T)
+p <- plot_pca_scatter(
+  pcs = pca.ncg$pcs[, 1:2],       # 已修复：输入真实的 PCA 坐标
+  pc.var = pca.ncg$variation,     # 传入方差百分比
+  strokeColor = 'gray30',
+  strokeSize = .2,
+  pointSize = 5,
+  alpha = .6,
+  title = "PCA",
+  group.name = "Subtype",
+  group = group_list,         
+  color = color_maping
+  )
+plot(p[[1]])
+ggsave("data.processing/PCA2D.pdf",width=6,height = 5,dpi=300)
+
+library(plotly)
+dat_t <-t(dat)
+# scale. = TRUE 在处理跨度较大的基因表达数据时通常推荐开启
+pca_res <- prcomp(dat_t, scale. =F)
+pca_3d_df <- data.frame(
+  PC1 = pca_res$x[, 1],
+  PC2 = pca_res$x[, 2],
+  PC3 = pca_res$x[, 3],
+  Sample = rownames(dat_t),
+  Subtype = colData$subtype
+)
+# 计算各个主成分的方差贡献率 (可选，用于在坐标轴上显示百分比)
+variance <- round(pca_res$sdev^2 / sum(pca_res$sdev^2) * 100, 1)
+p_3d <- plot_ly(
+  data = pca_3d_df, 
+  x = ~PC1, 
+  y = ~PC2, 
+  z = ~PC3, 
+  color = ~Subtype,
+  # 你可以自定义颜色，或者删除这一行使用默认配色
+  colors = c("#E41A1C", "#377EB8", "#4DAF4A"), 
+  type = "scatter3d", 
+  mode = "markers",
+  marker = list(size = 6, opacity = 0.85, line = list(color = 'white', width = 0.5)),
+  # 这一行极其好用：鼠标悬停在点上时，会显示具体的样本名和亚型
+  hoverinfo = "text",
+  text = ~paste("Sample ID:", Sample, "<br>Subtype:", Subtype) 
+) %>%
+  layout(
+    title = "Interactive 3D PCA Plot",
+    scene = list(
+      xaxis = list(title = paste0("PC1 (", variance[1], "%)")),
+      yaxis = list(title = paste0("PC2 (", variance[2], "%)")),
+      zaxis = list(title = paste0("PC3 (", variance[3], "%)"))
+    ),
+    # 调整图例位置
+    legend = list(title = list(text = '<b> Subtype </b>'))
+  )
+print(p_3d)
+library(htmlwidgets)
+saveWidget(p_3d, file = "data.processing/PCA_3D_Interactive.html", selfcontained = TRUE)
+
+pca_df <- data.frame(
+  PC1 = pca_res$x[, 1],
+  PC2 = pca_res$x[, 2],
+  PC3 = pca_res$x[, 3],
+  Subtype = colData$subtype
+)
+variance <- round(pca_res$sdev^2 / sum(pca_res$sdev^2) * 100, 1)
+plot_pca_2d <- function(df, x_var, y_var, x_pct, y_pct) {
+  ggplot(df, aes_string(x = x_var, y = y_var, color = "Subtype")) +
+    geom_point(size = 3.5, alpha = 0.8) +
+    # 添加 95% 置信椭圆，帮助直观判断组间是否存在重叠
+    stat_ellipse(level = 0.95, linetype = "dashed", size = 0.8) + 
+    theme_classic(base_size = 14) +
+    labs(
+      x = paste0(x_var, " (", x_pct, "%)"),
+      y = paste0(y_var, " (", y_pct, "%)")
+    ) +
+    theme(
+      legend.position = "right",
+      legend.title = element_text(face = "bold"),
+      axis.text = element_text(color = "black")
+    )
+}
+p_12 <- plot_pca_2d(pca_df, "PC1", "PC2", variance[1], variance[2]) +
+  ggtitle("A. PC1 vs PC2") + theme(plot.title = element_text(face="bold", size=16))
+p_13 <- plot_pca_2d(pca_df, "PC1", "PC3", variance[1], variance[3]) +
+  ggtitle("B. PC1 vs PC3") + theme(plot.title = element_text(face="bold", size=16))
+p_23 <- plot_pca_2d(pca_df, "PC2", "PC3", variance[2], variance[3]) +
+  ggtitle("C. PC2 vs PC3") + theme(plot.title = element_text(face="bold", size=16))
+combined_plot <- p_12 + p_13 + plot_layout(guides = "collect")
+print(combined_plot)
+# 保存为高质量 PDF，用于后期在 AI(Adobe Illustrator) 中细微调整线宽和颜色
+ggsave(
+  filename = "data.processing/PCA_2D_Combined.pdf", 
+  plot = combined_plot, 
+  width = 12,   # 宽度设置为双联图大小
+  height = 5
+)
+
+#tsne查看分布
+library(Rtsne)
+library(ggplot2)
+dat_t <- t(as.matrix(final_matrix))
+n_samples <- nrow(dat_t)
+# 动态计算一个安全的 perplexity 值 (向下取整)
+safe_perplexity <- floor((n_samples - 1) / 3) 
+# 如果样本量极小导致计算出的 perplexity <= 0，设定一个最低安全值
+safe_perplexity <- ifelse(safe_perplexity < 1, 1, safe_perplexity)
+set.seed(123) # 设置随机种子，保证每次跑出来的图一模一样
+tsne_out <- Rtsne(
+  dat_t,
+  dims = 2,
+  pca = TRUE,             # 建议开启初始 PCA 降维以加速和降噪
+  perplexity = min(30, safe_perplexity), # 智能选择 perplexity
+  check_duplicates = FALSE # 避免因为极低表达或高度相似样本导致的查重报错
+)
+# 将 t-SNE 的坐标与你刚才提取的 subtype 合并
+tsne_df <- data.frame(
+  tSNE_1 = tsne_out$Y[, 1],
+  tSNE_2 = tsne_out$Y[, 2],
+  Sample = rownames(dat_t),
+  Subtype = colData$subtype  # 假设 colData 行顺序与 dat 列顺序严格一致
+)
+p_tsne <- ggplot(tsne_df, aes(x = tSNE_1, y = tSNE_2, color = Subtype)) +
+  geom_point(size = 3.5, alpha = 0.85) +
+  # 添加一个漂亮的置信椭圆 (可选，如果你某个亚型样本只有1-2个会警告，可注释掉)
+  stat_ellipse(level = 0.95, linetype = 2, size = 0.8) + 
+  theme_classic() +
+  labs(
+    title = "t-SNE ",
+    x = "Dimension 1",
+    y = "Dimension 2",
+    color = "Subtype"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    plot.subtitle = element_text(hjust = 0.5, color = "gray50"),
+    legend.position = "right",
+    legend.title = element_text(face = "bold")
+  )+scale_color_manual(values=color_maping)
+
+print(p_tsne)
+ggsave(filename = "data.processing/tSNE_distribution.pdf", plot = p_tsne, width = 6, height = 5)
+
+
+#3.DEGs分析####
 dds <- DESeqDataSetFromMatrix(
-  countData = final_matrix,
+  countData = as.data.frame(final_matrix),
   colData = colData,
   design = ~ subtype  # 我们的研究目标是亚型间的差异
 )
@@ -34,7 +196,7 @@ keep <- rowSums(counts(dds)) >= 10
 dds <- dds[keep,]
 dds <- DESeq(dds)
 
-get_subtype_markers <- function(target_subtype, dds_obj) {
+get_subtype_markers <- function(target_subtype, dds_obj,logFC=1) {
   # 1. 创建分类标签
   colData(dds_obj)$comparison <- ifelse(colData(dds_obj)$subtype == target_subtype, "Target", "Others")
   # 2. 【核心修复】：转换为 Factor，并指定 "Others" 为参考级（对照组）
@@ -50,42 +212,47 @@ get_subtype_markers <- function(target_subtype, dds_obj) {
   # 转换为 Dataframe
   res_df <- as.data.frame(res) %>%
     rownames_to_column("gene") %>%
-    filter(padj < 0.05 & log2FoldChange > 1) %>% 
+    filter(padj < 0.05 & log2FoldChange > logFC) %>% 
     arrange(desc(log2FoldChange))
   return(res_df)
 }
 
-# 循环获取四个亚型的结果
+# 循环获取亚型的结果
 subtypes <- levels(colData$subtype)
-all_subtype_results <- lapply(subtypes, function(s) get_subtype_markers(s, dds))
-save(all_subtype_results,file='all_subtype_results.rda')
+all_subtype_results <- lapply(subtypes, function(s) get_subtype_markers(s, dds,logFC = 1))
 names(all_subtype_results) <- subtypes
+save(all_subtype_results,file='all_subtype_results.rda')
+combined_markers_df <- bind_rows(all_subtype_results, .id = "target_subtype")
+write.csv(combined_markers_df, file = "all_subtype_markers_combined.csv", row.names = FALSE)
 gene_list <- lapply(all_subtype_results, function(df) df$gene)
 # 2. 计算基因出现的频次
 gene_freq <- table(unlist(gene_list))
 # 3. 筛选只出现过 1 次的基因
 unique_genes <- names(gene_freq[gene_freq == 1])
-
 # 4. 得到最终的 scSubtype Signatures
 scSubtype_signatures <- lapply(gene_list, function(g) {
   intersect(g, unique_genes)
 })
-
 # 查看每个亚型最终拿到了多少个特异性基因
 lapply(scSubtype_signatures, length)
 save(scSubtype_signatures,file='scSubtype_signatures_pseudo.rda')
-save(all_markers,file='all_markers.rda')
 
-seu_obj=seu_obj[rownames(final_matrix),]
+#SC筛选almarkers####
+SEACells=NormalizeData(SEACells) %>%
+  FindVariableFeatures(nfeatures =2000)%>%
+  ScaleData() 
 all_markers <- FindAllMarkers(seu_obj, only.pos = TRUE, logfc.threshold = 0.25, test.use = "wilcox")
+write.csv(all_markers,file='scDEG.csV')
 all_markers_list <- split(all_markers$gene, all_markers$cluster)
+
+#pseudo与sc
 robust_signatures <- list()
 # 确保两个列表的名称（亚型名）是对齐的
 common_subtypes <- intersect(names(scSubtype_signatures), names(all_markers_list))
 for (st in common_subtypes) {
   # 取两个结果的交集
   intersect_genes <- intersect(scSubtype_signatures[[st]], all_markers_list[[st]])
-  robust_signatures[[st]] <- intersect_genes
+  robust_signatures[[st]] <- head(intersect_genes, 200)
 }
 # 查看最终每个亚型剩下的“精英基因”数量
 lapply(robust_signatures, length)
