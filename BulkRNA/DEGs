@@ -176,7 +176,8 @@ plot_pca_scatter <- function(
     pList[[i]] <- ggdraw(p2)
   }
   pList[[i+1]] <- le
-  return(pList)
+  return(pList)}
+
 
 library(ggplot2)
 library(ggpubr)
