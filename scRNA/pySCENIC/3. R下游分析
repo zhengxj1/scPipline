@@ -1,33 +1,27 @@
 #1. 加载分析包及文件####
-devtools::install_github("XiaoLuo-boy/ggheatmap")
-
 library(SCopeLoomR)
 library(AUCell)
 library(SCENIC)
-#可视化相关包，多加载点没毛病
-library(dplyr)
-library(KernSmooth)
-library(RColorBrewer)
-library(plotly)
-library(BiocParallel)
-library(grid)
+library(Seurat)
 library(ComplexHeatmap)
-library(data.table)
-library(ggplot2)
-library(pheatmap)
-library(SummarizedExperiment)
+library(tidyverse)
 library(ggrepel)
+library(ggheatmap)
+library(limma)
+library(ggraph)
+library(tidygraph)
 
-
-scenicLoomPath='./SCENIC/out_SCENIC.loom'
+# 路径设置
+scenicLoomPath <- './SCENIC/out_SCENIC.loom'
+output_dir <- './SCENIC_PLOT/'
+if(!dir.create(output_dir)) dir.create(output_dir)
+# 读取 SCENIC 结果
 loom <- open_loom(scenicLoomPath)
+regulonAUC <- get_regulons_AUC(loom, column.attr.name="RegulonsAUC")
 regulons_incidMat <- get_regulons(loom, column.attr.name="Regulons")
-
 regulons <- regulonsToGeneLists(regulons_incidMat)
-regulonAUC <- get_regulons_AUC(loom, column.attr.name="RegulonsAUC") 
-regulonAucThresholds <- get_regulon_thresholds(loom)
+close_loom(loom) # 读取完记得关闭
 
-#以上就是一些主要文件了、够后续分析和可视化
 
 #在可视化之前，我们再做一个分析，计算RSS值，计算regulon特异性评分
 human_data <- scdata
@@ -36,7 +30,7 @@ human_data$group=human_data$ANP
 cellinfo <- human_data@meta.data[,c('celltype','group')]#细胞meta信息
 colnames(cellinfo)=c('celltype', 'group')
 
-dir.create('./SCENIC_plot/')
+
 ######计算细胞特异性TF
 #在实际数据分析应用中，我认为比较靠谱的应用在于，细胞分了亚群，例如macrophage，有不同的特征
 #我们可以查看不同亚群特异性的TF，有助于了解亚群的功能！！！！
@@ -204,8 +198,8 @@ for(i in 1:length(celltype)) {
 library(cowplot)
 
 pdf('./SCENIC_PLOT/rssRank.pdf')
-plot_grid(rssRanklist[[1]],rssRanklist[[2]],rssRanklist[[3]],
-          rssRanklist[[4]],ncol=4)
+cowplot::plot_grid(rssRanklist[[1]],rssRanklist[[2]],rssRanklist[[3]],
+          ncol=3)
 dev.off()
 
 
