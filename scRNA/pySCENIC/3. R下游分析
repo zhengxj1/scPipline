@@ -19,36 +19,30 @@ library(SummarizedExperiment)
 library(ggrepel)
 
 
-scenicLoomPath='D:/B R code/packages/SCENIC/out_SCENIC.loom'
+scenicLoomPath='./SCENIC/out_SCENIC.loom'
 loom <- open_loom(scenicLoomPath)
-loom<-open_loom('D:/B R code/packages/SCENIC/out_SCENIC.loom')
 regulons_incidMat <- get_regulons(loom, column.attr.name="Regulons")
 
 regulons <- regulonsToGeneLists(regulons_incidMat)
 regulonAUC <- get_regulons_AUC(loom, column.attr.name="RegulonsAUC") 
-
-##读取pyscenic第三步分析的文件sce_SCENIC.sce_SCENIC
-sce_SCENIC <- loom
-# exprMat <- get_dgem(sce_SCENIC)#从sce_SCENIC文件提取表达矩阵
-# exprMat_log <- log2(exprMat+1) # log处理
-#这里的表达矩阵其实就是我们在pyscenic分析第一步的输入矩阵，可见这些文件都是在一起的
-class(regulons)
-
-regulonAucThresholds <- get_regulon_thresholds(sce_SCENIC)
+regulonAucThresholds <- get_regulon_thresholds(loom)
 
 #以上就是一些主要文件了、够后续分析和可视化
 
 #在可视化之前，我们再做一个分析，计算RSS值，计算regulon特异性评分
 human_data <- scdata
+human_data$celltype=human_data$ANPYsubcall
+human_data$group=human_data$ANP
 cellinfo <- human_data@meta.data[,c('celltype','group')]#细胞meta信息
 colnames(cellinfo)=c('celltype', 'group')
+
+dir.create('./SCENIC_plot/')
 ######计算细胞特异性TF
 #在实际数据分析应用中，我认为比较靠谱的应用在于，细胞分了亚群，例如macrophage，有不同的特征
 #我们可以查看不同亚群特异性的TF，有助于了解亚群的功能！！！！
 cellTypes <-  as.data.frame(subset(cellinfo,select = 'celltype'))
 selectedResolution <- "celltype"
 sub_regulonAUC <- regulonAUC
-
 rss <- calcRSS(AUC=getAUC(sub_regulonAUC),#从aucellresults获取AUC矩阵
                cellAnnotation=cellTypes[colnames(sub_regulonAUC),
                                         selectedResolution])
@@ -66,8 +60,9 @@ rssPlot <-
     col.low = '#330066',
     col.mid = '#66CC66',
     col.high = '#FFCC33')
-
+pdf('./SCENIC_PLOT/Rssplot.pdf')
 rssPlot
+dev.off()
 
 #提取数据，可以自己可视化dotplot，或者热图
 rss_data <- rssPlot$plot$data
@@ -81,9 +76,7 @@ rss_data <- rss_data[,-1]
 colnames(rss_data)
 col_ann <- data.frame(group= c(unique(human_data$celltype)))#列注释
 rownames(col_ann) <- colnames(rss_data)
-groupcol <- c("#D9534F", "#96CEB4", "#CBE86B", "#EDE574", "#0099CC")[1:length(unique(human_data$celltype))]
-names(groupcol) <-c(unique(human_data$celltype))
-col <- list(group=groupcol)
+col <- list(group=color_maping)
 
 text_columns <- sample(colnames(rss_data),0)#不显示列名
 
@@ -93,8 +86,9 @@ p <- ggheatmap(rss_data,color=colorRampPalette(c('#1A5592','white',"#B83D3D"))(1
                annotation_color = col,
                legendName="Relative value",
                text_show_cols = text_columns)
+pdf('./SCENIC_PLOT/ggheatmap.pdf')
 p
-
+dev.off()
 ######既然可以分析细胞中的特异性TF，那么也可以分析样本中特异性的TF
 #我们可以提取某一个细胞的表达矩阵，做pyscenic，后期再进行RSS分析的时候
 #可以使用样本，就可以看出哪些TF是这个样本细胞中特异性的TF，这样生物学意义也就有了
@@ -110,9 +104,17 @@ regulon_AUC <- regulonAUC@NAMES
 human_data@meta.data = cbind(human_data@meta.data ,t(assay(next_regulonAUC[regulon_AUC,])))
 
 #自己选定感兴趣的或者比较重要的转录因子，这里我是随机的
-TF_plot <- c("ZNF561(+)","FOXP3(+)","YY1(+)","HOXB2(+)",
-             "TBX21(+)","TCF12(+)","STAT2(+)","SOX21(+)",
-             "RBBP5(+)","NR2F6(+)","NELFE(+)","MAFG(+)")
+TF_plot <- c(
+  # --- Pioneer & Pan-NE (开路先锋与广谱NE因子) ---
+  "FOXA1", "SOX2", "NKX2-1", 
+  # --- ASCL1 Subtype (经典/原始NE极) ---
+  "ASCL1", "POU3F2", "ST18", "ISL1", "LHX2",
+  # --- NEUROD1 Subtype (间质化/成熟NE极) ---
+  "NEUROD1", "NEUROD2", "LMX1A", "PAX4", "EBF1",
+  # --- ASCL2 Subtype (肠道干性/Wnt极) ---
+  "ASCL2", "MSX2", "DLX2", "ZIC1", "SNAI1",
+  # --- YAP1 Subtype (非NE/炎症/分泌极) ---
+  "SPDEF", "POU5F1", "KLF2", "PRDM16")
 
 DotPlot(human_data, features = TF_plot)+
   theme_bw()+
@@ -121,7 +123,6 @@ DotPlot(human_data, features = TF_plot)+
   labs(x=NULL,y=NULL)+guides(size=guide_legend(order=3))
 
 ####
-
 DotPlot(human_data, features = TF_plot, group.by = 'group')+
   theme_bw()+
   theme(panel.grid = element_blank(), 
@@ -129,7 +130,7 @@ DotPlot(human_data, features = TF_plot, group.by = 'group')+
   theme(legend.direction = "horizontal", 
         legend.position = "bottom")+
   labs(x=NULL,y=NULL)
-
+ggsave('./SCENIC_PLOT/dotplot.pdf')
 ###
 FeaturePlot(human_data, features ="FOXP3(+)")
 
@@ -202,9 +203,10 @@ for(i in 1:length(celltype)) {
 
 library(cowplot)
 
+pdf('./SCENIC_PLOT/rssRank.pdf')
 plot_grid(rssRanklist[[1]],rssRanklist[[2]],rssRanklist[[3]],
-          rssRanklist[[4]],ncol=5)
-
+          rssRanklist[[4]],ncol=4)
+dev.off()
 
 
 #=======================================================================================
