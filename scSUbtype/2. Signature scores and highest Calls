@@ -107,7 +107,7 @@ ggplot(df_patient_plot, aes(x = orig.ident, y = relative_freq, fill = SCSubtypeC
   # 使用 facet_wrap 按 ANPY 分组，scales = "free_x" 让每组只显示自己的病人
   facet_wrap(~ANP, scales = "free_x", ncol = 4) + 
   scale_y_continuous(labels = percent, expand = c(0, 0)) +
-  scale_fill_manual(values = subtype_colors) +
+  scale_fill_manual(values = color_maping) +
   theme_bw() +
   labs(
        x = "Patient ID",
@@ -169,3 +169,37 @@ pheatmap(confusion_prob,
          cluster_cols = FALSE,
          main = "Similarity: Original Clusters vs scSubtype Call")
 
+score_cols <- c("Score_ASCL1", "Score_ASCL2", "Score_NEUROD1", "Score_YAP1")
+score_cols <- c("Score_NEC", "Score_AC", "Score_Stemness")
+# 从 meta.data 中提取这些数据
+score_matrix <- scdata@meta.data[, score_cols]
+# 2. 计算相关性矩阵
+# 建议使用 spearman，因为它对非线性关系和离群值更稳健
+cor_mat <- cor(score_matrix, method = "spearman")
+# 打印矩阵看看
+print(cor_mat)
+# 绘制相关性热图
+pdf('signature_relation.pdf')
+corrplot(cor_mat, 
+         method = "color",       # 使用颜色填充
+         type = "upper",         # 只显示上三角
+         addCoef.col = "black",  # 显示相关系数数值
+         tl.col = "black",       # 标签颜色
+         diag = FALSE,           # 不显示对角线（自己比自己永远是1）
+         col = colorRampPalette(c("#377EB8", "white", "#E41A1C"))(200), # 使用蓝白红配色
+         mar = c(0,0,1,0),
+         title = "Correlation of Subtype Signatures")
+
+library(GGally)
+# 选择得分列
+plot_data <- scdata@meta.data[, c("Score_ASCL1", "Score_ASCL2", "Score_NEUROD1", "Score_YAP1", "ANPYsubcall")]
+
+# 绘制散点图矩阵
+ggpairs(plot_data, 
+        columns = 1:4, 
+        mapping = aes(color = ANPYsubcall, alpha = 0.5),
+        upper = list(continuous = wrap("cor", method = "spearman", color = "black"))) +
+  theme_bw() +
+  scale_color_manual(values = color_maping)
+dev.off()
+ggsave('ggpair.pdf')
