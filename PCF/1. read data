@@ -1,0 +1,146 @@
+library(Seurat)
+library(tidyverse)
+library(openxlsx)
+library(scRNAtoolVis)
+library(qs)
+library(data.table)
+
+LoadAkoyaupdate <- function(filename,fov,assay,x,y,marklists,cellid){
+  filter = 'DAPI|Blank|Empty'
+  mtx <- data.table::fread(
+    file = filename,
+    data.table = FALSE,
+    verbose = FALSE
+  )
+  mtx[cellid] <- 1:nrow(mtx)
+  colnames(mtx)
+  centroids <- data.frame(
+    x = -mtx[[y]],
+    y = mtx[[x]],
+    cell = as.character(x = mtx[[cellid]]),
+    stringsAsFactors = FALSE
+  )
+  rownames(x = mtx) <- as.character(x = mtx[[cellid]])
+  # Create metadata data frame
+  md <- mtx[, !(colnames(x = mtx) %in% marklists), drop = FALSE]
+  # Create expression matrix
+  mtx <- mtx[, marklists, drop = FALSE]
+  if (!is.na(x = filter)) {
+    mtx <- mtx[, !grepl(pattern = filter, x = colnames(x = mtx)), drop = FALSE]
+  }
+  mtx <- t(x = mtx)
+  
+  # only keep cells with counts greater than 0
+  ratio <- getOption(x = 'Seurat.input.sparse_ratio', default = 0.4)
+  
+  if ((sum(mtx == 0) / length(x = mtx)) > ratio) {
+    mtx <- as.sparse(x = mtx)
+  }
+  outs = list(matrix = mtx, centroids = centroids, metadata = md)
+  data = outs
+  coords <- suppressWarnings(expr = CreateFOV(
+    coords = outs$centroids,
+    type = 'centroids',
+    key = 'fov',
+    assay = assay
+  ))
+  colnames(x = outs$metadata) <- suppressWarnings(
+    expr = make.names(names = colnames(x = outs$metadata))
+  )
+  # build Seurat object from matrix
+  obj <- CreateSeuratObject(
+    counts = outs$matrix,
+    assay = assay,
+    meta.data = outs$metadata
+  )
+  # make sure coords only contain cells in seurat object
+  coords <- subset(x = coords, cells = Cells(x = obj))
+  suppressWarnings(expr = obj[[fov]] <- coords) # add image to seurat object
+  # Add additional assays
+  for (i in setdiff(x = names(x = data), y = c('matrix', 'centroids', 'metadata'))) {
+    suppressWarnings(expr = obj[[i]] <- CreateAssayObject(counts = data[[i]]))
+  }
+  return(obj)
+}
+
+exp <- fread("./measurements.csv",check.names = F,data.table=F)
+raw_name <- grep("^Ce.*Mean$", colnames(exp),value = T)
+exp <- exp[,c('Image',"Object ID",'Name','Parent',"ROI",'Centroid X µm','Centroid Y µm','Cell: Area µm^2',raw_name)]
+marker_list <- str_extract(raw_name, "(?<=:\\s)[^:]+(?=\\s*:)")
+exp <- exp[!is.na(exp[,"Cell: Area µm^2"]), ]
+colnames(exp) <- c('Image',"Object ID","Name","Parent","ROI",'X','Y','Area',marker_list)
+
+# 计算DAPI列的1%阈值
+dapi_threshold <- quantile(exp$DAPI, probs = 0.01, na.rm = TRUE)
+# 计算AREA列的1%阈值
+area_threshold <- quantile(exp$Area, probs = 0.01, na.rm = TRUE)
+# 所有列和
+exp$n_intensity  <- rowSums(exp[, marker_list[-1]], na.rm = TRUE)
+
+p1 <- ggplot(exp,aes(x=DAPI,y=Area))+geom_point(color="lightblue")+
+  geom_hline(yintercept = area_threshold, color = "black", linetype = "dashed") + 
+  geom_vline(xintercept = dapi_threshold, color = "black", linetype = "dashed") + theme_bw()
+
+p2 <- ggplot(exp, aes(x = n_intensity)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "lightblue", alpha = 0.7)+ theme_bw()
+
+exp_clean <- exp  %>% filter(DAPI > dapi_threshold & Area > area_threshold)
+write.csv(exp_clean,'clean_exp.csv')
+
+obj <- LoadAkoyaupdate(filename='clean_exp.csv',fov = 'A1',assay = 'Akoya',x ="X",y='Y',
+                       marklists=marker_list,cellid = 'cell_ID')
+
+saveRDS(obj,"raw_Akoya.rds")
+obj <- subset(obj, Parent!=163)
+saveRDS(obj,"filter_Akoya.rds")
+library(future)
+
+plan("multicore", workers = 16)
+options(future.globals.maxSize = 200 * 1024^3)
+obj <- NormalizeData(object = obj, normalization.method = "CLR", margin = 2)
+obj <- ScaleData(obj)
+VariableFeatures(obj) <- rownames(obj)
+obj <- RunPCA(object = obj, npcs = 20, verbose = FALSE)
+obj <- RunUMAP(object = obj, dims = 1:20,verbose = FALSE)
+obj <- FindNeighbors(object = obj,dims = 1:20, verbose = FALSE)
+obj <- FindClusters(object = obj, verbose = FALSE, resolution = 0.8, n.start = 1)
+qsave(obj,"obj.qs")
+
+old_id <- 1:162
+row_num <- 18 - ((old_id - 1) %/% 9)
+col_letter <- rep(LETTERS[1:9], times = 18)
+
+new_id <- paste0(col_letter, row_num)
+
+map_df <- data.frame(
+  Parent = as.character(old_id),
+  new_Parent = new_id,
+  stringsAsFactors = FALSE
+)
+map_df
+
+obj$new_Parent <- map_df$new_Parent[match(as.character(obj$Parent), map_df$Parent)]
+
+# 查看结果
+head(data.frame(Parent = obj$Parent, new_Parent = obj$new_Parent))
+table(obj$new_Parent)
+qsave(obj,"obj_new_parent.qs")
+write.csv(data.frame("sample"=unique(obj$new_Parent)),"./sample.csv")
+# 构建顺序 levels
+levels_order <- as.vector(
+  sapply(1:18, function(i) paste0(LETTERS[1:9], i))
+)
+
+# 设置因子顺序
+obj$new_Parent <- factor(obj$new_Parent, levels = levels_order)
+
+options(repr.plot.width=24, repr.plot.height=6) 
+DimPlot(obj,label = F) + DimPlot(obj,label = F,group.by = 'new_Parent')
+ggsave("./umap_cluster.pdf",height =6,width =24,device = cairo_pdf)
+ggsave("./umap_cluster.png",height = 6,width =24,dpi=300)
+
+jjDotPlot(object = obj,gene= rownames(obj),id='new_Parent',anno =T,plot.margin = c(4,1,1,1),
+          textSize=10,ytree = F, same.pos.label =F,point.geom = F,tile.geom = T,
+          textRot = 45) + scale_fill_gradientn(colours =color_s2)
+ggsave("./heatmap_cluster.pdf",height =36,width =12,device = cairo_pdf)
+ggsave("./heatmap_cluster.png",height = 36,width =12,dpi=300)
