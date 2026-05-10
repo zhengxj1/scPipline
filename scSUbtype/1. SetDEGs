@@ -1,6 +1,7 @@
 library(scQCgenes)
 library(qs)
 library(Seurat)
+library(reldist)
 
 res=filter_seurat_genes(merged_sc,  remove_types = c("mito", "ribo"),
                         species = "human",
