@@ -134,23 +134,45 @@ mac_qc.write('SEACells_purity_filtered.h5ad')
 
 
 
+# 1. 读取基序参考表并提取唯一基因名
+# 假设文件在当前目录下，该文件通常以 Tab 分隔
+f_db= pd.read_feather('hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.genes_vs_motifs.rankings.feather')我如何获取这个f_db的列名
+# 提取 gene_name 列并去重
+db_genes = f_db.columns.unique()
+print(f"数据库中的总基因数: {len(db_genes)}")
+common_genes = adata.var_names.intersection(db_genes)
+# 2. 在 mac_qc 中进行交集过滤
+# 只保留同时存在于当前对象和基序参考表中的基因
+adata_final = adata[:, db_genes].copy()
+print(f"你的数据原始基因数: {adata.n_vars}")
+print(f"过滤后保留的有效靶基因数: {adata_final.n_vars}")
 
-###loom
+
+# 3. 准备转置矩阵 (SCENIC 要求行名为基因，列名为细胞/Metacell)
+import os, sys
+os.getcwd()
+os.listdir(os.getcwd())
 import loompy as lp
 import numpy as np
-expr_matrix = mac_qc.X
+import scanpy as sc
+expr_matrix = adata_final .X
 if hasattr(expr_matrix, 'toarray'):
     expr_matrix = expr_matrix.toarray()
 
+# 注意：loompy 的 create 方法要求矩阵形状为 (n_genes, n_cells)
 expr_matrix_T = expr_matrix.T
 
+# 4. 构建属性并保存
 row_attrs = {
-    "Gene": np.array(mac_qc.var_names)
+    "Gene": np.array(adata_final .var_names)
 }
 
 col_attrs = {
-    "CellID": np.array(mac_qc.obs_names),
+    "CellID": np.array(adata_final .obs_names),
 }
 
-lp.create("SEACells_metacells.loom", expr_matrix_T, row_attrs, col_attrs)
+# 建议根据过滤状态命名
+lp.create("SEACells_metacells_filtered.loom", expr_matrix_T, row_attrs, col_attrs)
+print("针对基序信息过滤后的 Loom 文件已保存。")
+attrs)
 print("Loom file saved.")
