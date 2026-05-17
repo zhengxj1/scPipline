@@ -1,4 +1,4 @@
-#1. 加载分析包及文件####
+#0. 加载分析包及文件####
 library(SCopeLoomR)
 library(AUCell)
 library(SCENIC)
@@ -10,6 +10,12 @@ library(ggheatmap)
 library(limma)
 library(ggraph)
 library(tidygraph)
+library(SummarizedExperiment)
+library(tidygraph)
+library(ggraph)
+library(cowplot)
+library(ggheatmap)
+library(reshape2)
 
 # 路径设置
 scenicLoomPath <- './SCENIC/out_SCENIC.loom'
@@ -24,14 +30,19 @@ close_loom(loom) # 读取完记得关闭
 
 
 #在可视化之前，我们再做一个分析，计算RSS值，计算regulon特异性评分
+Idents(scdata)=scdata$NMF3
+scdata=RenameIdents(scdata,'1'='NEC','2'='AC','3'='Stemness')
+scdata$NMF=Idents(scdata)
+
 human_data <- scdata
-human_data$celltype=human_data$ANPYsubcall
+human_data$celltype=human_data$NMF
 human_data$group=human_data$ANP
 cellinfo <- human_data@meta.data[,c('celltype','group')]#细胞meta信息
 colnames(cellinfo)=c('celltype', 'group')
 
 
-######计算细胞特异性TF
+
+#1. 计算细胞特异性TF#####
 #在实际数据分析应用中，我认为比较靠谱的应用在于，细胞分了亚群，例如macrophage，有不同的特征
 #我们可以查看不同亚群特异性的TF，有助于了解亚群的功能！！！！
 cellTypes <-  as.data.frame(subset(cellinfo,select = 'celltype'))
@@ -60,8 +71,6 @@ dev.off()
 
 #提取数据，可以自己可视化dotplot，或者热图
 rss_data <- rssPlot$plot$data
-library(ggheatmap)
-library(reshape2)
 rss_data<-dcast(rss_data, 
                 Topic~rss_data$cellType,
                 value.var = 'Z')
@@ -87,15 +96,32 @@ dev.off()
 #我们可以提取某一个细胞的表达矩阵，做pyscenic，后期再进行RSS分析的时候
 #可以使用样本，就可以看出哪些TF是这个样本细胞中特异性的TF，这样生物学意义也就有了
 
-##############################################################################
 
-##==============================TF_AUC与seurat结合===========================
+#2.TF_AUC与seurat结合####
 #普通展示
 next_regulonAUC <- regulonAUC[,match(colnames(human_data),colnames(regulonAUC))]
 dim(next_regulonAUC)#将AUC结果于seurat对象结合
 
 regulon_AUC <- regulonAUC@NAMES
 human_data@meta.data = cbind(human_data@meta.data ,t(assay(next_regulonAUC[regulon_AUC,])))
+auc_matrix <- getAUC(next_regulonAUC)
+tf_assay <- CreateAssayObject(data = as.matrix(auc_matrix))
+# 4. 注入 Seurat 对象：将其命名为 "pyscenic" 或 "AUC" 槽挂载到你的单细胞对象上
+human_data[["pyscenic"]] <- tf_assay
+DefaultAssay(human_data) <- "pyscenic"
+active_tf_markers <- FindAllMarkers(
+  human_data,group.by = 'celltype',
+  assay = "pyscenic",
+  test.use = "wilcox",        # 严格使用非参数 Wilcoxon 秩和检验
+  only.pos = TRUE,            # 寻找各群特异性高激活的 TF
+  min.pct = 0.1,              # 在该细胞群中至少 10% 的细胞中有该调控子活性
+  logfc.threshold = 0         # 彻底关闭针对 counts 设计的 LogFC 过滤机制，防止误杀
+)
+
+# 查看计算出的群特异性活性 TF
+head(active_tf_markers)
+top10 <- active_tf_markers%>% group_by(cluster) %>%  filter(avg_log2FC > 0& p_val_adj<0.05) %>%top_n(w =avg_log2FC, n =20)
+write.csv(top10,file="./topTF.csv")
 
 #自己选定感兴趣的或者比较重要的转录因子，这里我是随机的
 TF_plot <- c(
@@ -109,13 +135,13 @@ TF_plot <- c(
   "ASCL2", "MSX2", "DLX2", "ZIC1", "SNAI1",
   # --- YAP1 Subtype (非NE/炎症/分泌极) ---
   "SPDEF", "POU5F1", "KLF2", "PRDM16")
-
-DotPlot(human_data, features = TF_plot)+
+DefaultAssay(human_data) <- "RNA"
+DotPlot(human_data, features = TF_plot,group.by = 'celltype')+
   theme_bw()+
   theme(panel.grid = element_blank(), 
         axis.text.x=element_text(hjust =1,vjust=1, angle = 45))+
   labs(x=NULL,y=NULL)+guides(size=guide_legend(order=3))
-
+ggsave('./SCENIC_PLOT/TF_plot.pdf')
 ####
 DotPlot(human_data, features = TF_plot, group.by = 'group')+
   theme_bw()+
@@ -125,13 +151,9 @@ DotPlot(human_data, features = TF_plot, group.by = 'group')+
         legend.position = "bottom")+
   labs(x=NULL,y=NULL)
 ggsave('./SCENIC_PLOT/dotplot.pdf')
-###
-FeaturePlot(human_data, features ="FOXP3(+)")
 
 
-#############################################################################
-
-##==============================TF平均表达活性===========================
+#3.TF平均表达活####
 
 cellsPerGroup <- split(rownames(cellTypes), 
                        cellTypes[,selectedResolution])
@@ -155,148 +177,232 @@ regulonActivity_byGroup_Scaled=na.omit(regulonActivity_byGroup_Scaled)
 hm <- draw(ComplexHeatmap::Heatmap(regulonActivity_byGroup_Scaled, name="Regulon activity",
                                    row_names_gp=grid::gpar(fontsize=6),
                                    show_row_names = F)) 
+
+pdf('HM.pdf')
 hm
-
-
-################################################------------------------
-#------rank可视化rss-----------------------------------------------------
-
-B_rss <- as.data.frame(rss)#rss特异性TF结果
-#需要作图的细胞类型
-celltype <- unique(human_data$celltype)
-rssRanklist <- list()
-
-for(i in 1:length(celltype)) {
-  
-  data_rank_plot <- cbind(as.data.frame(rownames(B_rss)),
-                          as.data.frame(B_rss[,celltype[i]]))#提取数据
-  
-  colnames(data_rank_plot) <- c("TF", "celltype")
-  data_rank_plot=na.omit(data_rank_plot)#去除NA
-  data_rank_plot <- data_rank_plot[order(data_rank_plot$celltype,decreasing=T),]#降序排列
-  data_rank_plot$rank <- seq(1, nrow(data_rank_plot))#添加排序
-  
-  p <- ggplot(data_rank_plot, aes(x=rank, y=celltype)) + 
-    geom_point(size=3, shape=16, color="#1F77B4",alpha =0.4)+
-    geom_point(data = data_rank_plot[1:6,],
-               size=3, color='#DC050C')+ #选择前6个标记，自行按照需求选择
-    theme_bw()+
-    theme(axis.title = element_text(colour = 'black', size = 12),
-          axis.text = element_text(colour = 'black', size = 10),
-          axis.text.x = element_blank(),
-          axis.ticks.x = element_blank())+
-    labs(x='Regulons Rank', y='Specificity Score',title =celltype[i])+
-    geom_text_repel(data= data_rank_plot[1:6,],
-                    aes(label=TF), color="black", size=3, fontface="italic", 
-                    arrow = arrow(ends="first", length = unit(0.01, "npc")), box.padding = 0.2,
-                    point.padding = 0.3, segment.color = 'black', 
-                    segment.size = 0.3, force = 1, max.iter = 3e3)
-  rssRanklist[[i]] <- p
-}
-
-
-library(cowplot)
-
-pdf('./SCENIC_PLOT/rssRank.pdf')
-cowplot::plot_grid(rssRanklist[[1]],rssRanklist[[2]],rssRanklist[[3]],
-          ncol=3)
 dev.off()
 
 
-#=======================================================================================
-#                              pySCENIC的差异分析及其他思路
-#=======================================================================================
+#4. rank可视化rss####
+B_rss <- as.data.frame(rss)#rss特异性TF结果
+#需要作图的细胞类型
+celltypes <- unique(as.character(human_data$celltype))
+rssRanklist <- lapply(celltypes, function(ct) {
+  
+  # 提取当前细胞类型(ct)的数据
+  data_rank_plot <- data.frame(
+    TF = rownames(B_rss),
+    celltype = B_rss[, ct]
+  )
+  
+  # 去除 NA 并按得分降序排列
+  data_rank_plot <- na.omit(data_rank_plot)
+  data_rank_plot <- data_rank_plot[order(data_rank_plot$celltype, decreasing = TRUE), ]
+  
+  # 添加排序 rank
+  data_rank_plot$rank <- 1:nrow(data_rank_plot)
+  
+  # 修正 3：使用 head() 动态获取前6个，如果不足6个也会安全适应，不报错
+  top_data <- head(data_rank_plot, 6)
+  
+  # 开始作图
+  p <- ggplot(data_rank_plot, aes(x = rank, y = celltype)) + 
+    geom_point(size = 3, shape = 16, color = "#1F77B4", alpha = 0.4) +
+    geom_point(data = top_data, size = 3, color = '#DC050C') + # 高亮前6个
+    theme_bw() +
+    theme(axis.title = element_text(colour = 'black', size = 12),
+          axis.text = element_text(colour = 'black', size = 10),
+          axis.text.x = element_blank(),
+          axis.ticks.x = element_blank()) +
+    labs(x = 'Regulons Rank', y = 'Specificity Score', title = ct) + # title 正确绑定
+    geom_text_repel(data = top_data,
+                    aes(label = TF), color = "black", size = 3, fontface = "italic", 
+                    arrow = arrow(ends = "first", length = unit(0.01, "npc")), 
+                    box.padding = 0.2, point.padding = 0.3, 
+                    segment.color = 'black', segment.size = 0.3, 
+                    force = 1, max.iter = 3e3)
+  return(p) # 返回画好的图片对象
+  
+})
+
+pdf('./SCENIC_PLOT/rssRank.pdf')
+cowplot::plot_grid(plotlist = rssRanklist, ncol = 2)
+dev.off()
+
+
+
+#5. pySCENIC的差异分析及其他思路####
 #加载R包
 library(limma)
 library(SCENIC)
 library(AUCell)
 library(data.table)
 
-
+# 1. 基础数据准备
 anaAUC <- regulonAUC
-anaAUC <- anaAUC[onlyNonDuplicatedExtended(rownames(anaAUC)),]
-ana.cellinfo<-human_data@meta.data#细胞信息
+anaAUC <- anaAUC[onlyNonDuplicatedExtended(rownames(anaAUC)), ]
+ana.cellinfo <- human_data@meta.data
 
-#选取需要分析的细胞，这里我们以T cell为例子
-Tcell.cellinfo <- subset(ana.cellinfo, ana.cellinfo$celltype=='ASCL1')
-targets<-data.table(FileName=rownames(Tcell.cellinfo),Target=Tcell.cellinfo$group)#提取组合分组
+# 动态获取所有细胞类型
+all_celltypes <- unique(na.omit(human_data$celltype))
 
-#接下来其实就是常规的差异分析了
-lev<-unique(targets$Target)
-f <- factor(targets$Target, levels=lev) 
-design <- model.matrix(~0+f) #样本矩阵
-colnames(design) <- lev #design矩阵重命名
+# 创建主输出目录
+main_diff_dir <- "./SCENIC_PLOT/Differential_Analysis_MultiGroup/"
+if(!dir.exists(main_diff_dir)) dir.create(main_diff_dir, recursive = TRUE)
+# 创建空列表用于汇总
+all_diff_summary <- list()
 
-eset=getAUC(anaAUC) #获取所有细胞TF的AUC值
-eset=eset[,targets$FileName]#我们只选取要分析的T细胞
-eset<-t(scale(t(eset))) #scale
+for (current_celltype in all_celltypes) {
+  message(paste("▶▶ 正在处理细胞类型:", current_celltype, "◀◀"))
+  # 2. 提取当前细胞类型的子集
+  cell_sub.info <- subset(ana.cellinfo, celltype == current_celltype)
+  # 动态获取当前细胞类型实际存在的有效分组
+  actual_groups <- unique(na.omit(cell_sub.info$group))
+  # 健壮性检查：如果该亚群下的细胞太少，或者分组不足以做对比（少于2组），则跳过
+  if (nrow(cell_sub.info) < 15 || length(actual_groups) < 2) {
+    warning(paste("细胞类型", current_celltype, "细胞数过少或分组不足，已跳过。"))
+    next
+  }
+  # 提取当前细胞的分组矩阵
+  targets <- data.table(FileName = rownames(cell_sub.info), Target = cell_sub.info$group)
+  targets <- na.omit(targets)
+  # 3. 动态构建多组 design 矩阵
+  f <- factor(targets$Target, levels = actual_groups) 
+  design <- model.matrix(~0 + f)
+  colnames(design) <- actual_groups
+  # 提取并 scale 表达矩阵
+  eset <- getAUC(anaAUC)[, targets$FileName]
+  eset <- t(scale(t(eset)))
+  eset <- na.omit(eset) 
+  
+  # 5. 【核心】：生成当前所有分组的两两组合进行 limma 对比
+  # 使用 combn 自动对 3 个或更多分组进行两两排列组合
+  comp_combinations <- combn(actual_groups, 2)
+  
+  # 针对当前细胞类型，创建一个独立的文件夹
+  cell_path_name <- gsub("/", "_", current_celltype)
+  cell_out_dir <- file.path(main_diff_dir, cell_path_name)
+  if(!dir.exists(cell_out_dir)) dir.create(cell_out_dir, recursive = TRUE)
+  
+  # 嵌套循环：遍历当前细胞类型下的所有对比组合
+  for (k in 1:ncol(comp_combinations)) {
+    group_A <- comp_combinations[1, k]
+    group_B <- comp_combinations[2, k]
+    contrast_formula <- paste0(group_A, "-", group_B)
+    
+    message(paste("   对比组合:", contrast_formula))
+    
+    # 动态构建 Contrast 矩阵
+    cont.wt <- makeContrasts(contrasts = contrast_formula, levels = design) 
+    
+    fit <- lmFit(eset, design)
+    fit2 <- contrasts.fit(fit, cont.wt) 
+    fit2 <- eBayes(fit2) 
+    
+    tT <- topTable(fit2, adjust = "BH", sort.by = "logFC", n = Inf)
+    tT <- subset(tT, select = c("adj.P.Val", "P.Value", "logFC"))
+    colnames(tT) <- c("FDR", "P.Value", "logFC")
+    
+    # 标准化文件名，存储当前组合的全部结果
+    file_prefix <- paste0("Diff_", group_A, "_vs_", group_B)
+    write.table(tT, file = file.path(cell_out_dir, paste0(file_prefix, "_All.csv")), sep = ",", quote = FALSE, col.names = NA)
+    
+    # 显著性筛选
+    logFoldChange <- 0.3 
+    adjustP <- 0.05
+    diffSig <- tT[with(tT, (abs(logFC) > logFoldChange & FDR < adjustP )), ]
+    diffSig <- na.omit(diffSig)
+    
+    # 如果有显著差异，清洗并保存
+    if (nrow(diffSig) > 0) {
+      rownames(diffSig) <- gsub("\\(", "", rownames(diffSig))
+      rownames(diffSig) <- gsub("\\)", "", rownames(diffSig))
+      rownames(diffSig) <- gsub("\\+", "", rownames(diffSig))
+      
+      write.csv(diffSig, file = file.path(cell_out_dir, paste0(file_prefix, "_Signif.csv")))
+      
+      # 丰富元数据，存入大列表用于最后的汇总保存
+      diffSig$Celltype <- current_celltype
+      diffSig$Comparison <- contrast_formula
+      diffSig$TF_Name <- rownames(diffSig)
+      
+      list_key <- paste(cell_path_name, file_prefix, sep = "__")
+      all_diff_summary[[list_key]] <- diffSig
+    }
+  }
+}
 
-#比较分析limma
-cont.wt <- makeContrasts("GM-BM",levels=design) #GM vs BM
-fit <- lmFit(eset, design)
-fit2 <- contrasts.fit(fit, cont.wt) 
-fit2 <- eBayes(fit2) 
-tT=topTable(fit2, adjust="BH",sort.by="logFC",n=Inf)#差异分析结果
+# 合并保存所有细胞类型、所有对比组合的显著差异TF
+if (length(all_diff_summary) > 0) {
+  mega_diff_table <- do.call(rbind, all_diff_summary)
+  write.csv(mega_diff_table, file = file.path(main_diff_dir, "Combined_All_Structures_Signif_TF.csv"), row.names = FALSE)
+  message("🎉 所有细胞类型的多组动态差异分析已全部完成！")
+} else {
+  message("未发现满足显著性阈值的差异转录因子。")
+}
 
-tT = subset(tT, select=c("adj.P.Val","P.Value","logFC"))
-colnames(tT)=c("FDR","P.Value","logFC")#选择关键的三列即可
-write.table(tT,file="Tcell_TF_GM_BM.csv",sep="\t",quote=F)#保存结果
+cell_folders <- list.dirs(main_diff_dir, full.names = TRUE, recursive = FALSE)
 
-#接下来就可以按照不同的阈值筛选显著的TF了，其实这样的差异分析对于结果的解释和
-#应用上更有说服力，这样我们可以直观的看到某些转录因子在不同细胞状态下的差异
-#可视化的话可以用热图、火山图等展示。
+for (folder in cell_folders) {
+  cell_title <- basename(folder)
+  
+  # 自动寻找该细胞类型下所有的差异总表
+  all_files <- list.files(folder, pattern = "Diff_.*_All\\.csv")
+  
+  if (length(all_files) == 0) next
+  
+  # 遍历每个对比组合的文件，为其画火山图
+  for (f_name in all_files) {
+    plot_data <- read.csv(file.path(folder, f_name), row.names = 1)
+    
+    # 动态解析当前的 A 组和 B 组名字
+    comp_clean <- gsub("Diff_|_All\\.csv", "", f_name)
+    groups <- strsplit(comp_clean, "_vs_")[[1]]
+    gA <- groups[1]
+    gB <- groups[2]
+    
+    # 基础数据清洗
+    rownames(plot_data) <- gsub("\\(\\+\\)", "", rownames(plot_data))
+    plot_data$TF <- rownames(plot_data)
+    
+    # 状态分配
+    plot_data$Threshold <- "Not Significant"
+    plot_data$Threshold[plot_data$logFC > 0.3 & plot_data$FDR < 0.05] <- paste("Up in", gA)
+    plot_data$Threshold[plot_data$logFC < -0.3 & plot_data$FDR < 0.05] <- paste("Up in", gB)
+    
+    # 提取标签位置
+    up_label <- head(plot_data[plot_data$Threshold == paste("Up in", gA), ], 5)$TF
+    down_label <- head(plot_data[plot_data$Threshold == paste("Up in", gB), ], 5)$TF
+    plot_data$Label <- ifelse(plot_data$TF %in% c(up_label, down_label), plot_data$TF, "")
+    
+    # 映射调色板
+    volcano_colors <- c("grey70", "#f8766d", "#619cff")
+    names(volcano_colors) <- c("Not Significant", paste("Up in", gA), paste("Up in", gB))
+    
+    # 构建 ggplot 
+    p <- ggplot(plot_data, aes(x = logFC, y = -log10(FDR), color = Threshold)) +
+      geom_point(alpha = 0.6, size = 1.8) +
+      scale_color_manual(values = volcano_colors) +
+      geom_text_repel(aes(label = Label), color = "black", size = 3, fontface = "italic", max.overlaps = 15) +
+      theme_bw() +
+      theme(panel.grid = element_blank(),
+            plot.title = element_text(hjust = 0.5, face = "bold")) +
+      labs(x = paste0("Log2 Fold Change (", gA, " vs ", gB, ")"), 
+           y = "-Log10 FDR", 
+           title = paste0(cell_title, "\n(", gA, " vs ", gB, ")"))
+    
+    # 自动保存到对应的子文件夹
+    out_img_name <- paste0("Volcano_", gA, "_vs_", gB, ".pdf")
+    ggsave(filename = file.path(folder, out_img_name), plot = p, width = 5.5, height = 4.8)
+  }
+}
 
-logFoldChange<-0.5
-adjustP<-0.05
-diffSig <- tT[with(tT, (abs(logFC)>logFoldChange & FDR < adjustP )), ]#显著筛选
-diffSig=na.omit(diffSig)
-rownames(diffSig)<-gsub("\\(","",rownames(diffSig))
-rownames(diffSig)<-gsub("\\)","",rownames(diffSig))
-rownames(diffSig)<-gsub("\\+","",rownames(diffSig))
-write.csv(diffSig, file = "diffSig_TF.csv")
 
-
-
-#我们用热图展示以下差异结果
-#先计算每个样本细胞的平均表达值
-regulonActivity_byCellType <- sapply(split(rownames(Tcell.cellinfo), Tcell.cellinfo$orig.ident),
-                                     function(cells) rowMeans(getAUC(anaAUC)[,cells]))
-regulonActivity_byCellType_Scaled <- regulonActivity_byCellType
-#这里有一个基础知识，很多文章展示TF不显示+号，用gsub函数就可以去除
-rownames(regulonActivity_byCellType_Scaled)<-gsub("\\(","",rownames(regulonActivity_byCellType_Scaled))
-rownames(regulonActivity_byCellType_Scaled)<-gsub("\\)","",rownames(regulonActivity_byCellType_Scaled))
-rownames(regulonActivity_byCellType_Scaled)<-gsub("\\+","",rownames(regulonActivity_byCellType_Scaled))
-
-#选择差异显著的TF进行可视化
-selTF <- c("YY1","JUND","BCLAF1","SAP30","NR3C1","TAF7","ZNF148",
-           "UBTF","FOS","ELF1","MXI1", "ZFX","ZMIZ1","TWIST1",
-           "CEBPD","HOXD9","ETV4","TFDP1","BRF1","ZNF423","ZNF420",
-           "HDAC2","GLIS1")
-
-sel_regulonActivity_byCellType_Scaled <- regulonActivity_byCellType_Scaled[selTF,]
-
-annotation_col = data.frame(group = c("BM","BM","BM","BM", "GM", "GM"))
-rownames(annotation_col)<-colnames(regulonActivity_byCellType_Scaled)
-ann_colors =  list(group = c("BM" = "#619cff", "GM" = "#f8766d"))
-
-pheatmap::pheatmap(sel_regulonActivity_byCellType_Scaled,
-                   color=colorRampPalette(c("#00a9ff","white","#F8766D"))(100),
-                   breaks=seq(-2, 2, length.out = 100),
-                   border_color=NA,
-                   cluster_rows = F,
-                   cluster_cols=F,
-                   annotation_col = annotation_col,
-                   annotation_colors = ann_colors,
-                   scale="row",
-                   main = "T cell TF")
-
-#=======================================================================================
-#                                   pySCENIC 转录因子与靶基因
-#=======================================================================================
+#6. pySCENIC 转录因子与靶基因####
 #我们还可以可视化感兴趣的TF调控的靶基因
 #TF与靶基因的关系在pyscenic分析得到的第二个文件
 
-sce_regulons <- read.csv("sce.regulons.csv")
+sce_regulons <- read.csv("reg.csv")
 sce_regulons <- sce_regulons[-2, ]
 colnames(sce_regulons) <- sce_regulons[1,]
 sce_regulons <- sce_regulons[-1, ]
@@ -304,88 +410,84 @@ colnames(sce_regulons) <- c("TF","ID","AUC","NES","MotifSimilarityQvalue","Ortho
                             "Annotation","Context","TargetGenes","RankAtMax")
 
 #举例子我这里关注FOXP3和TGIF1这两个TF
+celltypes <- colnames(B_rss) # 动态获取所有细胞类型名称
+grn_adj <- read.delim("adj.sample.tsv", header = TRUE, stringsAsFactors = FALSE)
+colnames(grn_adj) <- c("TF", "Target", "Weight")
 
-FOXP3 <- subset(sce_regulons, TF=='FOXP3')
-FOXP3 <- FOXP3[which(FOXP3$AUC>0.1),]
-FOXP3 <- FOXP3[, c("TF","TargetGenes")]
-FOXP3$TargetGenes <-gsub("\\[","",FOXP3$TargetGenes)
-FOXP3$TargetGenes <-gsub("\\]","",FOXP3$TargetGenes)
-FOXP3$TargetGenes <-gsub("\\(","",FOXP3$TargetGenes)
-FOXP3$TargetGenes <-gsub("\\)","",FOXP3$TargetGenes)
-FOXP3$TargetGenes <-gsub("\\'","",FOXP3$TargetGenes)
-library(stringr)
-split_FOXP3<-str_split(FOXP3$TargetGenes,",")
-FOXP31 <- as.data.frame(split_FOXP3[[1]])
-FOXP32<- as.data.frame(split_FOXP3[[2]])
-FOXP33<-as.data.frame(split_FOXP3[[3]])
-FOXP32<-as.data.frame(split_FOXP3[[4]])
-FOXP35<- as.data.frame(split_FOXP3[[5]])
-
-names(FOXP31) <- 'TF'
-names(FOXP32) <- 'TF'
-names(FOXP33) <- 'TF'
-names(FOXP34) <- 'TF'
-names(FOXP35) <- 'TF'
-
-FOXP3 <- rbind(FOXP31,FOXP32,FOXP33,FOXP34,FOXP35)
-
-FOXP3_target <- FOXP3[seq(1,nrow(FOXP3),2), ]
-FOXP3_score <- FOXP3[seq(0,nrow(FOXP3),2), ]
-
-FOXP3_gene <- data.frame(FOXP3_target,FOXP3_score)
-FOXP3_gene <- FOXP3_gene[!duplicated(FOXP3_gene$FOXP3_target), ]
-FOXP3_gene$gene <- 'FOXP3'
-colnames(FOXP3_gene) <- c("target","score",'tf')
-
-#同理得到TGIF1及其靶基因，此处省略1万字
-#two thousand years later
-#TGIF1_gene
-
-TF_target <- rbind(FOXP3_gene,TGIF1_gene)
-TF_target$score <- as.numeric(TF_target$score)
-###接下来就是网络图了
-
-#节点数据
-paths <- c("FOXP3", "TGIF1")#列重命名
-nodelist <- list()
-for (i in 1:length(paths)){
-  node <- subset(TF_target, tf == paths[i])#提取数据
+rssRanklist <- lapply(celltypes, function(ct) {
+  data_rank_plot <- data.frame(
+    TF = rownames(B_rss),
+    celltype = B_rss[, ct]
+  )
   
-  nodes <- data.frame(name = unique(union(node$tf, node$target)))#整理为datafram
-  nodes$value <- c(sum(node$score)/10, node$score)#加上values
+  data_rank_plot <- na.omit(data_rank_plot)
+  data_rank_plot <- data_rank_plot[order(data_rank_plot$celltype, decreasing = TRUE), ]
+  data_rank_plot$rank <- 1:nrow(data_rank_plot)
   
-  nodelist[[i]] <- nodes
-}  #提取每个大节点数据
+  # 升级：精准截取特异性得分最高的前 10 个转录因子
+  top_data <- head(data_rank_plot, 10)
+  return(top_data)
+})
+names(rssRanklist) <- celltypes
 
+for (ct in celltypes) {
+  top_10_tfs <- rssRanklist[[ct]]$TF
+  
+  ct_folder <- file.path(output_dir, paste0("Network_Strength_", gsub("/", "_", ct)))
+  if(!dir.exists(ct_folder)) dir.create(ct_folder, recursive = TRUE)
+  
+  for (current_tf in top_10_tfs) {
+    current_targets <- regulons[[current_tf]]
+    if (is.null(current_targets) || length(current_targets) < 2) next
+    if (length(current_targets) > 50) current_targets <- head(current_targets, 50)
+    # 【多组学提取】从共表达矩阵中，精准捞出当前 TF 与这 50 个靶基因的配对调控强度
+    sub_grn <- grn_adj %>% 
+      filter(TF == current_tf & Target %in% current_targets)
+    # 如果没捞到权重（极少见），则赋一个默认底色权重
+    if(nrow(sub_grn) == 0) {
+      sub_grn <- data.frame(TF = current_tf, Target = current_targets, Weight = 1)
+    }
+    # 构造带权重属性的边表 (Edges)
+    edges <- data.frame(
+      from = sub_grn$TF,
+      to = sub_grn$Target,
+      weight = sub_grn$Weight # 核心：将 pySCENIC 调控强度注入边表
+    )
+    # 构造节点表 (Nodes)
+    nodes <- data.frame(
+      name = c(current_tf, sub_grn$Target),
+      node_type = c("TF", rep("Target", nrow(sub_grn)))
+    )
+    # 转换为 tidygraph 对象
+    graph_obj <- tbl_graph(nodes = nodes, edges = edges, directed = TRUE)
+    # 【高级美学渲染】把边表中的 weight 映射到线条的 width (粗细) 和 edge_alpha (透明度)
+    p_net <- ggraph(graph_obj, layout = 'linear', circular = TRUE) +
+      # 核心变动：aes 内部绑定 edge_width 和 edge_alpha，展现调控强度的层次感
+      geom_edge_diagonal(aes(edge_width = weight, edge_alpha = weight), 
+                         color = "#B83D3D") + 
+      
+      # 限制连线粗细的合理范围，既要拉开强度差距，又不能让强线条把图面挤爆
+      scale_edge_width_continuous(range = c(0.2, 1.8)) + 
+      scale_edge_alpha_continuous(range = c(0.1, 0.9)) + 
+      
+      # 节点与文本排版保持 CNS 级别自适应
+      geom_node_point(aes(color = node_type, size = node_type)) +
+      geom_node_text(aes(x = 1.03 * x, y = 1.03 * y, label = name, color = node_type,
+                         angle = -((-node_angle(x, y) + 90) %% 180) + 90),
+                     hjust = 'outward', size = 2.5, fontface = "bold") +
+      theme_void() +
+      theme(legend.position = "none", # 如果需要看权重的 Legend，可以改成 "right"
+            plot.title = element_text(hjust = 0.5, size = 11, face = "bold", color = "grey20"),
+            plot.margin = margin(1.2, 1.2, 1.2, 1.2, "cm")) +
+      scale_color_manual(values = c("TF" = "#B83D3D", "Target" = "#1A5592")) + 
+      scale_size_manual(values = c("TF" = 6.5, "Target" = 2.2)) + 
+      labs(title = paste0("CellType: ", ct, " | TF: ", current_tf, " (Weighted by Importance)")) +
+      coord_cartesian(xlim = c(-1.4, 1.4), ylim = c(-1.4, 1.4))
+    
+    # 安全导出
+    safe_tf_name <- gsub("[\\(\\)\\+\\-\\/\\_]", "", current_tf)
+    ggsave(filename = file.path(ct_folder, paste0("StrengthNet_", safe_tf_name, ".pdf")), 
+           plot = p_net, width = 6.5, height = 6.5)
+  }
+}
 
-nodes <- rbind(nodelist[[1]],nodelist[[2]])#将三个节点文件合并
-nodes$cluster <- c(rep("FOXP3",1),rep("FOXP3_gene",20),
-                   rep("TGIF1",1),rep("TGIF1_gene",6))#分组，为了后续颜色设置
-
-edges <- TF_target[c("tf","target","score")]#边缘文件
-edges$class <- edges$tf
-
-library(ggraph)
-library(tidygraph)
-layout_cir <- tbl_graph(nodes = nodes, edges = edges)#构建ggraph作图文件
-#作图
-ggraph(layout_cir,layout='linear',circular = TRUE) +#选择circle
-  geom_node_point(aes(size=value,colour = cluster))+#节点，大小用我们赋的值表示，颜色用分组
-  geom_node_text(aes(x = 1.03 * x,
-                     y = 1.03 * y,
-                     label=name,
-                     color=cluster,
-                     angle = -((-node_angle(x, y) + 90) %% 180) + 90),
-                 hjust='outward') +#文字设置。x，y是为了调整位置。angle是为了调整角度，以后其他所有网络图angle都用此公式，文字会向外发散排列
-  geom_edge_arc(aes(colour=class))+#连线为曲线
-  theme_void()+#theme主题
-  theme(legend.position = "none")+
-  scale_colour_manual(values =c('#407972',
-                                '#961E28',
-                                '#D46724',
-                                '#0f8096'))+#节点颜色
-  scale_edge_colour_manual(values = c('#961E28',
-                                      '#D46724',
-                                      '#0f8096'))+#连线颜色
-  scale_size_continuous(range = c(2,8))+#点的大小范围设置
-  coord_cartesian(xlim=c(-1.5,1.5),ylim = c(-1.5,1.5))#设置坐标位置，防止图溢出作图边界显示不全
