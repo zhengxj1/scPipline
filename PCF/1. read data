@@ -1,3 +1,4 @@
+#step1 readdata####
 library(Seurat)
 library(tidyverse)
 library(openxlsx)
@@ -97,50 +98,88 @@ library(future)
 
 plan("multicore", workers = 16)
 options(future.globals.maxSize = 200 * 1024^3)
-obj <- NormalizeData(object = obj, normalization.method = "CLR", margin = 2)
+
+# 1. 读取你上一步处理好的对象
+obj 
+# 2. 将数据按照 TMA Core (new_Parent) 拆分为 layers 准备整合
+obj[["Akoya"]] <- split(obj[["Akoya"]], f = obj$Parent)
+
+# 3. 执行通道归一化 (margin = 1 是顶刊标准，按抗体拉平荧光曝光差异)
+obj <- NormalizeData(obj, normalization.method = "CLR", margin = 1)
 obj <- ScaleData(obj)
-VariableFeatures(obj) <- rownames(obj)
-obj <- RunPCA(object = obj, npcs = 20, verbose = FALSE)
-obj <- RunUMAP(object = obj, dims = 1:20,verbose = FALSE)
-obj <- FindNeighbors(object = obj,dims = 1:20, verbose = FALSE)
-obj <- FindClusters(object = obj, verbose = FALSE, resolution = 0.8, n.start = 1)
-qsave(obj,"obj.qs")
 
-old_id <- 1:162
-row_num <- 18 - ((old_id - 1) %/% 9)
-col_letter <- rep(LETTERS[1:9], times = 18)
-
-new_id <- paste0(col_letter, row_num)
-
-map_df <- data.frame(
-  Parent = as.character(old_id),
-  new_Parent = new_id,
-  stringsAsFactors = FALSE
+# 4. 【核心步骤】人工定义你的谱系 Marker 列表（请根据你的 60 个 Marker 修改此处）
+# 仅包含能决定细胞身份的抗体，剔除 Ki67, PD1, p-STAT3 等状态抗体
+lineage_markers <- c(
+  "CD31",                 # 血管内皮细胞 (Vascular Endothelial Cells)
+  "SMA",                  # 平滑肌细胞、周细胞、活化成纤维细胞/CAFs
+  "CD4",                  # 辅助性 T 细胞 (Th)，单核/巨噬细胞系亦见中低表达
+  "Keratin 14",           # 复层/基底上皮细胞、肌上皮细胞
+  "Vimentin",             # 广谱间质源性细胞 (成纤维、内皮及多数免疫细胞)
+  "CD68",                 # 广谱巨噬细胞、单核细胞 (Pan-Macrophages / Monocytes)
+  "HLA-DR",               # 抗原提呈细胞 (MHC-II类：B细胞、DC、巨噬细胞)
+  "CD66",                 # 粒细胞 / 中性粒细胞 (Granulocytes / Neutrophils)
+  "E-cadherin",           # 上皮细胞、上皮源性肿瘤/癌细胞间的紧密粘附标志
+  "CD20",                 # 经典广谱 B 细胞标志物 (Pan-B cells)
+  "CD11c",                # 树突状细胞 (DCs)、特定的巨噬细胞亚群
+  "CD45",                 # 广谱白细胞 / 所有免疫细胞的总标志物 (Pan-Immune)
+  "Pan-Cytokeratin",      # 广谱上皮细胞、实体上皮源性肿瘤/癌细胞的核心标志
+  "CD34",                 # 造血干/祖细胞 (HSPCs)、血管内皮细胞、基质祖细胞
+  "CD8",                  # 细胞毒性 T 细胞 (Cytotoxic T cells / CTLs)
+  "EpCAM",                # 上皮细胞粘附分子，高度特异性标记上皮及腺癌细胞
+  "FOXP3",                # 调节性 T 细胞 (Treg) 的特异性核心转录因子
+  "Keratin 5",            # 基底/复层鳞状上皮细胞
+  "Collagen IV",          # IV型胶原蛋白：细胞外基质、血管及组织基底膜
+  "CD14",                 # 经典单核细胞 (Monocytes)、部分组织巨噬细胞
+  "CD3e",                 # 广谱 T 细胞核心标志物 (Pan-T cells)
+  "CD163",                # M2型 (抑炎/促瘤/清道夫型) 巨噬细胞
+  "CD21",                 # 成熟 B 细胞、淋巴滤泡中的树突状细胞 (FDC)
+  "CD38",                 # 浆细胞 (Plasma cells)、活化阶段的淋巴与髓系细胞
+  "MPO",                  # 中性粒细胞 (Neutrophils)、粒系原始/白血病原始细胞
+  "Keratin 8/18",         # 管腔上皮、单层单层上皮细胞
+  "CD56",                 # 自然杀伤细胞 (NK 细胞)、神经内分泌谱系标志
+  "Podoplanin",           # 淋巴管内皮细胞 (LECs)、特定成纤维细胞/CAFs亚群
+  "CD209",                # 树突状细胞 (DC-SIGN)、特定的组织巨噬细胞
+  "CD11b",                # 广谱髓系细胞 (中性粒细胞、单核细胞、巨噬细胞)
+  "CD79a",                # 广谱 B 细胞标志物 (贯穿至浆细胞阶段，与CD20互补)
+  "GP100",                # 黑色素细胞、黑色素瘤细胞的特异性谱系标志
+  "CD206",                # M2型巨噬细胞 (甘露糖受体，常与CD163联用)
+  "Caveolin"              # 内皮细胞、脂肪细胞、成纤维细胞的细胞膜小窝标志
 )
-map_df
-
-obj$new_Parent <- map_df$new_Parent[match(as.character(obj$Parent), map_df$Parent)]
-
-# 查看结果
-head(data.frame(Parent = obj$Parent, new_Parent = obj$new_Parent))
-table(obj$new_Parent)
-qsave(obj,"obj_new_parent.qs")
-write.csv(data.frame("sample"=unique(obj$new_Parent)),"./sample.csv")
-# 构建顺序 levels
-levels_order <- as.vector(
-  sapply(1:18, function(i) paste0(LETTERS[1:9], i))
+lineage_markers <- c(
+  "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 5", "Keratin 14", "Keratin 8/18", # 上皮细胞
+  "CD31", "CD34", "Podoplanin", "Caveolin",                                           # 内皮细胞
+  "SMA", "Vimentin", "Collagen IV",                                                    # 间质/成纤维/平滑肌
+  "CD45",                                                                               # 全白细胞
+  "CD3e", "CD4", "CD8", "FOXP3",                                                       # T细胞
+  "CD20", "CD79a", "CD21", "CD38",                                                     # B细胞/浆细胞
+  "CD68", "CD163", "CD206", "CD14", "CD11b", "MPO", "CD66",                            # 髓系细胞（巨噬/单核/中性粒）
+  "CD11c", "HLA-DR", "CD209",                                                          # 树突细胞/抗原提呈细胞
+  "CD56",                                                                               # NK细胞
+  "GP100"                                                                               # 黑色素细胞
+)
+# 5. 仅将谱系 Marker 设为高变特征，并进行 PCA 降维
+VariableFeatures(obj) <- lineage_markers
+obj <- RunPCA(
+  obj, 
+  npcs = 15, 
+  features = lineage_markers, 
+  approx = FALSE,     # 强制使用精确SVD
+  verbose = FALSE
 )
 
-# 设置因子顺序
-obj$new_Parent <- factor(obj$new_Parent, levels = levels_order)
+# 6. 使用 RPCA 算法进行多孔位/多样本层级整合 (Seurat V5 官方标准)
+obj <- IntegrateLayers(
+  object = obj, approx = FALSE,
+  method = RPCAIntegration, 
+  orig.reduction = "pca", 
+  new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+# 7. 合并图层并重新跑 UMAP 和图论聚类
+obj <- JoinLayers(obj)
+obj <- RunUMAP(obj, reduction = "integrated.rpca", dims = 1:20, verbose = FALSE)
+obj <- FindNeighbors(obj, reduction = "integrated.rpca", dims = 1:20, verbose = FALSE)
+obj <- FindClusters(obj, resolution = 0.8, verbose = FALSE)
 
-options(repr.plot.width=24, repr.plot.height=6) 
-DimPlot(obj,label = F) + DimPlot(obj,label = F,group.by = 'new_Parent')
-ggsave("./umap_cluster.pdf",height =6,width =24,device = cairo_pdf)
-ggsave("./umap_cluster.png",height = 6,width =24,dpi=300)
-
-jjDotPlot(object = obj,gene= rownames(obj),id='new_Parent',anno =T,plot.margin = c(4,1,1,1),
-          textSize=10,ytree = F, same.pos.label =F,point.geom = F,tile.geom = T,
-          textRot = 45) + scale_fill_gradientn(colours =color_s2)
-ggsave("./heatmap_cluster.pdf",height =36,width =12,device = cairo_pdf)
-ggsave("./heatmap_cluster.png",height = 36,width =12,dpi=300)
+qsave(obj, "obj_integrated_reclustered.qs")
