@@ -1,0 +1,96 @@
+#step2 细胞注释####
+
+
+
+
+#step3 Spatial Neighborhood Analysis####
+library(imcRtools)
+library(SingleCellExperiment)
+
+# 1. 将整合好的 Seurat 对象转化为成像组学专用的 SCE 对象
+sce <- as.SingleCellExperiment(obj, assay = "Akoya")
+
+# 2. 针对每一个 TMA Core (new_Parent) 独立构建细胞空间邻接图 (KNN Network)
+# k=10 代表每个细胞收集 10 个最近的邻居
+sce <- buildSpatialGraph(sce, img_id = "new_Parent", type = "knn", k = 10)
+
+# 3. 【生态位核心】聚集邻居，计算每个细胞周围的细胞类型组成矩阵 (Window Composition)
+sce <- aggregateNeighbors(
+  sce, 
+  colPairName = "knn_spatial_graph", 
+  aggregate_by = "metadata", 
+  count_by = "cluster_anno_l2"
+)
+
+# 4. 对微环境特征进行 K-means 聚类，定义 6-8 个高阶空间 Neighborhoods
+set.seed(123)
+n_niches <- 6  # 设定你预期的微环境生态位个数
+cn_kmeans <- kmeans(sce$aggregatedNeighbors, centers = n_niches)
+
+# 5. 将生态位信息写回对象
+sce$spatial_niche <- as.factor(cn_kmeans$cluster)
+obj$spatial_niche <- sce$spatial_niche
+
+# 6. 可视化：绘制热图看看每个生态位（Niche）里面到底富集了哪些细胞类型
+library(ComplexHeatmap)
+niche_matrix <- sce$aggregatedNeighbors
+# 计算每个 Niche 内部各细胞类型的平均丰度
+niche_profile <- aggregate(niche_matrix, by=list(Niche=sce$spatial_niche), FUN=mean)
+rownames(niche_profile) <- paste0("Niche_", niche_profile$Group.1)
+niche_profile$Group.1 <- NULL
+
+Heatmap(as.matrix(niche_profile), name = "Cell Type Abundance", 
+        cluster_rows = TRUE, cluster_columns = TRUE,
+        col = colorRampPalette(c("white", "red"))(100))
+
+
+
+#step4 Distance Analysis####
+sce <- minDistToCells(
+  sce, 
+  x_cells = sce$cluster_anno_l2 == "Tumor_cell", 
+  coords = c("X", "Y"), 
+  img_id = "new_Parent"
+)
+
+# 执行后，最短距离会被自动写入 colData 的 distToCells 列中
+sce$dist_to_tumor <- sce$distToCells
+obj$dist_to_tumor <- sce$distToCells
+
+# 简单可视化：看一下不同免疫细胞离肿瘤边界的物理距离梯度分布
+library(ggpubr)
+df_dist <- data.frame(
+  Cell_Type = obj$cluster_anno_l2,
+  Distance = obj$dist_to_tumor
+)
+
+# 过滤掉肿瘤细胞自身
+df_dist <- df_dist %>% filter(Cell_Type != "Tumor_cell")
+
+ggviolin(df_dist, x = "Cell_Type", y = "Distance", fill = "Cell_Type",
+         palette = "npg", add = "boxplot", yscale = "log2") +
+  rotate_x_text(45) +
+  labs(y = "Distance to nearest Tumor Cell (µm)", x = "Immune Cell Types") +
+  theme_bw()
+ggsave("./spatial_distance_to_tumor.pdf", width = 8, height = 6)
+#step5 L-R Analysis####
+cells_A <- (sce$cluster_anno_l2 == "Macrophage") & (assay(sce, "counts")["PD-L1", ] > 1.5)
+
+# 2. 筛选出表达受体且身份正确的细胞 B
+cells_B <- (sce$cluster_anno_l2 == "CD8_T_cell") & (assay(sce, "counts")["PD-1", ] > 1.5)
+
+# 3. 计算所有细胞到这一特定受体细胞 B 的原位最短距离
+sce <- minDistToCells(
+  sce, 
+  x_cells = cells_B, 
+  coords = c("X", "Y"), 
+  img_id = "new_Parent"
+)
+sce$dist_to_receptor_cell <- sce$distToCells
+
+# 4. 统计并提取配体细胞 A 到受体细胞 B 的距离分布，用以证明它们是否在空间上显著靠拢
+ligand_to_receptor_dist <- sce$dist_to_receptor_cell[cells_A]
+
+hist(ligand_to_receptor_dist, breaks = 50, col = "skyblue", 
+     main = "Spatial Proximity of PD-L1+ Macrophage to PD-1+ CD8 T Cells",
+     xlab = "Physical Distance (µm)")
