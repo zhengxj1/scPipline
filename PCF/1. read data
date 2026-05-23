@@ -71,22 +71,63 @@ marker_list <- str_extract(raw_name, "(?<=:\\s)[^:]+(?=\\s*:)")
 exp <- exp[!is.na(exp[,"Cell: Area µm^2"]), ]
 colnames(exp) <- c('Image',"Object ID","Name","Parent","ROI",'X','Y','Area',marker_list)
 
-# 计算DAPI列的1%阈值
-dapi_threshold <- quantile(exp$DAPI, probs = 0.01, na.rm = TRUE)
-# 计算AREA列的1%阈值
-area_threshold <- quantile(exp$Area, probs = 0.01, na.rm = TRUE)
-# 所有列和
-exp$n_intensity  <- rowSums(exp[, marker_list[-1]], na.rm = TRUE)
+# DAPI 质控：去除无核碎片(1%)，同时去除由于多细胞重叠导致的异常高强DAPI信号(99.5%)
+dapi_min <- quantile(exp$DAPI, probs = 0.01, na.rm = TRUE)
+dapi_max <- quantile(exp$DAPI, probs = 0.995, na.rm = TRUE)
 
-p1 <- ggplot(exp,aes(x=DAPI,y=Area))+geom_point(color="lightblue")+
-  geom_hline(yintercept = area_threshold, color = "black", linetype = "dashed") + 
-  geom_vline(xintercept = dapi_threshold, color = "black", linetype = "dashed") + theme_bw()
+# 细胞面积 (Area) 质控：
+# 骨髓/上皮组织中，极小的一般是分割伪影，极大的一般是 InstanSeg 没有切开的粘连细胞 (Doublets)
+area_min <- quantile(exp$Area, probs = 0.01, na.rm = TRUE)
+area_max <- quantile(exp$Area, probs = 0.99, na.rm = TRUE) # 剔除前 1% 的巨大粘连胞体
 
-p2 <- ggplot(exp, aes(x = n_intensity)) +
-  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "lightblue", alpha = 0.7)+ theme_bw()
+# 所有 Marker 总荧光强度和
+exp$RowSum <- rowSums(exp[, marker_list[-1]], na.rm = TRUE)
+# 1.2 计算 RowSum 的 1% 和 99% 严格分位数阈值 (对应论文核心标准)
+rowsum_min <- quantile(exp$RowSum, probs = 0.01, na.rm = TRUE)
+rowsum_max <- quantile(exp$RowSum, probs = 0.99, na.rm = TRUE)
 
-exp_clean <- exp  %>% filter(DAPI > dapi_threshold & Area > area_threshold)
-write.csv(exp_clean,'clean_exp.csv')
+exp %>% ggplot(aes(x=`DAPI`)) + geom_histogram(bins = 100) + xlim(c(0,10000))
+
+
+# P1: DAPI  vs Area 质控双向散点图
+p1 <- ggplot(exp, aes(x = DAPI, y = Area)) +
+  geom_bin2d(bins = 100) + 
+  # 💡 核心修正：使用标准的 gradient 函数，并利用 transform = "log10" 进行对数拉伸
+  scale_fill_gradient(low = "lightblue", high = "red", transform = "log10") + 
+  geom_hline(yintercept = area_min, color = "black", linetype = "dashed", linewidth = 0.8) + 
+  geom_vline(xintercept = dapi_min, color = "black", linetype = "dashed", linewidth = 0.8) + 
+  geom_hline(yintercept = area_max, color = "darkred", linetype = "longdash", linewidth = 0.8) + 
+  geom_vline(xintercept = dapi_max, color = "darkred", linetype = "longdash", linewidth = 0.8) + 
+  theme_bw() +
+  labs(title = "Cell Size & DAPI Gating (Black: Min Cut, Red: Max Cut)",
+       x = "DAPI Intensity", y = "Cell Area (µm²)")
+
+# P2: 总信号强度密度直方图
+p2 <- ggplot(exp, aes(x = RowSum)) +
+  geom_histogram(bins = 150, fill = "lightblue", alpha = 0.8, color = "white") + 
+  geom_vline(xintercept = rowsum_min, color = "red", linetype = "dashed", linewidth = 0.8) +
+  geom_vline(xintercept = rowsum_max, color = "red", linetype = "dashed", linewidth = 0.8) +
+  theme_classic() +
+  labs(title = "RowSum Distribution (Red lines: 1% & 99% Percentiles)", 
+       x = "RowSum (Total Marker Intensities)", y = "Cell Counts")
+pdf('qc.pdf')
+p1
+p2
+dev.off()
+exp_clean <- exp %>% 
+  filter(
+    RowSum > rowsum_min & RowSum < rowsum_max & # 
+      DAPI > dapi_min & DAPI < dapi_max &
+      Area > area_min & Area < area_max
+  )
+exp_clean =na.omit(exp_clean)
+# 打印质控前后的细胞数量变化，方便写进方法学（Methods）
+message(paste0("质控前细胞总数: ", nrow(exp)))
+message(paste0("质控后过滤干净的细胞总数: ", nrow(exp_clean)))
+message(paste0("共过滤掉异常细胞比例: ", round((nrow(exp) - nrow(exp_clean)) / nrow(exp) * 100, 2), "%"))
+
+# 保存干净的数据
+write.csv(exp_clean, 'clean_exp.csv', row.names = FALSE)
 
 obj <- LoadAkoyaupdate(filename='clean_exp.csv',fov = 'A1',assay = 'Akoya',x ="X",y='Y',
                        marklists=marker_list,cellid = 'cell_ID')
@@ -97,7 +138,7 @@ saveRDS(obj,"filter_Akoya.rds")
 library(future)
 
 plan("multicore", workers = 16)
-options(future.globals.maxSize = 200 * 1024^3)
+options(future.globals.maxSize = 20000000 * 1024^3)
 
 # 1. 读取你上一步处理好的对象
 obj 
@@ -155,8 +196,7 @@ lineage_markers <- c(
   "CD20", "CD79a", "CD21", "CD38",                                                     # B细胞/浆细胞
   "CD68", "CD163", "CD206", "CD14", "CD11b", "MPO", "CD66",                            # 髓系细胞（巨噬/单核/中性粒）
   "CD11c", "HLA-DR", "CD209",                                                          # 树突细胞/抗原提呈细胞
-  "CD56",                                                                               # NK细胞
-  "GP100"                                                                               # 黑色素细胞
+  "CD56"                                                                              # NK细胞
 )
 # 5. 仅将谱系 Marker 设为高变特征，并进行 PCA 降维
 VariableFeatures(obj) <- lineage_markers
@@ -167,19 +207,78 @@ obj <- RunPCA(
   approx = FALSE,     # 强制使用精确SVD
   verbose = FALSE
 )
+qsave(obj,file='objv5.qs')
+obj=qread('objv5.qs')
 
-# 6. 使用 RPCA 算法进行多孔位/多样本层级整合 (Seurat V5 官方标准)
+#intergrate####
+# harmony
 obj <- IntegrateLayers(
-  object = obj, approx = FALSE,
-  method = RPCAIntegration, 
+  object = obj, 
+  method = HarmonyIntegration, 
   orig.reduction = "pca", 
-  new.reduction = "integrated.rpca",
+  new.reduction = "integrated.harmony",
   verbose = FALSE
 )
-# 7. 合并图层并重新跑 UMAP 和图论聚类
-obj <- JoinLayers(obj)
-obj <- RunUMAP(obj, reduction = "integrated.rpca", dims = 1:20, verbose = FALSE)
-obj <- FindNeighbors(obj, reduction = "integrated.rpca", dims = 1:20, verbose = FALSE)
-obj <- FindClusters(obj, resolution = 0.8, verbose = FALSE)
 
-qsave(obj, "obj_integrated_reclustered.qs")
+obj=obj %>% JoinLayers()
+obj=obj %>% FindNeighbors(reduction = 'integrated.harmony', dims = 1:15)
+obj=obj %>% RunUMAP(reduction = "integrated.harmony", dims = 1:15)
+obj=obj %>% FindClusters(resolution = 0.1)
+DimPlot(obj)
+DotPlot(obj,features = lineage_markers)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+obj[["Akoya"]] <- as(object = obj[["Akoya"]], Class = "Assay")
+ob.list=SplitObject(obj,split.by = 'Parent')
+all_features=lineage_markers 
+for (i in 1:length(ob.list)) {
+  # ob.list[[i]] <- subset(ob.list[[i]], cells = cells.use)
+  ob.list[[i]] <- NormalizeData(object = ob.list[[i]], normalization.method = "CLR", margin = 1)
+  ob.list[[i]] <- ScaleData(ob.list[[i]])
+  all_features = rownames(ob.list[[i]])
+  ob.list[[i]] <- RunPCA(ob.list[[i]], features = all_features, approx = FALSE)  
+  ob.list[[i]] <- RunUMAP(ob.list[[i]], dims = 1:30, reduction.name = "UMAP_dim30", reduction.key = "UMAP_dim30_")
+  ob.list[[i]] <- FindNeighbors(ob.list[[i]], features = all_features, k.param=30) #features = all_features
+  ob.list[[i]] <- FindClusters(ob.list[[i]], algorithm = 2, resolution = 1.5) # Louvain
+  print('finished processing {i}th samples')
+}
+combined <- merge(x = ob.list[[1]],y=ob.list[-1])
+immune.anchors <- FindIntegrationAnchors(object.list = ob.list, anchor.features = all_features, reduction = "rpca")
+immune.combined <- IntegrateData(anchorset = immune.anchors)
+DefaultAssay(immune.combined) <- "integrated"
+immune.combined <- ScaleData(immune.combined, verbose = FALSE)
+immune.combined <- RunPCA(immune.combined, npcs = 30, verbose = FALSE)
+immune.combined <- RunUMAP(immune.combined, reduction = "pca", dims = 1:30)
+immune.combined <- FindNeighbors(immune.combined, reduction = "pca", dims = 1:30)
+immune.combined <- FindClusters(immune.combined, resolution = 0.5)
+saveRDS(immune.combined, "PCF_RPCA_Integrated.RDS")       
