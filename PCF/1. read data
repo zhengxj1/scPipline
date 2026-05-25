@@ -139,18 +139,8 @@ library(future)
 
 plan("multicore", workers = 16)
 options(future.globals.maxSize = 20000000 * 1024^3)
+#2. features选择####
 
-# 1. 读取你上一步处理好的对象
-obj 
-# 2. 将数据按照 TMA Core (new_Parent) 拆分为 layers 准备整合
-obj[["Akoya"]] <- split(obj[["Akoya"]], f = obj$Parent)
-
-# 3. 执行通道归一化 (margin = 1 是顶刊标准，按抗体拉平荧光曝光差异)
-obj <- NormalizeData(obj, normalization.method = "CLR", margin = 1)
-obj <- ScaleData(obj)
-
-# 4. 【核心步骤】人工定义你的谱系 Marker 列表（请根据你的 60 个 Marker 修改此处）
-# 仅包含能决定细胞身份的抗体，剔除 Ki67, PD1, p-STAT3 等状态抗体
 lineage_markers <- c(
   "CD31",                 # 血管内皮细胞 (Vascular Endothelial Cells)
   "SMA",                  # 平滑肌细胞、周细胞、活化成纤维细胞/CAFs
@@ -189,15 +179,57 @@ lineage_markers <- c(
 )
 lineage_markers <- c(
   "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 5", "Keratin 14", "Keratin 8/18", # 上皮细胞
-  "CD31", "CD34", "Podoplanin", "Caveolin",                                           # 内皮细胞
-  "SMA", "Vimentin", "Collagen IV",                                                    # 间质/成纤维/平滑肌
+  "CD31", "CD34", "Podoplanin",                                          # 内皮细胞
+  "SMA",                                                  # 间质/成纤维/平滑肌
   "CD45",                                                                               # 全白细胞
   "CD3e", "CD4", "CD8", "FOXP3",                                                       # T细胞
   "CD20", "CD79a", "CD21", "CD38",                                                     # B细胞/浆细胞
   "CD68", "CD163", "CD206", "CD14", "CD11b", "MPO", "CD66",                            # 髓系细胞（巨噬/单核/中性粒）
-  "CD11c", "HLA-DR", "CD209",                                                          # 树突细胞/抗原提呈细胞
-  "CD56"                                                                              # NK细胞
+  "CD11c", "HLA-DR", "CD209"                                                         # 树突细胞/抗原提呈细胞
+                                                                       # NK细胞
 )
+conda create -n scanpy112 python=3.11 -y
+#3. V4 pipline####
+ob.list=SplitObject(obj,split.by = 'orig.ident')
+for (i in 1:length(ob.list)) {
+  print(i)
+  # ob.list[[i]] <- subset(ob.list[[i]], cells = cells.use)
+  ob.list[[i]] <- NormalizeData(object = ob.list[[i]], normalization.method = "CLR", margin = 1)
+  ob.list[[i]] <- ScaleData(ob.list[[i]])
+  all_features=lineage_markers
+  ob.list[[i]] <- RunPCA(ob.list[[i]], features = all_features, approx = FALSE)  
+  ob.list[[i]] <- RunUMAP(ob.list[[i]], dims = 1:15, reduction.name = "UMAP_dim30", reduction.key = "UMAP_dim15_")
+  print('finished processing {i}th samples')
+}
+qsave(ob.list,file='ob.list.qs')
+combined <- merge(x = ob.list[[1]],y=ob.list[-1])
+all_features=lineage_markers
+immune.anchors <- FindIntegrationAnchors(object.list = ob.list, anchor.features = all_features, reduction = "rpca",dims = 1:15)
+qsave(immune.anchors,file='immune.anchors.qs')
+immune.anchors=qread('immune.anchors.qs')
+immune.combined <- IntegrateData(anchorset = immune.anchors)
+DefaultAssay(immune.combined) <- "integrated"
+immune.combined <- ScaleData(immune.combined, verbose = FALSE)
+immune.combined <- RunPCA(immune.combined, npcs = 30, verbose = FALSE)
+immune.combined <- RunUMAP(immune.combined, reduction = "pca", dims = 1:30)
+immune.combined <- FindNeighbors(immune.combined, reduction = "pca", dims = 1:30)
+immune.combined <- FindClusters(immune.combined, resolution = 0.5)
+saveRDS(immune.combined, "PCF_RPCA_Integrated.RDS")       
+
+
+
+# 1. 读取你上一步处理好的对象
+obj 
+# 2. 将数据按照 TMA Core (new_Parent) 拆分为 layers 准备整合
+obj[["Akoya"]] <- split(obj[["Akoya"]], f = obj$Parent)
+
+# 3. 执行通道归一化 (margin = 1 是顶刊标准，按抗体拉平荧光曝光差异)
+obj <- NormalizeData(obj, normalization.method = "CLR", margin = 1)
+obj <- ScaleData(obj)
+
+# 4. 【核心步骤】人工定义你的谱系 Marker 列表（请根据你的 60 个 Marker 修改此处）
+# 仅包含能决定细胞身份的抗体，剔除 Ki67, PD1, p-STAT3 等状态抗体
+
 # 5. 仅将谱系 Marker 设为高变特征，并进行 PCA 降维
 VariableFeatures(obj) <- lineage_markers
 obj <- RunPCA(
@@ -227,58 +259,3 @@ obj=obj %>% FindClusters(resolution = 0.1)
 DimPlot(obj)
 DotPlot(obj,features = lineage_markers)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-obj[["Akoya"]] <- as(object = obj[["Akoya"]], Class = "Assay")
-ob.list=SplitObject(obj,split.by = 'Parent')
-all_features=lineage_markers 
-for (i in 1:length(ob.list)) {
-  # ob.list[[i]] <- subset(ob.list[[i]], cells = cells.use)
-  ob.list[[i]] <- NormalizeData(object = ob.list[[i]], normalization.method = "CLR", margin = 1)
-  ob.list[[i]] <- ScaleData(ob.list[[i]])
-  all_features = rownames(ob.list[[i]])
-  ob.list[[i]] <- RunPCA(ob.list[[i]], features = all_features, approx = FALSE)  
-  ob.list[[i]] <- RunUMAP(ob.list[[i]], dims = 1:30, reduction.name = "UMAP_dim30", reduction.key = "UMAP_dim30_")
-  ob.list[[i]] <- FindNeighbors(ob.list[[i]], features = all_features, k.param=30) #features = all_features
-  ob.list[[i]] <- FindClusters(ob.list[[i]], algorithm = 2, resolution = 1.5) # Louvain
-  print('finished processing {i}th samples')
-}
-combined <- merge(x = ob.list[[1]],y=ob.list[-1])
-immune.anchors <- FindIntegrationAnchors(object.list = ob.list, anchor.features = all_features, reduction = "rpca")
-immune.combined <- IntegrateData(anchorset = immune.anchors)
-DefaultAssay(immune.combined) <- "integrated"
-immune.combined <- ScaleData(immune.combined, verbose = FALSE)
-immune.combined <- RunPCA(immune.combined, npcs = 30, verbose = FALSE)
-immune.combined <- RunUMAP(immune.combined, reduction = "pca", dims = 1:30)
-immune.combined <- FindNeighbors(immune.combined, reduction = "pca", dims = 1:30)
-immune.combined <- FindClusters(immune.combined, resolution = 0.5)
-saveRDS(immune.combined, "PCF_RPCA_Integrated.RDS")       
