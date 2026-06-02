@@ -70,7 +70,8 @@ with parallel_backend('threading', n_jobs=-1):
 # 严格保留未校正的 PCA，并用校正后的坐标覆盖 X_pca
 adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
 adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
-
+adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
+adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
 import phenograph
 def calc_cluster_characteristics(k, PCA):
@@ -86,6 +87,14 @@ ks = np.arange(15, 61, 15)  # 250万数据下步长设大（如15, 30, 45, 60）
 with parallel_backend('threading', n_jobs=-1):
     cluster_chars_list = [calc_cluster_characteristics(k, adata_lineage.obsm['X_pca']) for k in ks]
 cluster_characteristics = pd.concat(cluster_chars_list, axis=1).transpose()
+# 创建专门存放中间质控结果的文件夹
+save_dir = './2-QC_Results'
+os.makedirs(save_dir, exist_ok=True)
+joblib.dump(cluster_characteristics, os.path.join(save_dir, 'phenograph_k_optimization_chars.pkl'))
+Rand_indices.to_csv(os.path.join(save_dir, 'Rand_indices_matrix.csv'))
+# 同时备份一个二进制文件，确保索引和数据类型绝对不丢失
+with open(os.path.join(save_dir, 'Rand_indices_matrix.pickle'), 'wb') as f:
+    pickle.dump(Rand_indices, f)
 
 # 计算 调整兰德系数 (ARI) 矩阵
 n = len(ks)
