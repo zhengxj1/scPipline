@@ -1,0 +1,513 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Tue Jun  2 20:00:31 2026
+
+@author: Jing
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.pyplot import rc_context
+import scanpy as sc
+#import squidpy as sq
+import anndata as ad
+import seaborn as sns 
+from joblib import parallel_backend
+import scipy.stats as stats
+import seaborn as sns; sns.set(color_codes=True)
+import warnings
+import harmonypy
+import joblib 
+import scanpy.external as sce
+warnings.filterwarnings('ignore')
+#%matplotlib inline
+import pytometry as pm
+import scprep
+import os
+
+#make anndata
+df4301 = pd.read_csv ('4301_indiv_out.csv')
+ytma = pd.read_csv ('ytma_indiv_out.csv')
+df4301.Image =df4301.Image.astype(str) 
+ytma.Image =ytma.Image.astype(str) 
+df4301['TMA'] = df4301['Image'].str[:4]
+ytma['TMA'] = ytma['Image'].str[:8]
+df4301['core'] = df4301['Image'].str[5:]
+df4301['core'] = df4301['core'].str.replace('.tif','')
+ytma['core'] = ytma['Image'].str[9:]
+ytma['core'] = ytma['core'].str.replace('.tif','')
+
+print(list(df4301.filter(like = ': Cell: Median', axis=1 )))
+df4301 = df4301[['TMA','core', 'Image', 'Object ID', 'Name', 'Class', 'Parent', 'ROI', 'Centroid X µm', 'Centroid Y µm', 
+                 'Nucleus: Area µm^2', 'Nucleus: Length µm', 'Nucleus: Circularity', 'Nucleus: Solidity', 'Nucleus: Max diameter µm',
+                 'Nucleus: Min diameter µm', 'Cell: Area µm^2', 'Cell: Length µm', 'Cell: Circularity', 'Cell: Solidity', 
+                 'Cell: Max diameter µm', 'Cell: Min diameter µm', 'Nucleus/Cell area ratio','DAPI: Cell: Median','PAX5: Cell: Median',
+                 'FOXP3: Cell: Median','CD45RO: Cell: Median',
+'HLA-A: Cell: Median', 'CD4: Cell: Median', 'E-cadherin: Cell: Median', 'CD20: Cell: Median', 'CD68: Cell: Median', 
+'CD8: Cell: Median', 'cd14: Cell: Median', 'CD11c: Cell: Median', 'CD44: Cell: Median', 'Vimentin: Cell: Median',
+'CD45: Cell: Median', 'Granzyme B: Cell: Median', 'CD34: Cell: Median', 'CD3e: Cell: Median', 'LAG3: Cell: Median', 
+'CD31: Cell: Median', 'PD-L1: Cell: Median', 'ICOS(CD278): Cell: Median', 'NAKATPASE: Cell: Median',
+'CD19: Cell: Median', 'CD163: Cell: Median','G6PD: Cell: Median', 'PD-1: Cell: Median',
+'CD21: Cell: Median', 'SMA: Cell: Median', 'CD11B: Cell: Median', 'CD57: Cell: Median', 'HLA-DR: Cell: Median',
+'pNRF2: Cell: Median', 'LDHA: Cell: Median', 'ATPA5: Cell: Median', 'Collagen IV: Cell: Median', 'GLUT1: Cell: Median',
+'Hexokinase1: Cell: Median', 'ASCT2: Cell: Median', 'CITRATE SYNTHASE: Cell: Median', 'SDHA: Cell: Median', 
+'IDH2: Cell: Median', 'Ki67: Cell: Median', 'Pan-Cytokeratin: Cell: Median', 'CPT1A: Cell: Median']]
+
+print(list(ytma.filter(like = ': Cell: Median', axis=1 )))
+ytma = ytma[['TMA','core', 'Image', 'Object ID', 'Name', 'Class', 'Parent', 'ROI', 'Centroid X µm', 'Centroid Y µm', 
+                 'Nucleus: Area µm^2', 'Nucleus: Length µm', 'Nucleus: Circularity', 'Nucleus: Solidity', 'Nucleus: Max diameter µm',
+                 'Nucleus: Min diameter µm', 'Cell: Area µm^2', 'Cell: Length µm', 'Cell: Circularity', 'Cell: Solidity', 
+                 'Cell: Max diameter µm', 'Cell: Min diameter µm', 'Nucleus/Cell area ratio','DAPI: Cell: Median','PAX5: Cell: Median','FOXP3: Cell: Median','CD45RO: Cell: Median', 
+  'HLA-A: Cell: Median', 'CD4: Cell: Median', 'E-cadherin: Cell: Median', 'CD20: Cell: Median', 'CD68: Cell: Median', 
+  'CD8: Cell: Median', 'CD14: Cell: Median', 'CD11c: Cell: Median', 'CD44: Cell: Median', 'Vimentin: Cell: Median', 
+  'CD45: Cell: Median', 'Granzyme B: Cell: Median', 'CD34: Cell: Median', 'CD3e: Cell: Median', 'LAG3: Cell: Median',
+  'CD31: Cell: Median', 'PD-L1: Cell: Median', 'ICOS: Cell: Median', 'NakATPase: Cell: Median', 
+  'CD19: Cell: Median', 'CD163: Cell: Median', 'G6PD: Cell: Median', 'PD-1: Cell: Median', 
+  'CD21: Cell: Median', 'SMA: Cell: Median', 'CD11b: Cell: Median', 'IDO1: Cell: Median', 'pNRFR2: Cell: Median', 
+  'CD57: Cell: Median', 'Collagen IV: Cell: Median', 'ATPA5: Cell: Median', 'Citrate Synthase: Cell: Median',
+  'ASCT2: Cell: Median', 'SDHA: Cell: Median', 'HK1: Cell: Median', 'IDH2: Cell: Median', 'GLUT1: Cell: Median', 
+  'LDHA: Cell: Median', 'Ki67: Cell: Median', 'Pan-Cytokeratin: Cell: Median', 'CPT1A: Cell: Median']]
+
+df4301.columns= df4301.columns.str.removesuffix(': Cell: Median')
+df4301.columns= df4301.columns.str.removesuffix(': Nucleus: Median')
+ytma.columns= ytma.columns.str.removesuffix(': Cell: Median')
+ytma.columns= ytma.columns.str.removesuffix(': Nucleus: Median')
+
+df4301 = df4301.rename(columns= {'CITRATE SYNTHASE':"Citrate Synthase", 'NAKATPASE':"NakATPase",'Hexokinase1':"HK1", 
+                        'ICOS(CD278)':"ICOS",'pNRF2':"pNRFR2",'CD11B':"CD11b",'cd14':"CD14"})
+
+ytma.columns.difference(df4301.columns)
+df4301.columns.difference(ytma.columns)
+ytma = ytma.drop('IDO1', axis=1)
+df4301 = df4301.drop('HLA-DR', axis=1)
+data = pd.concat([df4301,ytma])
+meta = data[['TMA', 'core', 'Image', 'Object ID', 'Name', 'Class', 'Parent', 'ROI',
+       'Centroid X µm', 'Centroid Y µm', 'Nucleus: Area µm^2',
+       'Nucleus: Length µm', 'Nucleus: Circularity', 'Nucleus: Solidity',
+       'Nucleus: Max diameter µm', 'Nucleus: Min diameter µm',
+       'Cell: Area µm^2', 'Cell: Length µm', 'Cell: Circularity',
+       'Cell: Solidity', 'Cell: Max diameter µm', 'Cell: Min diameter µm',
+       'Nucleus/Cell area ratio']]
+data.X = data[['DAPI', 'PAX5', 'FOXP3', 'CD45RO', 'HLA-A',
+       'CD4', 'E-cadherin', 'CD20', 'CD68', 'CD8', 'CD14', 'CD11c', 'CD44',
+       'Vimentin', 'CD45', 'Granzyme B', 'CD34', 'CD3e', 'LAG3', 'CD31',
+       'PD-L1', 'ICOS', 'NakATPase', 'CD19', 'CD163', 'G6PD', 'PD-1', 'CD21',
+       'SMA', 'CD11b', 'CD57', 'pNRFR2', 'LDHA', 'ATPA5', 'Collagen IV',
+       'GLUT1', 'HK1', 'ASCT2', 'Citrate Synthase', 'SDHA', 'IDH2', 'Ki67',
+       'Pan-Cytokeratin', 'CPT1A','Nucleus: Area µm^2']]
+meta = meta.rename(columns= {'Centroid X µm':"x", 'Centroid Y µm':"y"})
+data.X = data.X.rename(columns = {'Nucleus: Area µm^2': 'nsize'})
+adata = ad.AnnData(data.X)
+adata.obs = meta
+spatial=pd.DataFrame(adata.obs[['x','y']])
+spatial=spatial.to_numpy()
+adata.obsm["spatial"]=spatial
+adata.obs['Image'] = adata.obs['Image'].str.replace('.tif','')
+adata.obs.shape
+len(adata.var_names)
+print(set(adata.obs.TMA))
+adata.X.shape
+adata.write(filename='ytma_4301.h5ad')
+adata.var_names
+adata.X
+
+#curate samples
+adata.obs['core'] = adata.obs['core'].str.replace('-','').adata.obs.Image =adata.obs.Image.astype(str)
+adata.obs.Parent =adata.obs.Parent.astype(str)
+adata = adata[adata.obs['TMA'].isin(['4301']) & adata.obs['Parent'].isin(['D2','H4','F1'])== False].copy()
+adata = adata[adata.obs['TMA'].isin(['YTMA_404']) & adata.obs['Parent'].isin(['I5','H8','H9','D6','A7','C8', 'G7'])== False].copy()
+
+adata = adata[adata.obs['TMA'].isin(['YTMA_471']) & adata.obs['Parent'].isin(['H3','G6','A6','A8','A9','A10','B2','B6','B9','B10',
+'C5','C4','F10','I6','I8','I9','J1','J3','J6','J8','K6','K7','L6','L3','G3','G8', 'H7'])== False].copy()
+print(set(adata.obs['core'][adata.obs['TMA']=='4301']))
+len(set(adata.obs['core'][adata.obs['TMA']=='4301']))
+
+print(set(adata.obs['core'][adata.obs['TMA']=='YTMA_404']))
+len(set(adata.obs['core'][adata.obs['TMA']=='YTMA_404']))
+print(set(adata.obs['core'][adata.obs['TMA']=='YTMA_471']))
+len(set(adata.obs['core'][adata.obs['TMA']=='YTMA_471']))
+adata_full = adata
+adata_full.write(filename='adata_full.h5ad')
+
+
+## Cell Phenoyping cell lineages
+ct = ['CD45','CD3e','CD4','CD8', 'CD20', 'CD14','CD68','CD11b', 'CD11c', 'CD31', 'CD34',  'SMA','Vimentin','E-cadherin','Pan-Cytokeratin', 'nsize']
+adata = adata[:,adata.var_names.isin(ct)].copy()
+adata.var_names
+adata1 = adata[adata.obs.TMA.isin(['YTMA_404'])].copy()
+adata2 = adata[adata.obs.TMA.isin(['YTMA_471'])].copy()
+adata3 = adata[adata.obs.TMA.isin(['4301'])].copy()
+
+pm.tl.normalize_arcsinh(adata1, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata2, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata3, cofactor=150, inplace=True)
+
+
+sc.pp.scale(adata1)
+sc.pp.scale(adata2)
+sc.pp.scale(adata3)
+
+adata1.X = stats.zscore(adata1.X,axis=1)
+adata2.X = stats.zscore(adata2.X,axis=1)
+adata3.X = stats.zscore(adata3.X,axis=1)
+
+adata= adata1.concatenate(adata2,adata3)
+
+sc.tl.pca(adata)
+
+with parallel_backend('threading', n_jobs=64):
+    sc.external.pp.harmony_integrate (adata, key='TMA',max_iter_harmony = 40)
+    
+adata.obsm['X_pca_d']=adata.obsm['X_pca']
+adata.obsm['X_pca'] = adata.obsm['X_pca_harmony'] 
+adata.write(filename='ytma4301ct_prepheno.h5ad')
+
+
+##### Optimise K #
+def calc_cluster_characteristics(k, PCA):
+    results = pd.Series(dtype = 'float64')
+    results['k'] = k
+    results['communities'], results['graph'], results['Q'] = phenograph.cluster(PCA, k=k)
+    results['components'], _ = sparse.csgraph.connected_components(results['graph'], directed = False)
+    return results
+
+ks = np.arange(10, 101, 5)  # This is the range of k values we will look at
+with parallel_backend('threading', n_jobs=64):
+    cluster_chars_list = [calc_cluster_characteristics(k, adata.obsm['X_pca']) for k in ks]
+cluster_characteristics = pd.concat(cluster_chars_list, axis = 1).transpose()
+
+n = len(ks)
+Rand_indices = pd.DataFrame(np.zeros((n,n)), index = ks, columns = ks)
+
+Rand_indices.index.name = 'k1'
+Rand_indices.columns.name = 'k2'
+
+for i in range(n):
+    for j in range(n):
+        Rand_indices.iloc[i, j] = adjusted_rand_score(
+            cluster_characteristics['communities'][i], 
+            cluster_characteristics['communities'][j]
+        )
+        
+plt.figure(figsize = (8,8))
+sns.heatmap(Rand_indices, cmap=('coolwarm'), square=True, vmin=0, vmax=1).invert_yaxis()
+sns.set(font_scale=1)
+plt.xlabel('k1')
+plt.ylabel('k2')
+plt.title('Adjusted Rand Score')
+plt.savefig('CT_rand.svg')
+
+
+#### run Phenograph # 
+sce.tl.phenograph(adata, clustering_algo= 'leiden', resolution_parameter=0.2, n_jobs= -1, k= 15)
+
+del adata.obsp['pheno_jaccard_ig']
+adata.write(filename='ytma4301ct_pheno.h5ad')
+sc.pp.neighbors(adata, n_neighbors=15, n_pcs=10, use_rep = 'X_pca_d')
+sc.tl.umap(adata)
+sc.pl.umap(
+    adata, 
+    color=['pheno_leiden'],
+    palette='tab20b', # 'palette' specifies the colormap to use)
+    title=["Phenograph Clusters"],save = 'CT.svg')
+
+sc.pl.umap(
+    adata, 
+    color=['Image'],
+    palette='hsv', # 'palette' specifies the colormap to use)
+    title=["Samples"],save = 'CT_samples.svg')
+
+sc.pl.umap(
+    adata, 
+    color=['CD4', 'E-cadherin', 'CD20', 'CD68', 'CD8', 'CD14', 'CD11c', 'Vimentin',
+       'CD45', 'CD34', 'CD3e', 'CD31', 'SMA', 'CD11b', 'Pan-Cytokeratin'],
+    palette='inferno', # 'palette' specifies the colormap to use)
+    title=["CT Markers"],save = 'CT_markers.svg')
+
+sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
+
+sc.pl.matrixplot(adata, var_names= adata.var_names, groupby='pheno_leiden', dendrogram=False,
+                 use_raw=False, cmap="coolwarm", standard_scale='var', vmin = 0.3,
+                 swap_axes= True,
+                 save = 'ytma4301_ct.svg')
+
+pd.set_option('display.max_rows', 69)
+adata.obs.pheno_leiden.value_counts()
+pd.set_option('display.max_rows', 169)
+pd.set_option('display.max_columns', 114)
+pd.crosstab([adata.obs.Image, adata.obs.TMA], adata.obs.pheno_leiden, normalize = False)
+sc.tl.rank_genes_groups(adata, 'pheno_leiden', method='t-test_overestim_var')
+sc.pl.rank_genes_groups(adata, n_genes=5,sharey=False, fontsize=16, save= 'CT.svg')
+
+adata.write(filename='ytma4301ct_pheno.h5ad')
+adata = sc.read('ytma4301ct_pheno.h5ad')
+adata_full = sc.read(filename='adata_full.h5ad')
+
+
+##### label clusters and merge
+CT_1 = {
+0: 'Macrophage',
+1: 'Tumour',
+2: 'Vessels',
+3: 'Tumour',
+4: 'Stroma',
+5: 'CD4_cells',
+6: 'Tumour',
+7: 'Tumour',
+8: 'CD8_cells',
+9: 'B_Cells',
+10: 'Granulocytes',
+11: 'Tumour',
+12: 'Stroma',
+13: 'Tumour',
+14: 'DCs',
+15: 'Tumour',
+16: 'Unidentified',
+17: 'Tumour',
+18: 'Tumour'
+}
+
+adata.obs['CT_1'] = (
+    adata.obs['pheno_leiden']
+    .map(CT_1
+        )
+    .astype('category')
+)
+
+sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
+
+sc.pl.matrixplot(adata, var_names= adata.var_names, groupby='CT_1', dendrogram=False,
+                 use_raw=False, cmap="coolwarm", standard_scale='var', vmin = 0.3,
+                 swap_axes= True,
+                 save = 'ytma4301_ctannotated.svg')
+
+adata_full.obs = pd.merge(adata_full.obs, adata.obs[['Object ID', 'CT_1']], on= 'Object ID', how = 'left')
+adata_full.write(filename='ytma4301_full_CT_1.h5ad')
+adata.write(filename='ytma4301_CT_1.h5ad')
+adata = sc.read('ytma4301_full_CT_1.h5ad')
+
+pd.set_option('display.max_rows', 15)
+adata.obs.CT_1.value_counts(normalize= False)
+
+
+## CT CD4
+CD4 = ['CD45', 'CD4','CD45RO','CD3e','ICOS','Ki67' ]
+adata = adata[:,adata.var_names.isin(CD4)].copy()
+adata = adata[adata.obs['CT_1'].isin(['CD4_cells'])]
+
+adata1 = adata[adata.obs.TMA.isin(['YTMA_404'])].copy()
+adata2 = adata[adata.obs.TMA.isin(['YTMA_471'])].copy()
+adata3 = adata[adata.obs.TMA.isin(['4301'])].copy()
+
+pm.tl.normalize_arcsinh(adata1, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata2, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata3, cofactor=150, inplace=True)
+
+sc.pp.scale(adata1)
+sc.pp.scale(adata2)
+sc.pp.scale(adata3)
+
+adata1.X = stats.zscore(adata1.X,axis=1)
+adata2.X = stats.zscore(adata2.X,axis=1)
+adata3.X = stats.zscore(adata3.X,axis=1)
+
+adata= adata1.concatenate(adata2,adata3)
+
+sc.tl.pca(adata)
+
+with parallel_backend('threading', n_jobs=64):
+    sc.external.pp.harmony_integrate (adata, key='TMA',max_iter_harmony = 40)
+    
+adata.obsm['X_pca_d']=adata.obsm['X_pca']
+adata.obsm['X_pca'] = adata.obsm['X_pca_harmony'] 
+
+sce.tl.phenograph(adata, clustering_algo= 'leiden', resolution_parameter=0.08, n_jobs= -1, k= 60)
+sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
+
+sc.pl.matrixplot(adata, var_names= adata.var.index, groupby='pheno_leiden', dendrogram=False,
+                 use_raw=False, cmap="coolwarm", standard_scale='var', 
+                 swap_axes= True,
+                 save = 'CD4_sub.svg')
+
+del adata.obsp['pheno_jaccard_ig']
+adata.write(filename='CD4_sub.h5ad')
+adata.obs[(adata.obs.TMA.isin(['4301']))].to_csv('qupathout/4301_subCD4.csv')
+adata.obs[(adata.obs.TMA.isin(['YTMA_404']))].to_csv('qupathout/404_subCD4.csv')
+adata.obs[(adata.obs.TMA.isin(['YTMA_471']))].to_csv('qupathout/471_subCD4.csv')
+
+adata.obs.pheno_leiden.value_counts()
+
+CD4_types = {
+0: 'CD4',
+1: 'CD4',
+2: 'CD4_TFH',    
+}
+
+adata.obs['CD4_types'] = (
+    adata.obs['pheno_leiden']
+    .map(CD4_types)
+    .astype('category')
+)
+foxp3 = pd.read_csv('qupathin/foxp3cells.csv')
+foxp3 = foxp3[foxp3.Class.isin(['FOXP3'])].copy()
+foxp3 = foxp3.rename(columns= {'Class':"foxp3cell"})
+adata.obs = pd.merge(adata.obs, foxp3[['Object ID', 'foxp3cell']], on= 'Object ID', how = 'left')
+adata_full.obs = pd.merge(adata_full.obs, adata.obs[['Object ID', 'CD4_types', 'foxp3cell']], on= 'Object ID', how = 'left')
+adata_full.write(filename='adata_full_ct_cd4.h5ad')
+adata.write(filename='CD4_sub.h5ad')
+adata = sc.read('adata_full_ct_cd4.h5ad')
+
+#CT CD8
+
+adata = adata[adata.obs['CT_1'].isin(['CD8_cells'])]
+cd8 = pd.read_csv('qupathin/pd1cells.csv')
+cd8 = cd8[cd8.Class.isin(['PD-1'])].copy()
+cd8 = cd8.rename(columns= {'Class':"pd1cell"})
+gzmb = pd.read_csv('qupathin/gzmbcells.csv')
+gzmb = gzmb[gzmb.Class.isin(['Granzyme B'])].copy()
+gzmb = gzmb.rename(columns= {'Class':"gzmbcell"})
+adata.obs = pd.merge(adata.obs, cd8[['Object ID', 'pd1cell']], on= 'Object ID', how = 'left')
+adata.obs = pd.merge(adata.obs, gzmb[['Object ID', 'gzmbcell']], on= 'Object ID', how = 'left')
+adata.obs['gzmbcell'] =adata.obs['gzmbcell'].astype(str)
+
+adata_full.obs = pd.merge(adata_full.obs, adata.obs[['Object ID', 'pd1cell','gzmbcell']], on= 'Object ID', how = 'left')
+adata.write(filename='CD8_sub.h5ad')
+adata_full.write(filename='adata_full_ct_cd4_cd8.h5ad')
+adata = sc.read('adata_full_ct_cd4_cd8.h5ad')
+
+#Macrophages
+adata = adata[adata.obs['CT_1'].isin(['Macrophage'])]
+adata1 = adata[adata.obs.TMA.isin(['YTMA_404'])].copy()
+adata2 = adata[adata.obs.TMA.isin(['YTMA_471'])].copy()
+adata3 = adata[adata.obs.TMA.isin(['4301'])].copy()
+
+pm.tl.normalize_arcsinh(adata1, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata2, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata3, cofactor=150, inplace=True)
+
+
+sc.pp.scale(adata1)
+sc.pp.scale(adata2)
+sc.pp.scale(adata3)
+
+adata1.X = stats.zscore(adata1.X,axis=1)
+adata2.X = stats.zscore(adata2.X,axis=1)
+adata3.X = stats.zscore(adata3.X,axis=1)
+
+adata= adata1.concatenate(adata2,adata3)
+
+def phenotype(adata, annot_dict):
+    """
+    Given a dict of dicts including phenotypes and marker gene thresholds, phenotype cells.
+
+    Args:
+        adata : the anndata object.
+        annot_dict (dict): annotation dictionary each key is a cell type of interest and
+            its value is a dictionary indicating protein expression ranges for that cell type.
+            Each value should be a tuple (min, max) containing the minimum and maximum thresholds.
+    """
+
+    # Get the count matrix
+    data = adata.copy()
+    countMat = data.to_df()
+
+    # Annotate the cell types
+    for label in annot_dict.keys() :
+        for key, value in annot_dict[label].items():
+            cond = np.logical_and.reduce([((countMat[k] >= countMat[k].quantile(list(v)[0])) & (countMat[k] <= countMat[k].quantile(list(v)[1]))) for k, v in annot_dict[label].items()])
+            data.obs.loc[cond, 'mac_types'] = label
+            # replace nan with unknown
+            data.obs.mac_types.fillna('Macrophage', inplace = True)
+
+    return data
+
+annot_dict = {
+    'M1_mac': {'CD68': (0.0, 1.0), 'CD14':(0.0, 1.0),'CD163':(0.0, 0.3)},
+    'M2_mac': {'CD68': (0.0, 1.0), 'CD14':(0.0, 1.0),'CD163':(0.3, 1.0)}
+    }
+#'CD68': (0.0, 1.0), 'CD14':(0.0, 1.0), 
+# Annotate the adata
+adata_annot = phenotype(adata, annot_dict = annot_dict)
+adata_annot.obs.mac_types.value_counts()
+
+adata_annot.obs[(adata_annot.obs.Image.isin(['YTMA_471']))].to_csv('471_macthresh.csv')
+adata_full.obs = pd.merge(adata_full.obs, adata_annot.obs[['Object ID', 'mac_types']], on= 'Object ID', how = 'left')
+
+adata.write(filename='adata_ct_cd4_cd8_mac.h5ad')
+adata_full.write(filename='adata_full_ct_cd4_cd8_mac.h5ad')
+adata = sc.read('adata_full_ct_cd4_cd8_mac.h5ad')
+
+
+#Tumor cells
+adata = adata[adata.obs['CT_1'].isin(['Tumour'])]
+
+ki67 = pd.read_csv('qupathin/ki67cells.csv')
+ki67 = ki67[ki67.Class.isin(['Ki67'])].copy()
+ki67 = ki67.rename(columns= {'Class':"ki67cell"})
+adata.obs = pd.merge(adata.obs, ki67[['Object ID', 'ki67cell']], on= 'Object ID', how = 'left')
+adata.obs['ki67cell'] =adata.obs['ki67cell'].astype(str)
+adata_full.obs = pd.merge(adata_full.obs, adata.obs[['Object ID', 'ki67cell']], on= 'Object ID', how = 'left')
+adata_full.obs = pd.merge(adata_full.obs, adata.obs[['Object ID', 'tumour_types']], on= 'Object ID', how = 'left')
+adata.write(filename='tumour_sub.h5ad')
+
+adata_full.write('adata_full_ct_cd4_cd8_mac_tumour.h5ad')
+adata = sc.read('adata_full_ct_cd4_cd8_mac_tumour.h5ad')
+
+##merge all
+
+set(adata.obs.gzmbcell)
+adata.obs.gzmbcell = adata.obs.gzmbcell.replace('nan', np.nan)
+set(adata.obs.pd1cell)
+set(adata.obs.CD4_types)
+set(adata.obs.foxp3cell)
+set(adata.obs.mac_types)
+set(adata.obs.ki67cell)
+adata.obs.ki67cell = adata.obs.ki67cell.replace('nan', np.nan)
+adata.obs['CT_final'] = adata.obs[['CT_1', 'CD4_types', 'foxp3cell', 'pd1cell', 'gzmbcell',
+                                   'mac_types','ki67cell']].fillna(method='ffill', axis=1).iloc[:, -1]
+
+adata.obs.replace({'CT_final': {'FOXP3':'Treg', 'PD-1':'Exhausted CD8', 'Granzyme B': 'Cytotoxic CD8', 'Macrophage': 'M1_mac','ki67cell':'Proliferating_Tumour'}}, inplace=True)
+adata = sc.read('adataannotated.h5ad')
+adata.obs.Image = adata.obs.Image.str.replace('-','')
+meta = pd.read_csv('4301_ytma_meta.csv')
+adata.obs = pd.merge(adata.obs, meta, on= ['Image'], how = 'left')
+adata.write ('4301_ytma_nsclc_CTfinal.h5ad')
+
+adata1 = adata[adata.obs.TMA.isin(['YTMA_404'])].copy()
+adata2 = adata[adata.obs.TMA.isin(['YTMA_471'])].copy()
+adata3 = adata[adata.obs.TMA.isin(['4301'])].copy()
+
+pm.tl.normalize_arcsinh(adata1, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata2, cofactor=150, inplace=True)
+pm.tl.normalize_arcsinh(adata3, cofactor=150, inplace=True)
+
+
+sc.pp.scale(adata1)
+sc.pp.scale(adata2)
+sc.pp.scale(adata3)
+
+adata1.X = stats.zscore(adata1.X,axis=1)
+adata2.X = stats.zscore(adata2.X,axis=1)
+adata3.X = stats.zscore(adata3.X,axis=1)
+ct = [ 'Pan-Cytokeratin','E-cadherin', 'Ki67','CD19', 'CD21','CD20', 'CD45','CD45RO','CD3e','CD4','FOXP3','CD8','Granzyme B','ICOS','LAG3','PD-1','CD44','CD14','CD68','CD163','CD11b', 'CD11c',
+       'HLA-A','CD34','CD31', 'SMA','Vimentin']
+
+sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
+
+sc.pl.matrixplot(adata, var_names= ct, groupby='CT_final', dendrogram=True,
+                 use_raw=False, cmap="coolwarm", standard_scale='var', 
+                 swap_axes= True,
+                 save = 'CT_final.svg')
+
+sc.pl.stacked_violin(adata, var_names= ct, groupby='CT_final',
+                 use_raw=False,  standard_scale='obs', cmap="seismic",
+                 swap_axes= True,save='celltype_violin.svg'
+                 )
+warnings.filterwarnings('ignore')
+
+
+
+
+
+
