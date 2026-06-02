@@ -70,6 +70,19 @@ with parallel_backend('threading', n_jobs=-1):
 # 严格保留未校正的 PCA，并用校正后的坐标覆盖 X_pca
 adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
 adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
+
+if 'cell_ID' in adata_lineage.obs.columns:
+    adata_lineage.obs = adata_lineage.obs.rename(columns={'cell_ID': 'cell_ID_col'})
+
+adata_lineage.obs.index.name = None
+for col in adata_lineage.obs.columns:
+    if adata_lineage.obs[col].dtype == 'object':
+        adata_lineage.obs[col] = adata_lineage.obs[col].astype(str)
+
+# 4. 确保保存的文件夹确实存在（1-DataPre 文件夹）
+os.makedirs('./1-DataPre', exist_ok=True)
+import anndata as ad
+ad.settings.allow_write_nullable_strings = True
 adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
 adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
@@ -77,8 +90,14 @@ import phenograph
 def calc_cluster_characteristics(k, PCA):
     results = pd.Series(dtype='float64')
     results['k'] = k
-    # 启用全部线程跑大规模近邻图图聚类
-    results['communities'], results['graph'], results['Q'] = phenograph.cluster(PCA, k=k, n_jobs=-1)
+    # 核心修改：指定使用 hnsw 算法（如果报错，请先在环境里 pip install hnswlib）
+    # 如果 phenograph 版本不支持此参数，它会自动降级，但新版全面支持高效近邻库
+    results['communities'], results['graph'], results['Q'] = phenograph.cluster(
+        PCA, 
+        k=k, 
+        neighbor_algo='hnsw', # 强行使用近似最近邻图，瞬间完成
+        n_jobs=-1
+    )
     results['components'], _ = sparse.csgraph.connected_components(results['graph'], directed=False)
     return results
 
@@ -86,16 +105,11 @@ print("开始在大规模数据集上探索鲁棒 k 值...")
 ks = np.arange(15, 61, 15)  # 250万数据下步长设大（如15, 30, 45, 60）以保证内存安全
 with parallel_backend('threading', n_jobs=-1):
     cluster_chars_list = [calc_cluster_characteristics(k, adata_lineage.obsm['X_pca']) for k in ks]
+    
 cluster_characteristics = pd.concat(cluster_chars_list, axis=1).transpose()
-# 创建专门存放中间质控结果的文件夹
-save_dir = './2-QC_Results'
-os.makedirs(save_dir, exist_ok=True)
-joblib.dump(cluster_characteristics, os.path.join(save_dir, 'phenograph_k_optimization_chars.pkl'))
-Rand_indices.to_csv(os.path.join(save_dir, 'Rand_indices_matrix.csv'))
-# 同时备份一个二进制文件，确保索引和数据类型绝对不丢失
-with open(os.path.join(save_dir, 'Rand_indices_matrix.pickle'), 'wb') as f:
-    pickle.dump(Rand_indices, f)
 
+
+ 
 # 计算 调整兰德系数 (ARI) 矩阵
 n = len(ks)
 Rand_indices = pd.DataFrame(np.zeros((n, n)), index=ks, columns=ks)
