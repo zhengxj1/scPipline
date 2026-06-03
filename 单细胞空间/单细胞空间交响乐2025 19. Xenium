@@ -1,0 +1,77 @@
+import argparse
+import scanpy as sc
+import squidpy as sq
+import os
+import matplotlib.pyplot as plt
+
+# 设置 argparse 参数
+parser = argparse.ArgumentParser(description="Squidpy 空间转录组基础分析 (Xenium/CosMx)")
+parser.add_argument("--input", type=str, required=True, help="输入数据路径")
+parser.add_argument("--type", type=str, required=True, choices=["xenium", "cosmx"], help="数据类型 (xenium/cosmx)")
+parser.add_argument("--output", type=str, default="./results", help="输出目录路径")
+args = parser.parse_args()
+
+# 创建输出目录
+os.makedirs(args.output, exist_ok=True)
+
+# 根据数据类型加载数据
+adata = None
+if args.type == "xenium":
+    print(">>> 加载 Xenium 数据...")
+    sdata = xenium(args.input)
+    adata = sdata["table"]
+elif args.type == "cosmx":
+    print(">>> 加载 CosMx 数据...")
+    # 假设输入是 CosMx 输出目录，包含 transcripts.csv 和 cells.csv
+    transcripts = pd.read_csv(os.path.join(args.input, "transcripts.csv"))
+    coord = pd.read_csv(os.path.join(args.input, "metadata_file.csv"))
+    transcripts.index = transcripts['fov'].astype(str) + '_' + transcripts['cell_ID'].astype(str)
+    mat = transcripts.iloc[:,2:]
+    coord.index = coord['fov'].astype(str) + '_' + coord['cell_ID'].astype(str)
+    intersection = np.intersect1d(transcripts.index, coord.index)
+    mat = mat.loc[intersection,:]
+    coord = coord.loc[intersection,:]
+    adata = sc.AnnData(X = mat,obs=coord,var=pd.DataFrame(index=mat.columns.astype(str)),obsm={"spatial": coord[["CenterX_local_px", "CenterY_local_px"]].values})
+
+# 基础质控
+print(">>> 运行基础质控...")
+sc.pp.filter_cells(adata, min_genes=50)  # 过滤低质量细胞
+sc.pp.normalize_total(adata)  # 标准化
+sc.pp.log1p(adata)  # 对数转换
+
+# 空间邻域分析
+print(">>> 计算空间邻域图...")
+sq.gr.spatial_neighbors(adata, coord_type="generic", radius=500)  # 调整 radius 参数
+
+# 空间聚类（Leiden）
+print(">>> 运行空间聚类...")
+sc.tl.leiden(adata, key_added="spatial_clusters",resolution = 0.1,neighbors_key = 'spatial_neighbors')
+
+# 可视化
+print(">>> 生成可视化结果...")
+fig, axes = plt.subplots(1, 2, figsize=(12, 6))
+sc.pl.spatial(adata, color="spatial_clusters", ax=axes[0], show=False)
+sq.pl.spatial_scatter(adata, color="spatial_clusters", ax=axes[1], size=5)
+plt.savefig(os.path.join(args.output, "spatial_clusters.png"))
+
+# 保存结果
+adata.write(os.path.join(args.output, "processed_data.h5ad"))
+print(f">>> 分析完成！结果已保存至 {args.output}")
+
+def get_range(list_int):
+    data = list_int
+    data_range = max(data) - min(data)
+    num_bins = 5
+    bin_size = data_range / num_bins
+    counts, edges = np.histogram(data, bins=num_bins)
+    integers = [int(round(edge)) for edge in edges]
+    return integers
+
+ad_list = []
+for sample in adata.obs.fov.unique(): 
+    ad_sp = adata[adata.obs.fov == sample]
+    sq.pl.spatial_scatter(ad_sp, color = 'spatial_clusters',size= 40,shape=None,figsize=(20, 20), connectivity_key = 'spatial_connectivities',)
+    plt.savefig('%s.spatial_connectivities.png'%(sample),bbox_inches = 'tight')
+    ad_list.append(ad_sp)
+    sq.gr.nhood_enrichment(ad_sp, cluster_key='spatial_clusters')
+    sq.pl.nhood_enrichment(ad_sp, cluster_key='spatial_clusters')
