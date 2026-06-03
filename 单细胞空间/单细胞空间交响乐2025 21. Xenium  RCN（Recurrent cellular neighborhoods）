@@ -1,0 +1,94 @@
+#! usr/bin/python
+####zhaoyunfei
+####20250411
+
+import argparse
+import scanpy as sc
+import scimap as sm
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import stats
+import seaborn as sns
+
+# 设置参数解析器
+parser = argparse.ArgumentParser(description='Scimap空间邻域聚类分析脚本')
+parser.add_argument('--input', type=str, required=True, help='输入数据文件路径(H5AD格式)')
+parser.add_argument('--method', type=str, required=True, choices=['leiden', 'kmeans'], 
+                    help='聚类方法: leiden或kmeans')
+parser.add_argument('--k', type=int, help='kmeans聚类时的k值')
+parser.add_argument('--resolution', type=float, help='leiden聚类的resolution参数')
+parser.add_argument('--neighborhood_method', type=str, choices=['radius', 'neighbors'], required=True,
+                    help='邻域识别方法: radius(基于距离)或neighbors(基于最近邻细胞数)')
+parser.add_argument('--radius', type=float, help='邻域半径(像素)，当neighborhood_method=radius时使用')
+parser.add_argument('--n_neighbors', type=int, help='最近邻细胞数量，当neighborhood_method=neighbors时使用')
+parser.add_argument('--phenotype_column', type=str, required=True, help='用于邻域分析的表型列名')
+parser.add_argument('--group1', type=str, required=True, help='第一组样本名称')
+parser.add_argument('--group2', type=str, required=True, help='第二组样本名称')
+parser.add_argument('--output', type=str, required=True, help='输出结果文件前缀')
+
+# 解析参数
+args = parser.parse_args()
+
+# 检查参数合法性
+if args.method == 'kmeans' and args.k is None:
+    raise ValueError("使用kmeans时需要提供k参数")
+if args.method == 'leiden' and args.resolution is None:
+    raise ValueError("使用leiden时需要提供resolution参数")
+if args.neighborhood_method == 'radius' and args.radius is None:
+    raise ValueError("使用radius方法时需要提供radius参数")
+if args.neighborhood_method == 'neighbors' and args.n_neighbors is None:
+    raise ValueError("使用neighbors方法时需要提供n_neighbors参数")
+
+# 读取数据
+print(f"正在读取数据: {args.input}")
+adata = sc.read(args.input)
+df = pd.DataFrame(adata.obsm['spatial'], columns=['X_centroid', 'Y_centroid'])
+adata.obs['X_centroid'] = df['X_centroid'].values
+adata.obs['Y_centroid'] = df['Y_centroid'].values
+
+# 预处理数据
+#print("正在预处理数据...")
+#sm.pp.rescale(adata,imageid = 'fov')
+
+# 计算空间邻域关系
+print("正在计算空间邻域关系...")
+if args.neighborhood_method == 'radius':
+    print(f"使用半径{args.radius}像素识别邻域")
+    adata = sm.tl.spatial_count(adata, phenotype=args.phenotype_column, method='radius', radius=args.radius, label='spatial_count',imageid = 'fov')
+else:
+    print(f"使用最近{args.n_neighbors}个细胞识别邻域")
+    adata = sm.tl.spatial_count(adata, phenotype=args.phenotype_column,method='knn', n_neighbors=args.n_neighbors,label='spatial_count',imageid = 'fov')
+
+# 对邻域矩阵进行聚类
+print(f"正在使用{args.method}方法对邻域矩阵进行聚类...")
+if args.method == 'kmeans':
+    adata = sm.tl.spatial_cluster(adata, df_name='spatial_count', method='kmeans', k=args.k, label='neighborhood_cluster')
+    cluster_key = 'neighborhood_cluster'
+else:
+    adata = sm.tl.spatial_cluster(adata, df_name='spatial_count', method='leiden', resolution=args.resolution, label='neighborhood_cluster')
+    cluster_key = 'neighborhood_cluster'
+
+# 可视化聚类结果
+adata.obs[cluster_key] = adata.obs[cluster_key].astype('category')
+print("生成空间聚类可视化结果...")
+plt.figure(figsize=(12, 10))
+sm.pl.voronoi(adata, color_by=cluster_key, voronoi_edge_color = 'black',voronoi_line_width = 0.3, voronoi_alpha = 0.8, size_max=3000,overlay_points=None, plot_legend=True,legend_size=6)
+
+plt.title(f'Spatial Neighborhood Clustering ({args.method}) - {args.neighborhood_method} neighborhood')
+plt.savefig(f"{args.output}_spatial_clusters.png", dpi=300, bbox_inches='tight')
+plt.close()
+
+original_categories = adata.obs[cluster_key].cat.categories
+
+new_categories = [f'RCN{i+1}' for i in range(len(original_categories))]
+
+adata.obs[cluster_key] = adata.obs[cluster_key].cat.rename_categories(new_categories)
+
+sm.pl.pie(adata, phenotype=cluster_key, group_by='fov', ncols=3)
+
+plt.savefig(f"{args.output}_spatial_pie.png", dpi=300, bbox_inches='tight')
+
+sm.pl.stacked_barplot(adata, x_axis=cluster_key, y_axis='cell_type')
+
+plt.savefig(f"{args.output}_spatial_bar.png", dpi=300, bbox_inches='tight')
