@@ -33,7 +33,7 @@ else:
 adata_full = adata.copy()
 
 lineage_markers = [
-    "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 5", "Keratin 14", "Keratin 8/18", 
+    "Pan-Cytokeratin", "EpCAM", "E-cadherin","Keratin 8/18", "CD56",
     "CD31", "CD34", "Podoplanin", "SMA", "CD45", "CD3e", "CD4", "CD8", "FOXP3", 
     "CD20", "CD79a", "CD21", "CD38", "CD68", "CD163", "CD206", "CD14", "CD11b", 
     "MPO", "CD66", "CD11c", "HLA-DR", "CD209"
@@ -143,7 +143,7 @@ sc.pp.neighbors(adata_lineage, n_neighbors=15, n_pcs=10, use_rep='X_pca_d')
 sc.tl.umap(adata_lineage)
 
 # 渲染保存大类聚类图
-sc.pl.umap(adata_lineage, color=['pheno_leiden'], palette='tab20b', title=["Phenograph Clusters"], save='_Lineage_Clusters.svg')
+sc.pl.umap(adata_lineage, color=['pheno_leiden'],  title=["Phenograph Clusters"], save='_Lineage_Clusters.svg')
 
 sc.pl.matrixplot(
     adata_lineage, 
@@ -154,6 +154,10 @@ sc.pl.matrixplot(
     swap_axes=True,
     save='_TMA_31markers_coarse_check.svg'
 )
+
+sc.tl.rank_genes_groups(adata_lineage, groupby='pheno_leiden', method='t-test')
+result_df_full = pd.DataFrame(adata_lineage.uns['rank_genes_groups']['names']).head(10)
+result_df_full.to_csv('./1-DataPre/cluster_markers_top10.csv')
 
 
 CT_1_mapping = {
