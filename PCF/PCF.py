@@ -19,7 +19,17 @@ import scanpy.external as sce
 from joblib import parallel_backend
 from sklearn.metrics import adjusted_rand_score
 import scipy.sparse as sparse
-
+sc.set_figure_params(
+    scanpy=True, 
+    dpi=100,               # 屏幕显示：刚好
+    dpi_save=300,          # 保存质量：出版级
+    vector_friendly=True,  # 重点：防止 PDF 导出后卡顿
+    fontsize=12,           # 字体：适中，AI里好调
+    figsize=(5, 5),        # 尺寸：正方形，美观
+    format='pdf',          # 默认保存为 pdf 矢量图
+    facecolor='white',     # 背景：纯白
+    ipython_format='retina'# 高清渲染
+)
 warnings.filterwarnings('ignore')
 sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
 
@@ -132,7 +142,7 @@ adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
 adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
 # 渲染保存大类聚类图
-sc.pl.umap(adata_lineage, color=['pheno_leiden'], palette='tab20b', title=["Phenograph Clusters"], save='_Lineage_Clusters.svg')
+sc.pl.umap(adata_lineage, color=['pheno_leiden'], palette='tab20b', title=["Phenograph Clusters"])
 
 # 6. 生成第一阶段质控检查热图
 sc.pl.matrixplot(
