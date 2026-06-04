@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Created on Tue Jun  2 20:49:53 2026
+Created on Thu Jun  4 06:48:59 2026
 
 @author: Jing
 """
@@ -31,62 +31,67 @@ else:
 
 # 备份最原始的完整对象
 adata_full = adata.copy()
+os.makedirs("1-DataPre",exist_ok=True)
+adata.write('./1-DataPre/adata_raw.h5ad')
+adata=sc.read('./1-DataPre/adata_raw.h5ad')
 
 lineage_markers = [
-    "Pan-Cytokeratin", "EpCAM", "E-cadherin","Keratin 8/18", "CD56",
-    "CD31", "CD34", "Podoplanin", "SMA", "CD45", "CD3e", "CD4", "CD8", "FOXP3", 
-    "CD20", "CD79a", "CD21", "CD38", "CD68", "CD163", "CD206", "CD14", "CD11b", 
-    "MPO", "CD66", "CD11c", "HLA-DR", "CD209"
+    "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18",  # 上皮/肿瘤
+    "CD31", "CD34", "Podoplanin",                                                      # 内皮
+    "SMA",                                                                             # 间质/成纤维
+    "CD45",                                                                            # 全白细胞
+    "CD3e", "CD4", "CD8", "FOXP3",                                                     # T细胞
+    "CD20", "CD79a", "CD21", "CD38",                                                   # B细胞/浆细胞
+    "CD68", "CD163", "CD206", "CD14", "CD11b", "MPO", "CD66",                          # 髓系细胞
+    "CD11c",  "CD209"                                                        # 树突/提呈                                                                   # NK细胞
 ]
+
+
 adata_lineage = adata_full[:, adata_full.var_names.isin(lineage_markers)].copy()
-# 2. 严格按 sample（TMA批次）切分并进行双重标准化
-samples = adata_lineage.obs['orig.ident'].unique()
+
+
+# 3. 按 TMA 样本独立进行全量双重标准化（严格还原参考代码）
+samples = adata_lineage.obs['sample'].unique()
 adata_list = []
 
-print("正在对 250 万细胞进行全量双重标准化...")
+print("正在对 251.7 万细胞进行全量 arcsinh + 双重 Z-score 标准化...")
 for s in samples:
-    sub_ad = adata_lineage[adata_lineage.obs['orig.ident'] == s].copy()
-    # 步骤 A: 经典反双曲正弦归一化
+    sub_ad = adata_lineage[adata_lineage.obs['sample'] == s].copy()
     pm.tl.normalize_arcsinh(sub_ad, cofactor=150, inplace=True)
-    # 步骤 B: 标志物维度的 scale
     sc.pp.scale(sub_ad)
-    # 步骤 C: 严格还原原代码：沿着 axis=1 对每个细胞内部的所有蛋白进行 zscore
-    sub_ad.X = stats.zscore(sub_ad.X, axis=1)
+    sub_ad.X = stats.zscore(sub_ad.X, axis=1) # 细胞内标准化，消除细胞自发荧光和大小差异
     adata_list.append(sub_ad)
 
-# 重新纵向拼接
 adata_lineage = adata_list[0].concatenate(adata_list[1:], join='outer')
-print("全量数据标准化完成。Shape:", adata_lineage.shape)
 
-
-# 主成分降维
-sc.tl.pca(adata_lineage, n_comps=15)
-
-# 开启全核心并发运行 Harmony 去除 TMA 批次效应
-print("开始全量 Harmony 整合（去批次）...")
-with parallel_backend('threading', n_jobs=-1):
-    sc.external.pp.harmony_integrate(adata_lineage, key='sample', max_iter_harmony=40)
-
-# 严格保留未校正的 PCA，并用校正后的坐标覆盖 X_pca
-adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
-adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
 
 if 'cell_ID' in adata_lineage.obs.columns:
     adata_lineage.obs = adata_lineage.obs.rename(columns={'cell_ID': 'cell_ID_col'})
 
+# 2. 清除索引的名字，彻底不让它占用 'cell_ID' 这个字符串
 adata_lineage.obs.index.name = None
+
+# 3. 顺便做一个工业级体检：检查 obs 里有没有其他非结构化、h5ad不支持的对象（比如字典或特殊对象）
+# 有时候前文处理完会留下遗留类型，将其全部强制转换成标准类型
 for col in adata_lineage.obs.columns:
     if adata_lineage.obs[col].dtype == 'object':
         adata_lineage.obs[col] = adata_lineage.obs[col].astype(str)
-
-# 4. 确保保存的文件夹确实存在（1-DataPre 文件夹）
-os.makedirs('./1-DataPre', exist_ok=True)
+        
 import anndata as ad
 ad.settings.allow_write_nullable_strings = True
-adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
-adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
+os.makedirs('./1-DataPre', exist_ok=True)
+adata_lineage.write('./1-DataPre/adata_lineage.h5ad')        
 
-import phenograph
+# 4. 降维与 Harmony 去批次整合
+sc.tl.pca(adata_lineage, n_comps=20) # 标志物增加，建议主成分增加到 20 维
+print("开始 Harmony 跨样本阵列对齐...")
+with parallel_backend('threading', n_jobs=-1):
+    sc.external.pp.harmony_integrate(adata_lineage, key='sample', max_iter_harmony=40)
+
+adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
+adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
+
+# 5. 运行大规模 PhenoGraph 聚类（设置较小的 resolution 避免分出太多碎簇）
 def calc_cluster_characteristics(k, PCA):
     results = pd.Series(dtype='float64')
     results['k'] = k
@@ -101,65 +106,47 @@ def calc_cluster_characteristics(k, PCA):
     results['components'], _ = sparse.csgraph.connected_components(results['graph'], directed=False)
     return results
 
-print("开始在大规模数据集上探索鲁棒 k 值...")
-ks = np.arange(15, 61, 15)  # 250万数据下步长设大（如15, 30, 45, 60）以保证内存安全
-with parallel_backend('threading', n_jobs=-1):
-    cluster_chars_list = [calc_cluster_characteristics(k, adata_lineage.obsm['X_pca']) for k in ks]
-    
-cluster_characteristics = pd.concat(cluster_chars_list, axis=1).transpose()
-
-
- 
-# 计算 调整兰德系数 (ARI) 矩阵
-n = len(ks)
-Rand_indices = pd.DataFrame(np.zeros((n, n)), index=ks, columns=ks)
-Rand_indices.index.name = 'k1'
-Rand_indices.columns.name = 'k2'
-
+ks = np.arange(10, 30, 5)  
+with parallel_backend('threading', n_jobs=64):
+    cluster_chars_list = [calc_cluster_characteristics(k, adata.obsm['X_pca']) for k in ks]
+cluster_characteristics = pd.concat(cluster_chars_list, axis = 1).transpose()
+# 计算不同 k 值下聚类结果的 调整兰德系数 (Adjusted Rand Score, ARI)
+# ARI 越接近 1，说明两种 k 值下划分出来的细胞群结构越稳定
+Rand_indices = pd.DataFrame(np.zeros((n,n)), index = ks, columns = ks)
 for i in range(n):
     for j in range(n):
         Rand_indices.iloc[i, j] = adjusted_rand_score(
             cluster_characteristics['communities'][i], 
             cluster_characteristics['communities'][j]
         )
+        
+plt.figure(figsize = (8,8))
+sns.heatmap(Rand_indices, cmap=('coolwarm'), square=True, vmin=0, vmax=1).invert_yaxis()
+# ... 省略部分画图代码
+plt.savefig('CT_rand.svg')
 
-# 绘制并保存最优参数热图
-plt.figure(figsize=(6, 6))
-sns.heatmap(Rand_indices, cmap='coolwarm', square=True, vmin=0, vmax=1).invert_yaxis()
-plt.title('Adjusted Rand Score (Lineage)')
-plt.savefig('Lineage_k_optimization.svg')
+sc.external.tl.phenograph(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
 
-print("执行正式全量系谱聚类 (PhenoGraph)...")
-# 严格遵循原作者：基于 leiden 算法变体，分辨率0.2
-sce.tl.phenograph(adata_lineage, clustering_algo='leiden', resolution_parameter=0.2, n_jobs=-1, k=15)
 
-# 清理超大图邻接矩阵以释放内存
-if 'pheno_jaccard_ig' in adata_lineage.obsp:
-    del adata_lineage.obsp['pheno_jaccard_ig']
-
-# 建立用于可视化的二维 UMAP（用未校正的 X_pca_d 观察初始空间结构）
-print("生成大图近邻与 UMAP 可视化...")
-sc.pp.neighbors(adata_lineage, n_neighbors=15, n_pcs=10, use_rep='X_pca_d')
-sc.tl.umap(adata_lineage)
+adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
+adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
 # 渲染保存大类聚类图
-sc.pl.umap(adata_lineage, color=['pheno_leiden'],  title=["Phenograph Clusters"], save='_Lineage_Clusters.svg')
+sc.pl.umap(adata_lineage, color=['pheno_leiden'], palette='tab20b', title=["Phenograph Clusters"], save='_Lineage_Clusters.svg')
 
+# 6. 生成第一阶段质控检查热图
 sc.pl.matrixplot(
     adata_lineage, 
-    var_names=lineage_markers, 
+    var_names=final_gastric_nec_markers, 
     groupby='pheno_leiden', 
     cmap="coolwarm", 
     standard_scale='var', 
     swap_axes=True,
-    save='_TMA_31markers_coarse_check.svg'
+    save='_Gastric_NEC_Lineage_Coarse.png'  # <-- 改为 png，甚至可以加上 dpi=150 限制分辨率
 )
 
-sc.tl.rank_genes_groups(adata_lineage, groupby='pheno_leiden', method='t-test')
-result_df_full = pd.DataFrame(adata_lineage.uns['rank_genes_groups']['names']).head(10)
-result_df_full.to_csv('./1-DataPre/cluster_markers_top10.csv')
 
-
+# 假设根据你给出的抗体，映射关系如下（请务必根据实际热图修改）：
 CT_1_mapping = {
     0: 'Tumour',         # Pan-Cytokeratin+ / EpCAM+
     1: 'Stroma',         # SMA+ / Vimentin+
@@ -175,6 +162,7 @@ adata_lineage.obs['CT_1'] = adata_lineage.obs['pheno_leiden'].map(CT_1_mapping).
 # 将大类标签和 UMAP 坐标安全合入完整大表中
 adata_full.obs['CT_1'] = adata_lineage.obs['CT_1']
 adata_full.obsm['X_umap_lineage'] = adata_lineage.obsm['X_umap']
+
 
 print("开始进行 T 细胞全量二级细分...")
 # 1. 捞出所有被归为 T 细胞的完整通道切片
@@ -247,12 +235,12 @@ def phenotype_mac(adata_mac):
     adata_mac.obs['mac_types'].fillna('Macrophage_base', inplace=True)
     return adata_mac
 
-print("正在对髓系群体执行基于先验知识的规则阈值分型...")
 adata_mac_sub = adata_full[adata_full.obs['CT_1'] == 'Macrophage'].copy()
 adata_mac_sub = phenotype_mac(adata_mac_sub)
 
 # 拼回总表
 adata_full.obs = pd.merge(adata_full.obs, adata_mac_sub[['cell_ID', 'mac_types']], on='cell_ID', how='left')
+
 
 print("正在执行多层级多米诺标签合并...")
 # 提取大类列、T细胞细分列、巨噬细胞细分列
@@ -279,11 +267,35 @@ print(adata_full.obs['CT_final'].value_counts())
 # 保存最终无损的全量单细胞空间大对象
 adata_full.write('TMA_162_Full_Processed.h5ad')
 
+# 筛选覆盖全细胞谱系的核心展示抗体
+ct_final_markers = [
+    'Pan-Cytokeratin', 'EpCAM', 'E-cadherin', 'Ki67', 'PCNA',
+    'CD3e', 'CD4', 'FOXP3', 'CD8', 'PD-1', 'Granzyme B', 'LAG3',
+    'CD20', 'CD79a', 'CD68', 'CD163', 'CD206', 'iNOS', 'CD11c',
+    'CD31', 'CD34', 'SMA', 'Vimentin', 'Collagen IV'
+]
 
+# 1. 终极层级堆叠小提琴图
+sc.pl.stacked_violin(
+    adata_full, 
+    var_names=ct_final_markers, 
+    groupby='CT_final',
+    standard_scale='obs', 
+    cmap="seismic",
+    swap_axes=True,
+    save='_Final_TMA_CellTypes_Violin.svg'
+)
 
-
-
-
-
-
+# 2. 终极谱系表达丰度热图
+sc.pl.matrixplot(
+    adata_full, 
+    var_names=ct_final_markers, 
+    groupby='CT_final', 
+    dendrogram=True, 
+    cmap="coolwarm", 
+    standard_scale='var', 
+    swap_axes=True,
+    save='_Final_TMA_CellTypes_Matrix.svg'
+)
+print("所有核心分析已全部完成，结果已输出为矢量图！")
 
