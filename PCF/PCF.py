@@ -1,3 +1,11 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Created on Fri Jun  5 21:23:22 2026
+
+@author: jing
+"""
+
 # -*- coding: utf-8 -*-
 """
 Created on Thu Jun  4 06:48:59 2026
@@ -33,11 +41,6 @@ sc.set_figure_params(
 warnings.filterwarnings('ignore')
 sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
 
-# 确保 cell_ID 唯一并作为索引
-if 'cell_ID' in adata.obs.columns:
-    adata.obs.index = adata.obs['cell_ID'].astype(str)
-else:
-    adata.obs['cell_ID'] = adata.obs.index.astype(str)
 
 # 备份最原始的完整对象
 adata_full = adata.copy()
@@ -46,7 +49,7 @@ adata.write('./1-DataPre/adata_raw.h5ad')
 adata=sc.read('./1-DataPre/adata_raw.h5ad')
 
 lineage_markers = [
-    "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18",  # 上皮/肿瘤
+    "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 'CD56', # 上皮/肿瘤
     "CD31", "CD34", "Podoplanin",                                                      # 内皮
     "SMA",                                                                             # 间质/成纤维
     "CD45",                                                                            # 全白细胞
@@ -61,31 +64,18 @@ adata_lineage = adata_full[:, adata_full.var_names.isin(lineage_markers)].copy()
 
 
 # 3. 按 TMA 样本独立进行全量双重标准化（严格还原参考代码）
-samples = adata_lineage.obs['sample'].unique()
+samples = adata_lineage.obs['orig.ident'].unique()
 adata_list = []
 
 print("正在对 251.7 万细胞进行全量 arcsinh + 双重 Z-score 标准化...")
 for s in samples:
-    sub_ad = adata_lineage[adata_lineage.obs['sample'] == s].copy()
+    sub_ad = adata_lineage[adata_lineage.obs['orig.ident'] == s].copy()
     pm.tl.normalize_arcsinh(sub_ad, cofactor=150, inplace=True)
     sc.pp.scale(sub_ad)
-    sub_ad.X = stats.zscore(sub_ad.X, axis=1) # 细胞内标准化，消除细胞自发荧光和大小差异
     adata_list.append(sub_ad)
 
 adata_lineage = adata_list[0].concatenate(adata_list[1:], join='outer')
 
-
-if 'cell_ID' in adata_lineage.obs.columns:
-    adata_lineage.obs = adata_lineage.obs.rename(columns={'cell_ID': 'cell_ID_col'})
-
-# 2. 清除索引的名字，彻底不让它占用 'cell_ID' 这个字符串
-adata_lineage.obs.index.name = None
-
-# 3. 顺便做一个工业级体检：检查 obs 里有没有其他非结构化、h5ad不支持的对象（比如字典或特殊对象）
-# 有时候前文处理完会留下遗留类型，将其全部强制转换成标准类型
-for col in adata_lineage.obs.columns:
-    if adata_lineage.obs[col].dtype == 'object':
-        adata_lineage.obs[col] = adata_lineage.obs[col].astype(str)
         
 import anndata as ad
 ad.settings.allow_write_nullable_strings = True
@@ -96,10 +86,12 @@ adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
 sc.tl.pca(adata_lineage, n_comps=20) # 标志物增加，建议主成分增加到 20 维
 print("开始 Harmony 跨样本阵列对齐...")
 with parallel_backend('threading', n_jobs=-1):
-    sc.external.pp.harmony_integrate(adata_lineage, key='sample', max_iter_harmony=40)
+    sc.external.pp.harmony_integrate(adata_lineage, key='orig.ident', max_iter_harmony=40)
 
 adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
 adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
+
+
 
 # 5. 运行大规模 PhenoGraph 聚类（设置较小的 resolution 避免分出太多碎簇）
 def calc_cluster_characteristics(k, PCA):
@@ -136,19 +128,29 @@ sns.heatmap(Rand_indices, cmap=('coolwarm'), square=True, vmin=0, vmax=1).invert
 plt.savefig('CT_rand.svg')
 
 sc.external.tl.phenograph(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
+sc.tl.leiden(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
 
+sc.pp.neighbors(adata_lineage, n_neighbors=15, use_rep='X_pca_harmony')
+sc.tl.leiden(
+    adata_lineage, 
+    resolution=0.1, 
+    key_added='leiden', 
+    flavor='igraph', 
+    n_iterations=2, 
+    directed=False
+)
 
 adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
 adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
 # 渲染保存大类聚类图
-sc.pl.umap(adata_lineage, color=['pheno_leiden'], palette='tab20b', title=["Phenograph Clusters"])
+sc.pl.umap(adata_lineage, color=['leiden'], palette='tab20b', title=["Phenograph Clusters"])
 
 # 6. 生成第一阶段质控检查热图
 sc.pl.matrixplot(
     adata_lineage, 
-    var_names=final_gastric_nec_markers, 
-    groupby='pheno_leiden', 
+    var_names=lineage_markers , 
+    groupby='leiden', 
     cmap="coolwarm", 
     standard_scale='var', 
     swap_axes=True,
