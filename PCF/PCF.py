@@ -10,7 +10,7 @@ import scipy.stats as stats
 import pytometry as pm
 import scanpy.external as sce
 from joblib import parallel_backend
-
+import copy
 # ----------------- 全局参数设置 -----------------
 sc.set_figure_params(
     scanpy=True, 
