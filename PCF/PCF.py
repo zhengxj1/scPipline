@@ -1,18 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Created on Fri Jun  5 21:23:22 2026
-
-@author: jing
-"""
-
-# -*- coding: utf-8 -*-
-"""
-Created on Thu Jun  4 06:48:59 2026
-
-@author: Jing
-"""
-
 import os
 import warnings
 import numpy as np
@@ -25,8 +10,8 @@ import scipy.stats as stats
 import pytometry as pm
 import scanpy.external as sce
 from joblib import parallel_backend
-from sklearn.metrics import adjusted_rand_score
-import scipy.sparse as sparse
+
+# ----------------- 全局参数设置 -----------------
 sc.set_figure_params(
     scanpy=True, 
     dpi=100,               # 屏幕显示：刚好
@@ -39,107 +24,100 @@ sc.set_figure_params(
     ipython_format='retina'# 高清渲染
 )
 warnings.filterwarnings('ignore')
-sc.set_figure_params(scanpy=True, dpi=80, dpi_save=400)
 
-
-# 备份最原始的完整对象
-adata_full = adata.copy()
+# ----------------- 1. 数据加载与预处理 -----------------
 os.makedirs("1-DataPre",exist_ok=True)
 adata.write('./1-DataPre/adata_raw.h5ad')
 adata=sc.read('./1-DataPre/adata_raw.h5ad')
+adata_full = adata.copy()
 
-lineage_markers = [
-    "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 'CD56', # 上皮/肿瘤
-    "CD31", "CD34", "Podoplanin",                                                      # 内皮
-    "SMA",                                                                             # 间质/成纤维
-    "CD45",                                                                            # 全白细胞
-    "CD3e", "CD4", "CD8", "FOXP3",                                                     # T细胞
-    "CD20", "CD79a", "CD21", "CD38",                                                   # B细胞/浆细胞
-    "CD68", "CD163", "CD206", "CD14", "CD11b", "MPO", "CD66",                          # 髓系细胞
-    "CD11c",  "CD209"                                                        # 树突/提呈                                                                   # NK细胞
-]
-
-
-adata_lineage = adata_full[:, adata_full.var_names.isin(lineage_markers)].copy()
-
-
-# 3. 按 TMA 样本独立进行全量双重标准化（严格还原参考代码）
-samples = adata_lineage.obs['orig.ident'].unique()
+samples = adata_full.obs['orig.ident'].unique()
 adata_list = []
-
-print("正在对 251.7 万细胞进行全量 arcsinh + 双重 Z-score 标准化...")
 for s in samples:
-    sub_ad = adata_lineage[adata_lineage.obs['orig.ident'] == s].copy()
+    # 提取完整特征的子集
+    sub_ad = adata_full[adata_full.obs['orig.ident'] == s].copy()
     pm.tl.normalize_arcsinh(sub_ad, cofactor=150, inplace=True)
     sc.pp.scale(sub_ad)
     adata_list.append(sub_ad)
 
-adata_lineage = adata_list[0].concatenate(adata_list[1:], join='outer')
+# 使用 ad.concat 拼接 (比较老的 .concatenate 更好，不容易丢失 obs 信息)
+adata_processed = ad.concat(adata_list, join='outer')
+adata_processed.obs_names_make_unique() # 确保细胞名不重复
 
-        
-import anndata as ad
-ad.settings.allow_write_nullable_strings = True
-os.makedirs('./1-DataPre', exist_ok=True)
-adata_lineage.write('./1-DataPre/adata_lineage.h5ad')        
+marker_panels = {
+    "Panel_All": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 'CD56',
+        "CD31", "CD34", "Podoplanin", "SMA", "CD45", "CD3e", "CD4", "CD8", 
+        "FOXP3", "CD20", "CD79a", "CD21", "CD38", "CD68", "CD163", "CD206", 
+        "CD14", "CD11b", "MPO", "CD66", "CD11c", "CD209"
+    ],
+    "Panel_Epi_Stroma": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "CD31", "SMA", "Podoplanin"
+    ],
+    "Panel_Immune": [
+        "CD45", "CD3e", "CD8", "FOXP3", "CD68", "CD163", "CD11b", "CD20"
+    ]
+}
 
-# 4. 降维与 Harmony 去批次整合
+# ----------------- 3. 循环遍历降维聚类 -----------------
+for panel_name, markers in marker_panels.items():
+    valid_markers = [m for m in markers if m in adata_processed.var_names]
+    adata_processed.var['highly_variable'] = adata_processed.var_names.isin(valid_markers)
+    # 降维 (通过 use_highly_variable=True，让 PCA 仅基于选定的 Markers 进行计算)
+    sc.tl.pca(adata_processed, n_comps=20, use_highly_variable=True)
+    with parallel_backend('threading', n_jobs=-1):
+        sce.pp.harmony_integrate(adata_processed, key='orig.ident', max_iter_harmony=40)
+    sc.pp.neighbors(adata_processed, n_neighbors=15, use_rep='X_pca_harmony')
+    sc.tl.leiden(
+        adata_processed, 
+        resolution=0.1, 
+        key_added=f'leiden_{panel_name}',  # 为每个组合保存独立的聚类结果列
+        flavor='igraph', 
+        n_iterations=2, 
+        directed=False
+    )
+    
+    sc.tl.umap(adata_processed)
+    adata_processed.obsm[f'X_pca_{panel_name}'] = adata_processed.obsm['X_pca'].copy()
+    adata_processed.obsm[f'X_pca_harmony_{panel_name}'] = adata_processed.obsm['X_pca_harmony'].copy()
+    adata_processed.obsm[f'X_umap_{panel_name}'] = adata_processed.obsm['X_umap'].copy()
+    
+    sc.pl.embedding(
+        adata_processed, 
+        basis=f'X_umap_{panel_name}', 
+        color=[f'leiden_{panel_name}'], 
+        palette='tab20b', 
+        title=[f"Phenograph Clusters - {panel_name}"]
+    )
+    
+    # 生成质控检查热图
+    sc.pl.matrixplot(
+        adata_processed, 
+        var_names=valid_markers, 
+        groupby=f'leiden_{panel_name}', 
+        cmap="coolwarm", 
+        standard_scale='var', 
+        swap_axes=True,
+        title=f"Marker Expression: {panel_name}",
+        save=f'_Gastric_NEC_Lineage_{panel_name}.png' 
+    )
+
+# 此时的对象中包含了所有的基因，以及多个 Leiden 结果和多个 UMAP 坐标系
+adata_processed.write('./1-DataPre/adata_multi_panels_tested.h5ad')
+
+# 原版
 sc.tl.pca(adata_lineage, n_comps=20) # 标志物增加，建议主成分增加到 20 维
 print("开始 Harmony 跨样本阵列对齐...")
 with parallel_backend('threading', n_jobs=-1):
     sc.external.pp.harmony_integrate(adata_lineage, key='orig.ident', max_iter_harmony=40)
 
 adata_lineage.obsm['X_pca_d'] = adata_lineage.obsm['X_pca'].copy()
-adata_lineage.obsm['X_pca'] = adata_lineage.obsm['X_pca_harmony'].copy()
 
+os.makedirs('./1-DataPre', exist_ok=True)
+adata_lineage.write('./1-DataPre/adata_lineage.h5ad')        
 
-
-# 5. 运行大规模 PhenoGraph 聚类（设置较小的 resolution 避免分出太多碎簇）
-def calc_cluster_characteristics(k, PCA):
-    results = pd.Series(dtype='float64')
-    results['k'] = k
-    # 核心修改：指定使用 hnsw 算法（如果报错，请先在环境里 pip install hnswlib）
-    # 如果 phenograph 版本不支持此参数，它会自动降级，但新版全面支持高效近邻库
-    results['communities'], results['graph'], results['Q'] = phenograph.cluster(
-        PCA, 
-        k=k, 
-        neighbor_algo='hnsw', # 强行使用近似最近邻图，瞬间完成
-        n_jobs=-1
-    )
-    results['components'], _ = sparse.csgraph.connected_components(results['graph'], directed=False)
-    return results
-
-ks = np.arange(10, 30, 5)  
-with parallel_backend('threading', n_jobs=64):
-    cluster_chars_list = [calc_cluster_characteristics(k, adata.obsm['X_pca']) for k in ks]
-cluster_characteristics = pd.concat(cluster_chars_list, axis = 1).transpose()
-# 计算不同 k 值下聚类结果的 调整兰德系数 (Adjusted Rand Score, ARI)
-# ARI 越接近 1，说明两种 k 值下划分出来的细胞群结构越稳定
-Rand_indices = pd.DataFrame(np.zeros((n,n)), index = ks, columns = ks)
-for i in range(n):
-    for j in range(n):
-        Rand_indices.iloc[i, j] = adjusted_rand_score(
-            cluster_characteristics['communities'][i], 
-            cluster_characteristics['communities'][j]
-        )
-        
-plt.figure(figsize = (8,8))
-sns.heatmap(Rand_indices, cmap=('coolwarm'), square=True, vmin=0, vmax=1).invert_yaxis()
-# ... 省略部分画图代码
-plt.savefig('CT_rand.svg')
-
-sc.external.tl.phenograph(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
-sc.tl.leiden(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
-
-sc.pp.neighbors(adata_lineage, n_neighbors=15, use_rep='X_pca_harmony')
-sc.tl.leiden(
-    adata_lineage, 
-    resolution=0.1, 
-    key_added='leiden', 
-    flavor='igraph', 
-    n_iterations=2, 
-    directed=False
-)
-
+#sc.external.tl.phenograph(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
+#sc.tl.leiden(adata_lineage, clustering_algo='leiden', resolution_parameter=0.1, n_jobs=-1, k=15)
 adata_lineage.write('./1-DataPre/adata_lineage.h5ad')
 adata_lineage=sc.read('./1-DataPre/adata_lineage.h5ad')
 
@@ -154,7 +132,7 @@ sc.pl.matrixplot(
     cmap="coolwarm", 
     standard_scale='var', 
     swap_axes=True,
-    save='_Gastric_NEC_Lineage_Coarse.png'  # <-- 改为 png，甚至可以加上 dpi=150 限制分辨率
+    save='_Gastric_NEC_Lineage_Coarse.png' 
 )
 
 
