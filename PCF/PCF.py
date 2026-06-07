@@ -73,7 +73,8 @@ marker_panels = {
     ],
     "Panel2": [
         "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
-        "CD31", "CD34", "Podoplanin", "SMA",
+        "CD31", "CD34", "Podoplanin", 
+        "SMA","Vimentin", "Caveolin", "Collagen IV"，
         "CD45", "CD3e", "CD4", "CD8", 
         "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
         "CD20", "CD21",
