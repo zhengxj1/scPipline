@@ -119,7 +119,7 @@ marker_panels = {
     "Panel1": [
         "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
         "CD45", "CD3e", "CD4", "CD8", 
-        "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
+        "CD68", "CD14", "CD11b", "MPO", "CD66", "CD11c", 
         "CD20", "CD21",
         "CD38",  "CD79a"
     ],
@@ -128,7 +128,28 @@ marker_panels = {
         "CD31", "CD34", "Podoplanin", 
         "SMA","Vimentin", "Caveolin", "Collagen IV",
         "CD45", "CD3e", "CD4", "CD8", 
-        "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
+        "CD68", "CD14", "CD11b", "MPO", "CD66", "CD11c", 
+        "CD20", "CD21",
+        "CD38",  "CD79a"
+    ]
+}
+
+marker_panels = {
+    "Panel1": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
+        "CD31", "CD34", "Podoplanin", 
+        "SMA",
+        "CD45", "CD3e", "CD4", "CD8", 
+        "CD68", "CD14", "CD11b", "MPO", "CD66", "CD11c", 
+        "CD20", "CD21",
+        "CD38",  "CD79a"
+    ],
+    "Panel2": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
+        "CD31", "CD34", "Podoplanin", 
+        "SMA","Caveolin", 
+        "CD45", "CD3e", "CD4", "CD8", 
+        "CD68", "CD14", "CD11b", "MPO", "CD66", "CD11c", 
         "CD20", "CD21",
         "CD38",  "CD79a"
     ]
@@ -224,7 +245,8 @@ for panel_name, markers in marker_panels.items():
 # 此时的对象中包含了所有的基因，以及多个 Leiden 结果和多个 UMAP 坐标系
 adata_processed.write('./1-DataPre/adata_multi_panels_tested.h5ad')
 
-target_panel = "Panel_All"
+target_panel = "Panel1"
+target_panel = "Panel2"
 # 画出并排的 UMAP 图进行对比
 sc.pl.embedding(
     adata_processed, 
@@ -244,7 +266,8 @@ sc.pl.embedding(
 
 # 对比两种策略下，各个 Marker 的表达热图
 sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], groupby=f'leiden_{target_panel}_PCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="PCA Strategy")
-sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], groupby=f'leiden_{target_panel}_noPCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="No-PCA Strategy"
+sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], 
+                 groupby=f'leiden_{target_panel}_noPCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="No-PCA Strategy")
                  
                  
 # 原版
