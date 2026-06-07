@@ -1,3 +1,11 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Created on Sun Jun  7 17:08:59 2026
+
+@author: jing
+"""
+
 import os
 import warnings
 import numpy as np
@@ -11,6 +19,8 @@ import pytometry as pm
 import scanpy.external as sce
 from joblib import parallel_backend
 import copy
+import scipy.sparse as sparse
+
 # ----------------- 全局参数设置 -----------------
 sc.set_figure_params(
     scanpy=True, 
@@ -44,37 +54,79 @@ for s in samples:
 adata_processed = ad.concat(adata_list, join='outer')
 adata_processed.obs_names_make_unique() # 确保细胞名不重复
 
-#计算marker相关性
+#计算marker相关
+all_potential_markers=adata_processed.var_names
 marker_data = adata_processed[:, all_potential_markers].to_df()
 # 2. 计算 Spearman 相关性矩阵
 # 推荐单细胞/CyTOF数据使用 Spearman，因为它对非正态分布和异常值更鲁棒
 corr_matrix = marker_data.corr(method='spearman')
 # 3. 绘制层次聚类热图
-sns.set_context("paper", font_scale=1.2)
+sns.set_context("paper", font_scale=1.0) 
+
 g = sns.clustermap(
     corr_matrix, 
-    cmap='RdBu_r',       # 红蓝配色，红色正相关，蓝色负相关
+    cmap='RdBu_r',       
     center=0, 
-    figsize=(12, 12), 
+    figsize=(12, 12),     # 如果 marker 超过 50 个，建议放大到 (15, 15) 或以上
     linewidths=0.5,
-    annot=False          # 如果 marker 不多，可以改为 True 显示具体数值
+    annot=False,
+    xticklabels=True,     # [关键修改] 强制显示所有 X 轴标签
+    yticklabels=True      # [关键修改] 强制显示所有 Y 轴标签
 )
-plt.title("Marker Expression Correlation Network", pad=20)
+# 2. 获取热图的坐标轴对象，对标签文字进行旋转和排版优化
+plt.setp(
+    g.ax_heatmap.get_xticklabels(), 
+    rotation=45,          # 倾斜 45 度
+    ha="right",           # 右对齐，防止倾斜后文字戳进图里
+    rotation_mode="anchor",
+    fontsize=10           # 单独设置标签字体大小，如果还是挤可以调到 8 或 9
+)
+plt.setp(
+    g.ax_heatmap.get_yticklabels(), 
+    rotation=0,           # Y轴保持水平
+    fontsize=10
+)
+
+# 3. [关键修改] Clustermap 正确的加标题方式
+g.fig.suptitle("Marker Expression Correlation Network", y=1.02, fontsize=14)
+
 plt.show()
+
+# 1. 使用所有备选特征跑一次 PCA
+adata_processed.var['highly_variable'] = adata_processed.var_names.isin(all_potential_markers)
+sc.tl.pca(adata_processed, n_comps=10, use_highly_variable=True)
+
+# 2. 绘制前几个主成分的特征权重图
+sc.pl.pca_loadings(adata_processed, components='1,2,3,4,5', save='_PCA_Loadings.pdf')
+
+# 3. (可选) 用代码把权重最大的 Marker 提取出来
+top_markers = set()
+for pc in range(5):  # 查看前5个主成分
+    pc_name = f'PC{pc+1}'
+    # 按绝对值排序，找出对该 PC 贡献最大的前 5 个特征
+    top_genes = adata_processed.varm['PCs'][:, pc]
+    gene_names = adata_processed.var_names[adata_processed.var['highly_variable']]
+    
+    # 组合成 DataFrame 并取绝对值 Top 5
+    df_pc = pd.DataFrame({'Gene': gene_names, 'Weight': abs(top_genes)})
+    df_pc = df_pc.sort_values(by='Weight', ascending=False).head(5)
+    top_markers.update(df_pc['Gene'].tolist())
+
+print(f"数据驱动筛选出的核心 Marker 组合：{list(top_markers)}")
+
 
 marker_panels = {
     "Panel1": [
         "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
-        "CD31", "CD34", "Podoplanin", "SMA",
         "CD45", "CD3e", "CD4", "CD8", 
         "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
         "CD20", "CD21",
         "CD38",  "CD79a"
     ],
     "Panel2": [
-        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 'CD56',
         "CD31", "CD34", "Podoplanin", 
-        "SMA","Vimentin", "Caveolin", "Collagen IV"，
+        "SMA","Vimentin", "Caveolin", "Collagen IV",
         "CD45", "CD3e", "CD4", "CD8", 
         "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
         "CD20", "CD21",
@@ -125,9 +177,76 @@ for panel_name, markers in marker_panels.items():
         save=f'_Gastric_NEC_Lineage_{panel_name}.png' 
     )
 
+
+for panel_name, markers in marker_panels.items():
+    print(f"\n[策略 B: No-PCA] 正在处理组合: {panel_name} ...")
+    valid_markers = [m for m in markers if m in adata_processed.var_names]
+    # 1. 提取并存入专属表达矩阵
+    X_subset = adata_processed[:, valid_markers].X
+    if sparse.issparse(X_subset):
+        X_subset = X_subset.toarray()
+        
+    basis_name_noPCA = f'X_panel_{panel_name}_raw'
+    adata_processed.obsm[basis_name_noPCA] = X_subset
+    # 2. Harmony 去批次 (直接基于表达矩阵)
+    harmony_out_noPCA = f'X_harmony_{panel_name}_noPCA'
+    with parallel_backend('threading', n_jobs=-1):
+        sce.pp.harmony_integrate(
+            adata_processed, 
+            key='orig.ident', 
+            basis=basis_name_noPCA,              # 【输入】使用纯 Marker 表达矩阵
+            adjusted_basis=harmony_out_noPCA,    # 【输出】保存为专属名称
+            max_iter_harmony=40
+        )
+        
+    # 3. 构建邻接图与聚类
+    sc.pp.neighbors(adata_processed, n_neighbors=15, use_rep=harmony_out_noPCA)
+    sc.tl.leiden(
+        adata_processed, 
+        resolution=0.1, 
+        key_added=f'leiden_{panel_name}_noPCA',  # 【输出】聚类结果命名
+        flavor='igraph', 
+        n_iterations=2, directed=False
+    )
+    
+    # 4. UMAP 降维与保存
+    sc.tl.umap(adata_processed)
+    umap_key_noPCA = f'X_umap_{panel_name}_noPCA'
+    adata_processed.obsm[umap_key_noPCA] = adata_processed.obsm['X_umap'].copy()
+    
+    # 5. 渲染可视化
+    sc.pl.embedding(
+        adata_processed, basis=umap_key_noPCA, color=[f'leiden_{panel_name}_noPCA'], 
+        palette='tab20b', title=[f"{panel_name} (No-PCA strategy)"], show=False
+    )
+    
+    
 # 此时的对象中包含了所有的基因，以及多个 Leiden 结果和多个 UMAP 坐标系
 adata_processed.write('./1-DataPre/adata_multi_panels_tested.h5ad')
 
+target_panel = "Panel_All"
+# 画出并排的 UMAP 图进行对比
+sc.pl.embedding(
+    adata_processed, 
+    basis=f'X_umap_{target_panel}_PCA', 
+    color=f'leiden_{target_panel}_PCA', 
+    title=f"{target_panel} (With PCA)",
+    palette='tab20b'
+)
+
+sc.pl.embedding(
+    adata_processed, 
+    basis=f'X_umap_{target_panel}_noPCA', 
+    color=f'leiden_{target_panel}_noPCA', 
+    title=f"{target_panel} (No PCA)",
+    palette='tab20b'
+)
+
+# 对比两种策略下，各个 Marker 的表达热图
+sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], groupby=f'leiden_{target_panel}_PCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="PCA Strategy")
+sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], groupby=f'leiden_{target_panel}_noPCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="No-PCA Strategy"
+                 
+                 
 # 原版
 sc.tl.pca(adata_lineage, n_comps=20) # 标志物增加，建议主成分增加到 20 维
 print("开始 Harmony 跨样本阵列对齐...")
