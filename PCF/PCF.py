@@ -44,18 +44,40 @@ for s in samples:
 adata_processed = ad.concat(adata_list, join='outer')
 adata_processed.obs_names_make_unique() # 确保细胞名不重复
 
+#计算marker相关性
+marker_data = adata_processed[:, all_potential_markers].to_df()
+# 2. 计算 Spearman 相关性矩阵
+# 推荐单细胞/CyTOF数据使用 Spearman，因为它对非正态分布和异常值更鲁棒
+corr_matrix = marker_data.corr(method='spearman')
+# 3. 绘制层次聚类热图
+sns.set_context("paper", font_scale=1.2)
+g = sns.clustermap(
+    corr_matrix, 
+    cmap='RdBu_r',       # 红蓝配色，红色正相关，蓝色负相关
+    center=0, 
+    figsize=(12, 12), 
+    linewidths=0.5,
+    annot=False          # 如果 marker 不多，可以改为 True 显示具体数值
+)
+plt.title("Marker Expression Correlation Network", pad=20)
+plt.show()
+
 marker_panels = {
-    "Panel_All": [
-        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 'CD56',
-        "CD31", "CD34", "Podoplanin", "SMA", "CD45", "CD3e", "CD4", "CD8", 
-        "FOXP3", "CD20", "CD79a", "CD21", "CD38", "CD68", "CD163", "CD206", 
-        "CD14", "CD11b", "MPO", "CD66", "CD11c", "CD209"
+    "Panel1": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
+        "CD31", "CD34", "Podoplanin", "SMA",
+        "CD45", "CD3e", "CD4", "CD8", 
+        "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
+        "CD20", "CD21",
+        "CD38",  "CD79a"
     ],
-    "Panel_Epi_Stroma": [
-        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "CD31", "SMA", "Podoplanin"
-    ],
-    "Panel_Immune": [
-        "CD45", "CD3e", "CD8", "FOXP3", "CD68", "CD163", "CD11b", "CD20"
+    "Panel2": [
+        "Pan-Cytokeratin", "EpCAM", "E-cadherin", "Keratin 8/18", 
+        "CD31", "CD34", "Podoplanin", "SMA",
+        "CD45", "CD3e", "CD4", "CD8", 
+        "CD68", "CD14", "CD11b", "MPO", "CD68","CD66", "CD11c", 
+        "CD20", "CD21",
+        "CD38",  "CD79a"
     ]
 }
 
