@@ -1,10 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Created on Sun Jun  7 17:08:59 2026
 
-@author: jing
-"""
 
 import os
 import warnings
@@ -20,7 +14,7 @@ import scanpy.external as sce
 from joblib import parallel_backend
 import copy
 import scipy.sparse as sparse
-
+import plotly
 # ----------------- 全局参数设置 -----------------
 sc.set_figure_params(
     scanpy=True, 
@@ -244,32 +238,85 @@ for panel_name, markers in marker_panels.items():
     
 # 此时的对象中包含了所有的基因，以及多个 Leiden 结果和多个 UMAP 坐标系
 adata_processed.write('./1-DataPre/adata_multi_panels_tested.h5ad')
+adata_compare = sc.read('./1-DataPre/adata_multi_panels_tested.h5ad')
 
 target_panel = "Panel1"
 target_panel = "Panel2"
-# 画出并排的 UMAP 图进行对比
-sc.pl.embedding(
-    adata_processed, 
-    basis=f'X_umap_{target_panel}_PCA', 
-    color=f'leiden_{target_panel}_PCA', 
-    title=f"{target_panel} (With PCA)",
-    palette='tab20b'
+# 自动遍历字典中所有的组合进行并排可视化呈现
+for panel_to_plot in marker_panels.keys():
+    sc.pl.embedding(
+        adata_compare, basis=f'X_umap_{panel_to_plot}', color=f'leiden_{panel_to_plot}', 
+        title=f"{panel_to_plot} (With PCA)", palette='tab20b'
+    )
+    
+    sc.pl.embedding(
+        adata_compare, basis=f'X_umap_{panel_to_plot}_noPCA', color=f'leiden_{panel_to_plot}_noPCA', 
+        title=f"{panel_to_plot} (No PCA)", palette='tab20b'
+    )
+    
+    sc.pl.matrixplot(
+        adata_compare, var_names=[m for m in marker_panels[panel_to_plot] if m in adata_compare.var_names], 
+        groupby=f'leiden_{panel_to_plot}', cmap="coolwarm", standard_scale='var', swap_axes=True, title=f"{panel_to_plot} - PCA Matrix"
+    )
+    sc.pl.matrixplot(
+        adata_compare, var_names=[m for m in marker_panels[panel_to_plot] if m in adata_compare.var_names], 
+        groupby=f'leiden_{panel_to_plot}_noPCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title=f"{panel_to_plot} - No-PCA Matrix"
+    )
+    
+target_strategy = f'leiden_{target_panel}'          # 如果想看 No-PCA 的结果，可以改为 f'leiden_{target_panel}_noPCA'
+
+# 1. 运行差异表达分析 (Wilcoxon 检验)
+sc.tl.rank_genes_groups(
+    adata_compare, 
+    groupby=target_strategy, 
+    method='wilcoxon', 
+    use_raw=False,       # 我们直接使用当前缩放好的表达矩阵 .X
+    key_added='rank_genes' # 将结果专门存入这个 key 中，防止与其他分析冲突
 )
 
-sc.pl.embedding(
-    adata_processed, 
-    basis=f'X_umap_{target_panel}_noPCA', 
-    color=f'leiden_{target_panel}_noPCA', 
-    title=f"{target_panel} (No PCA)",
-    palette='tab20b'
+sc.pl.rank_genes_groups_dotplot(
+    adata_compare,        # 为每个亚群提取排名前 3 的标志物进行展示
+    key='rank_genes',
+    cmap='bwr',                # 蓝-白-红 配色，红色代表高表达
+    standard_scale='var',      # 0-1 缩放，让不同丰度的蛋白可以在同一个色阶下对比
+    title=f"Top Markers per Cluster ({target_strategy})",
+    save=f'_Top_Markers_{target_strategy}.png',
+    show=True
 )
 
-# 对比两种策略下，各个 Marker 的表达热图
-sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], groupby=f'leiden_{target_panel}_PCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="PCA Strategy")
-sc.pl.matrixplot(adata_processed, var_names=marker_panels[target_panel], 
-                 groupby=f'leiden_{target_panel}_noPCA', cmap="coolwarm", standard_scale='var', swap_axes=True, title="No-PCA Strategy")
-                 
-                 
+# 3. 提取详细统计结果并保存为独立表格
+# Scanpy 提供了一个非常便捷的 API 将复杂的计算结果转为 Pandas DataFrame
+print("正在提取统计学表格...")
+marker_df = sc.get.rank_genes_groups_df(adata_compare, group=None, key='rank_genes')
+
+# 对结果进行一下整理：过滤掉没有统计学意义的噪音，按亚群和得分排序
+# 设定阈值：通常 pvals_adj < 0.05 且 logfoldchanges > 0 表示在该群中显著高表达
+significant_markers = marker_df[
+    (marker_df['pvals_adj'] < 0.05) & 
+    (marker_df['logfoldchanges'] > 0)
+].sort_values(by=['group', 'scores'], ascending=[True, False])
+
+# 4. 保存为 CSV，方便使用 Excel 打开进行细胞亚群注释 (Cell Type Annotation)
+os.makedirs('./1-DataPre/Marker_Results', exist_ok=True)
+csv_export_path = f'./1-DataPre/Marker_Results/Cluster_Markers_{target_strategy}.csv'
+marker_df.to_csv(csv_export_path, index=False)
+adata_compare.obs[target_strategy].value_counts()
+adata_compare.obs['leiden_Panel1'].value_counts()
+adata_compare.obs['leiden_Panel2'].value_counts()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # 原版
 sc.tl.pca(adata_lineage, n_comps=20) # 标志物增加，建议主成分增加到 20 维
 print("开始 Harmony 跨样本阵列对齐...")
