@@ -113,24 +113,3 @@ ln.mt.bivariate_spatial(
 # 查看显著的空间细胞通讯对
 df_comm = adata.uns['liana_res']
 print(df_comm.sort_values('pvalue').head())
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
