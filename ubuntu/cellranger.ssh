@@ -1,0 +1,40 @@
+wget https://cf.10xgenomics.com/supp/cell-exp/refdata-gex-GRCh38-2020-A.tar.gz
+tar -xvf refdata-gex-GRCh38-2020-A.tar.gz
+
+
+source sourceme.bash
+cellranger count --id=GNEC1 \
+                   --transcriptome=/home/jing/Desktop/refdata-gex-GRCh38-2020-A \
+                   --fastqs=/home/jing/Desktop/NEC1T \
+                   --sample=NEC1T-1,NEC1T-2
+
+cd /home/jing/Desktop/upperpipline/cellranger-7.2.0/
+source sourceme.bash
+cellranger count --id=GNEC2 \
+                   --transcriptome=/home/jing/Desktop/upperpipline/refdata-gex-GRCh38-2020-A \
+                   --fastqs=/home/jing/data/GNEC2 \
+                   --sample=GNEC2-1,GNEC2-2 \
+                   --output-dir=/home/jing/Desktop/upperpipline/cellranger-7.2.0/outputs/GNEC2
+
+当前文件夹下
+# 激活 cellranger 环境
+source ./sourceme.bash
+# 运行 count 命令
+/home/jing/Desktop/upperpipline/cellranger-7.2.0/cellranger count --id=GNEC1 \
+                 --transcriptome=/home/jing/Desktop/refdata-gex-GRCh38-2020-A \
+                 --fastqs=./NEC1T \
+                 --sample=NEC1T-1,NEC1T-2
+                  --nosecondary
+  
+  
+
+
+
+
+
+
+
+
+
+
+  
