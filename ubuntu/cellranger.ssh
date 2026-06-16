@@ -20,10 +20,10 @@ cellranger count --id=GNEC2 \
 # 激活 cellranger 环境
 source /home/jing/Desktop/upperpipline/cellranger-7.2.0/sourceme.bash
 # 2. 运行修正后的 cellranger 命令
-/home/jing/Desktop/upperpipline/cellranger-7.2.0/cellranger count --id=GNEC1 \
-                 --transcriptome=/home/jing/Desktop/refdata-gex-GRCh38-2020-A \
-                 --fastqs=./NEC1T \
-                 --sample=NEC1T-1,NEC1T-2 \
+/home/jing/Desktop/upperpipline/cellranger-7.2.0/cellranger count --id=P850515 \
+                 --transcriptome=/home/jing/Desktop/upperpipline/refdata-gex-GRCh38-2020-A \
+                 --fastqs=./P850515 \
+                 --sample=P850515-1,P850515-2,P850515-3,P850515-4,P850515-5,P850515-6,P850515-7 \
                  --nosecondary
   
   
