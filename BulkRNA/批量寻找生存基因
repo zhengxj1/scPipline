@@ -1,0 +1,251 @@
+# 1. 加载必要的包
+library(survival)
+library(tidyverse)
+
+# 2. 修复蛋白组的“日期基因名” (Excel 导致的经典错误)
+clinical_df=read.csv('clinical.csv')
+
+# 3. 读取并整理临床数据 (依据你提供的 clinical.csv)
+# 假设你已经读入了 clinical.csv，命名为 clinical_df
+# 我们需要提取：Patient ID、生存时间(Time)、生存状态(Status)
+clinical_clean <- clinical_df %>%
+  filter(!is.na(Time) & !is.na(Status)) %>%
+  select(Patient, Time, Status) %>%
+  mutate(
+    # 确保状态是数值型（通常 1为死亡/事件发生，0为存活/删失）
+    # 请根据你临床表里 Status 的具体定义调整
+    Status = as.numeric(as.character(Status)),
+    Time = as.numeric(as.character(Time))
+  )
+
+clinical_clean=distinct(clinical_clean,Patient,.keep_all = T)
+# 4. 定义批量 Cox 生存分析函数
+run_cox_survival <- function(exp_matrix, clinical_data, data_type = "Omics") {
+  # exp_matrix: 行是基因，列是样本(Patient ID)
+  
+  # 找到表达谱和临床数据的交集样本
+  common_samples <- intersect(colnames(exp_matrix), clinical_data$Patient)
+  message(paste("[", data_type, "] 共有样本数:", length(common_samples)))
+  
+  if(length(common_samples) == 0) {
+    stop("没有找到匹配的样本，请检查表达谱的列名是否与临床表的 Patient ID 一致！")
+  }
+  
+  # 提取交集数据并对齐
+  sub_exp <- exp_matrix[, common_samples]
+  sub_clin <- clinical_data %>% filter(Patient %in% common_samples) %>% arrange(match(Patient, common_samples))
+  
+  # 循环每个基因计算 Cox
+  results <- list()
+  genes <- rownames(sub_exp)
+  
+  for (gene in genes) {
+    gene_expr <- as.numeric(sub_exp[gene, ])
+    
+    # 构建生存对象
+    # 如果基因表达量全为常数则跳过
+    if(sd(gene_expr, na.rm = TRUE) == 0) next
+    
+    # 单因素 Cox 回归
+    res_cox <- tryCatch({
+      cox_model <- coxph(Surv(Time, Status) ~ gene_expr, data = sub_clin)
+      cox_summary <- summary(cox_model)
+      
+      # 提取 HR, p-value
+      hr <- cox_summary$coefficients[1, "exp(coef)"]
+      p_val <- cox_summary$coefficients[1, "Pr(>|z|)"]
+      
+      data.frame(Gene = gene, HR = hr, PValue = p_val, stringsAsFactors = FALSE)
+    }, error = function(e) {
+      return(NULL)
+    })
+    
+    if(!is.null(res_cox)) {
+      results[[gene]] <- res_cox
+    }
+  }
+  
+  # 合并结果并计算 FDR (BH校正)
+  df_res <- do.call(rbind, results)
+  df_res$FDR <- p.adjust(df_res$PValue, method = "BH")
+  
+  # 排序
+  df_res <- df_res %>% arrange(PValue)
+  return(df_res)
+}
+
+
+# 5. 分别对转录组和蛋白组运行生存分析
+# 运行前请确保：GNEC_TPM 和 log_data_fixed 的列名（如 P765531）能与 clinical_clean$Patient 对应上
+keep_genes <- rowSums(GNEC_TPM > 1) >= (ncol(GNEC_TPM) * 0.2)
+GNEC_TPM_filtered <- GNEC_TPM[keep_genes, ]
+
+# 2. 进行 log2(TPM + 1) 转换
+GNEC_log2_TPM <- log2(GNEC_TPM_filtered + 1)
+rna_survival_results <- run_cox_survival(GNEC_log2_TPM, clinical_clean, data_type = "Transcriptome")
+protein_survival_results <- run_cox_survival(log_data, clinical_clean, data_type = "Proteomics")
+
+
+# 6. 筛选显著差异基因 (例如 P-value < 0.05)
+significant_rna_genes <- rna_survival_results %>% filter(PValue < 0.05)
+significant_protein_genes <- protein_survival_results %>% filter(PValue < 0.05)
+
+# 查看结果
+head(significant_rna_genes)
+head(significant_protein_genes)
+
+
+common_genes <- intersect(rownames(GNEC_log2_TPM), rownames(log_data))
+run_batch_km_with_hr <- function(exp_matrix, clinical_data, genes, data_type = "Omics") {
+  
+  # 对齐样本
+  common_samples <- intersect(colnames(exp_matrix), clinical_data$Patient)
+  sub_exp <- exp_matrix[genes, common_samples, drop = FALSE]
+  sub_clin <- clinical_data %>% filter(Patient %in% common_samples) %>% arrange(match(Patient, common_samples))
+  
+  km_results <- list()
+  
+  for (gene in genes) {
+    expr <- as.numeric(sub_exp[gene, ])
+    if (sd(expr, na.rm = TRUE) == 0) next
+    
+    # 初始化统计值
+    p_med <- NA; hr_med <- NA
+    p_q75 <- NA; hr_q75 <- NA
+    
+    # ---------------- 策略 A: 中位数截断 (Median) ----------------
+    med_val <- median(expr, na.rm = TRUE)
+    # 将 Low 设为参考组(factor)，这样算出来的 HR 就是 High 对比 Low
+    group_median <- factor(ifelse(expr > med_val, "High", "Low"), levels = c("Low", "High"))
+    
+    if (length(unique(group_median)) == 2) {
+      res_cox <- tryCatch({
+        cox_mod <- coxph(Surv(Time, Status) ~ group_median, data = sub_clin)
+        cox_sum <- summary(cox_mod)
+        list(p = cox_sum$coefficients[1, "Pr(>|z|)"], hr = cox_sum$coefficients[1, "exp(coef)"])
+      }, error = function(e) NULL)
+      
+      if (!is.null(res_cox)) {
+        p_med <- res_cox$p
+        hr_med <- res_cox$hr
+      }
+    }
+    
+    # ---------------- 策略 B: 前25%高表达截断 (Q75) ----------------
+    q75_val <- quantile(expr, probs = 0.75, na.rm = TRUE)
+    group_q75 <- factor(ifelse(expr >= q75_val, "High", "Low"), levels = c("Low", "High"))
+    
+    if (length(unique(group_q75)) == 2) {
+      res_cox_q75 <- tryCatch({
+        cox_mod <- coxph(Surv(Time, Status) ~ group_q75, data = sub_clin)
+        cox_sum <- summary(cox_mod)
+        list(p = cox_sum$coefficients[1, "Pr(>|z|)"], hr = cox_sum$coefficients[1, "exp(coef)"])
+      }, error = function(e) NULL)
+      
+      if (!is.null(res_cox_q75)) {
+        p_q75 <- res_cox_q75$p
+        hr_q75 <- res_cox_q75$hr
+      }
+    }
+    
+    # 存储单个基因的结果
+    km_results[[gene]] <- data.frame(
+      Gene = gene,
+      Median_HR = hr_med,
+      Median_P = p_med,
+      Q75_HR = hr_q75,
+      Q75_P = p_q75,
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  # 合并结果并加上组学标签
+  res_df <- do.call(rbind, km_results)
+  colnames(res_df)[2:5] <- paste0(data_type, "_", colnames(res_df)[2:5])
+  return(res_df)
+}
+# ==========================================================
+# 3. 运行分析并合并多组学结果
+# ==========================================================
+
+# 分别计算转录组和蛋白组的 KM p值
+rna_km <- run_batch_km_with_hr(GNEC_log2_TPM, clinical_clean, common_genes, data_type = "RNA")
+protein_km <- run_batch_km_with_hr(log_data, clinical_clean, common_genes, data_type = "Protein")
+merged_km_results <- inner_join(rna_km, protein_km, by = "Gene")
+# 导出结果
+write.csv(merged_km_results, "Transcriptome_Proteomics_KM_Results.csv", row.names = FALSE)
+
+
+filtered_genes <- merged_km_results %>%
+  # 步骤 1：定义每种策略在双组学中是否同时显著 (P < 0.1)
+  mutate(
+    Is_Median_Significant = (RNA_Median_P < 0.1 & Protein_Median_P < 0.1),
+    Is_Q75_Significant    = (RNA_Q75_P < 0.1 & Protein_Q75_P < 0.1)
+  ) %>%
+  # 步骤 2：过滤出“至少在一种策略中，双组学同时显著”的基因
+  filter(Is_Median_Significant | Is_Q75_Significant) %>%
+  # 步骤 3：为基因打上精细分类标签，方便你写文章或汇报
+  mutate(
+    Significance_Pattern = case_when(
+      Is_Median_Significant & Is_Q75_Significant ~ "Both_Strategies_Significant",
+      Is_Median_Significant                      ~ "Only_Median_Significant",
+      Is_Q75_Significant                         ~ "Only_Q75_Significant"
+    )
+  ) %>%
+  # 移除中间逻辑列，保持表格美观
+  select(-Is_Median_Significant, -Is_Q75_Significant) %>%
+  # 按照最显著的 P 值进行排序（比如优先看转录组中位数的显著性，你可以根据需要调整）
+  arrange(pmin(RNA_Median_P, Protein_Median_P, RNA_Q75_P, Protein_Q75_P, na.rm = TRUE))
+
+# 2. 查看筛选出来的基因数量和分类计数
+message(paste("🎯 筛选出的目标基因总数:", nrow(filtered_genes)))
+print(table(filtered_genes$Significance_Pattern))
+
+consistent_omics_genes <- filtered_genes %>%
+  # 运用逻辑门过滤：必须在某一策略下，P值显著且HR同向
+  filter(
+    # 策略一：中位数显著，且中位数HR方向一致
+    (RNA_Median_P < 0.1 & Protein_Median_P < 0.1 & 
+       ((RNA_Median_HR > 1 & Protein_Median_HR > 1) | (RNA_Median_HR < 1 & Protein_Median_HR < 1))) |
+      
+      # 策略二：Q75显著，且Q75的HR方向一致
+      (RNA_Q75_P < 0.1 & Protein_Q75_P < 0.1 & 
+         ((RNA_Q75_HR > 1 & Protein_Q75_HR > 1) | (RNA_Q75_HR < 1 & Protein_Q75_HR < 1)))
+  ) %>%
+  # 顺便帮基因打上临床效应标签（危险/保护）
+  mutate(
+    Clinical_Effect = case_when(
+      # 判断其显著策略下的HR是否大于1
+      (RNA_Median_P < 0.1 & Protein_Median_P < 0.1 & RNA_Median_HR > 1) ~ "Risk_Factor (促癌)",
+      (RNA_Q75_P < 0.1 & Protein_Q75_P < 0.1 & RNA_Q75_HR > 1) ~ "Risk_Factor (促癌)",
+      TRUE ~ "Protective_Factor (抑癌)"
+    )
+  )
+
+# 查看筛选后的总基因数
+message(paste("✅ 成功筛选出转录与蛋白完全一致的生存相关基因共:", nrow(consistent_omics_genes), "个"))
+
+# 查看危险/保护因子的分布
+print(table(consistent_omics_genes$Clinical_Effect))
+
+# 导出最终的金标准基因列表
+write.csv(consistent_omics_genes, "GNEC_Consistent_Survival_Genes.csv", row.names = FALSE)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
