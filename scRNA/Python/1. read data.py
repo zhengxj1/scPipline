@@ -84,3 +84,10 @@ print(f"两者匹配上的共有细胞数: {len(common_cells)}")
 adata_filtered = adata[common_cells].copy()
 # 使用 join 方法是最安全的，它会严格按照细胞名 (Index) 进行一对一映射拼接
 adata_filtered.obs = adata_filtered.obs.join(metadata, rsuffix='_new')
+
+meta_df = pd.read_csv("metadata.csv", index_col=0)
+adata_filtered = adata[adata.obs_names.isin(meta_df.index)].copy()
+adata_filtered.obs = adata_filtered.obs.join(
+    meta_df, how="inner",  rsuffix="_new"
+)
+
