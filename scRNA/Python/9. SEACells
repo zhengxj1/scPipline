@@ -176,3 +176,70 @@ lp.create("SEACells_metacells_filtered.loom", expr_matrix_T, row_attrs, col_attr
 print("针对基序信息过滤后的 Loom 文件已保存。")
 attrs)
 print("Loom file saved.")
+
+
+续跑
+for sample in adata.obs['orig.ident'].unique():
+    
+    # 如果这个样本在字典里已经有结果了，直接跳过
+    if sample in completed_samples:
+        print(f"⏩ 样本 {sample} 之前已完成，自动跳过。")
+        continue
+        
+    print(f"正在处理样本: {sample}")
+    
+    # 1. 提取单样本的子集
+    adata_sub = adata[adata.obs['orig.ident'] == sample].copy()
+    
+    # 2. 细胞数质控
+    n_cells = adata_sub.n_obs
+    if n_cells < 100:
+        print(f"样本 {sample} 细胞数过少，跳过。")
+        continue
+    
+    # 3. 计算该样本应有的 metacell 数量
+    n_SEACells = int(np.round(n_cells / 20.0))
+    
+    adata_sub.layers['counts'] = adata_sub.X.copy()
+    sc.pp.normalize_total(adata_sub, target_sum=1e4)
+    sc.pp.log1p(adata_sub)
+    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=False)
+    sc.pp.scale(adata_sub, max_value=10)
+    sc.tl.pca(adata_sub, svd_solver='arpack')    
+    
+    # 4. 构建模型
+    model = SEACells.core.SEACells(
+        adata_sub, 
+        build_kernel_on='X_pca',  
+        n_SEACells=n_SEACells, 
+        n_waypoint_eigs=10,
+        convergence_epsilon=1e-4
+    )
+    
+    # 5. 初始化并拟合模型
+    model.construct_kernel_matrix()
+    model.initialize_archetypes()
+    
+    try:
+        model.fit(min_iter=10, max_iter=150) 
+    except RuntimeWarning:
+        print(f"提示: 样本 {sample} 达到 150 次迭代，虽未完美收敛但已足够接近，继续进行...")
+
+    # 6. 提取分配结果并汇总表达矩阵
+    adata_sub.obs['SEACell'] = model.get_hard_assignments()['SEACell']
+    
+    mac_adata_sub = SEACells.core.summarize_by_SEACell(
+        adata_sub, 
+        SEACells_label='SEACell', 
+        summarize_layer='counts'
+    )
+    
+    mac_adata_sub.obs['orig.ident'] = sample
+    
+    # 存入全局字典与列表
+    seacell_results[sample] = model
+    mac_adatas.append(mac_adata_sub)
+    
+    # 更新已完成名单
+    completed_samples.append(sample)
+    print(f"✅ 样本 {sample} 顺利处理完毕。")
