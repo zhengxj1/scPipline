@@ -22,13 +22,10 @@ mac_adatas = []
 
 for sample in adata.obs['orig.ident'].unique():
     print(f"正在处理样本: {sample}")
+    
     # 1. 提取单样本的子集
     adata_sub = adata[adata.obs['orig.ident'] == sample].copy()
-    # 🌟【修改1】：在过滤前，拷贝一份包含“全部基因”的原始矩阵作为备份
-    adata_sub_raw = adata_sub.copy()
-    # 🌟【修改2】：直接在此处加入你需要的细胞和基因过滤条件
-    sc.pp.filter_cells(adata_sub, min_genes=200)
-    sc.pp.filter_genes(adata_sub, min_cells=30)
+    
     # 2. 如果子集细胞数太少（比如小于200），可以选择跳过或特殊处理
     n_cells = adata_sub.n_obs
     if n_cells < 100:
@@ -37,11 +34,12 @@ for sample in adata.obs['orig.ident'].unique():
     
     # 3. 计算该样本应有的 metacell 数量 (以每个 metacell 包含约 75 个细胞为目标)
     n_SEACells = int(np.round(n_cells / 20.0))
+    
     adata_sub.layers['counts'] = adata_sub.X.copy()
     sc.pp.normalize_total(adata_sub, target_sum=1e4)
     sc.pp.log1p(adata_sub)
     # 挑出该样本内部变异最大的 2000 个基因来主导 PCA
-    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=False)
+    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=True)
     sc.pp.scale(adata_sub, max_value=10)
     sc.tl.pca(adata_sub, svd_solver='arpack')    
     # 4. 构建模型
@@ -63,33 +61,113 @@ for sample in adata.obs['orig.ident'].unique():
         print(f"提示: 样本 {sample} 达到 150 次迭代，虽未完美收敛但已足够接近，继续进行...")
 
     # 6. 提取分配结果并汇总表达矩阵
-    # 🌟【修改3】：获取高质细胞的标签，并同步给全基因备份矩阵
-    assignments = model.get_hard_assignments()
-    adata_sub_raw = adata_sub_raw[assignments.index].copy() # 仅保留通过滤的细胞
-    adata_sub_raw.obs['SEACell'] = assignments['SEACell']
-    adata_sub_raw.layers['counts'] = adata_sub_raw.X.copy()
+    adata_sub.obs['SEACell'] = model.get_hard_assignments()['SEACell']
+    
     # 加上 summarize_layer='counts'，确保聚合的是给 PySCENIC 用的 Raw counts
-    # 🌟【修改4】：将输入的 adata_sub 替换为包含“全部基因”的 adata_sub_raw
+    mac_adata_sub = SEACells.core.summarize_by_SEACell(
+        adata_sub, 
+        SEACells_label='SEACell', 
+        summarize_layer='counts'
+    )
+    
+    # 加上样本来源标记，方便后续区分
+    mac_adata_sub.obs['orig.ident'] = sample
+    
+    # 保存结果
+    seacell_results[sample] = model
+    mac_adatas.append(mac_adata_sub)
+
+completed_samples = list(seacell_results.keys())
+for sample in adata.obs['orig.ident'].unique():
+    if sample in completed_samples:
+        print(f"⏩ 样本 {sample} 之前已完成，自动跳过。")
+        continue
+        
+    print(f"\n🚀 正在处理样本: {sample}")
+    
+    # 1. 提取单样本的子集 (此时包含全部原始细胞和完整基因)
+    adata_sub_raw = adata[adata.obs['orig.ident'] == sample].copy()
+    
+    # 2. 对用于计算的子集进行过滤，减少计算量、提升准确性
+    adata_sub = adata_sub_raw.copy()
+    
+    # 执行过滤：剔除表达基因少于200的低质细胞，以及在少于30个细胞中表达的低频基因
+    sc.pp.filter_cells(adata_sub, min_genes=200)
+    sc.pp.filter_genes(adata_sub, min_cells=30)
+    
+    n_cells = adata_sub.n_obs
+    if n_cells < 100:
+        print(f"⚠️ 样本 {sample} 过滤后细胞数过少 ({n_cells})，跳过。")
+        continue
+        
+    print(f"💡 过滤后参与计算的体量：细胞数 {n_cells}，基因数 {adata_sub.n_vars}")
+    
+    # 3. 计算该样本应有的 metacell 数量
+    n_SEACells = int(np.round(n_cells / 20.0))
+    
+    # 标准前处理流程（在过滤后的精简矩阵上高速运行）
+    adata_sub.layers['counts'] = adata_sub.X.copy()
+    sc.pp.normalize_total(adata_sub, target_sum=1e4)
+    sc.pp.log1p(adata_sub)
+    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=True)
+    sc.pp.scale(adata_sub, max_value=10)
+    sc.tl.pca(adata_sub, svd_solver='arpack')    
+    
+    # 4. 构建模型
+    model = SEACells.core.SEACells(
+        adata_sub, 
+        build_kernel_on='X_pca',  
+        n_SEACells=n_SEACells, 
+        n_waypoint_eigs=10,
+        convergence_epsilon=1e-4
+    )
+    
+    # 5. 初始化并拟合模型
+    model.construct_kernel_matrix()
+    model.initialize_archetypes()
+    
+    try:
+        model.fit(min_iter=10, max_iter=150) 
+    except RuntimeWarning:
+        print(f"提示: 样本 {sample} 达到 150 次迭代，继续进行...")
+
+    # 6. 【核心修改】：提取分配结果，回溯并汇总【全基因原始矩阵】
+    # 获取高质细胞的 SEACell 分配标签（此时仅包含通过质控的细胞）
+    assignments = model.get_hard_assignments()
+    
+    # 将质控通过的细胞标签同步回包含【全基因】的原始备份矩阵中
+    adata_sub_raw = adata_sub_raw[assignments.index].copy() # 仅同步通过滤的细胞，剔除低质细胞
+    adata_sub_raw.obs['SEACell'] = assignments['SEACell']
+    
+    # 关键点：将 Raw counts 存入原始全基因矩阵的 counts layer
+    adata_sub_raw.layers['counts'] = adata_sub_raw.X.copy()
+    
+    # 使用包含【全部基因】的原始矩阵进行 Metacell 表达量聚合
     mac_adata_sub = SEACells.core.summarize_by_SEACell(
         adata_sub_raw, 
         SEACells_label='SEACell', 
         summarize_layer='counts'
     )
-
-    # 加上样本来源标记，方便后续区分
+    
+    # 加上样本来源标记，方便后续大整合
     mac_adata_sub.obs['orig.ident'] = sample
+    
     # 保存结果
     seacell_results[sample] = model
     mac_adatas.append(mac_adata_sub)
+    completed_samples.append(sample)
+    print(f"✅ 样本 {sample} 成功生成包含全部原始基因的 Metacell 矩阵。")
+
+
+
 
 # 7. 合并所有 metacell
 combined_mac_adata = anndata.concat(mac_adatas)
 combined_mac_adata.obs['sample_SEACell'] = combined_mac_adata.obs['orig.ident'] + '_' + combined_mac_adata.obs.index
 combined_mac_adata.obs_names = combined_mac_adata.obs['sample_SEACell']
-print(f"全部整合完毕！最终生成了 {combined_mac_adata.n_obs} 个 Metacells。")
+combined_mac_adata.write('combined_mac_adata.h5ad')
 
 cell_assignments = []
-
 for sample, model in seacell_results.items():
     # 方法1：调用 get_hard_assignments() 方法（返回DataFrame）
     hard_assign = model.get_hard_assignments()   # 通常返回包含 'SEACell' 列的 DataFrame
@@ -182,87 +260,3 @@ print("针对基序信息过滤后的 Loom 文件已保存。")
 attrs)
 print("Loom file saved.")
 
-
-续跑
-completed_samples = list(seacell_results.keys())
-for sample in adata.obs['orig.ident'].unique():
-    if sample in completed_samples:
-        print(f"⏩ 样本 {sample} 之前已完成，自动跳过。")
-        continue
-        
-    print(f"\n🚀 正在处理样本: {sample}")
-    
-    # 1. 提取单样本的子集 (此时包含全部原始细胞和完整基因)
-    adata_sub_raw = adata[adata.obs['orig.ident'] == sample].copy()
-    
-    # 2. 对用于计算的子集进行过滤，减少计算量、提升准确性
-    adata_sub = adata_sub_raw.copy()
-    
-    # 执行过滤：剔除表达基因少于200的低质细胞，以及在少于30个细胞中表达的低频基因
-    sc.pp.filter_cells(adata_sub, min_genes=200)
-    sc.pp.filter_genes(adata_sub, min_cells=30)
-    
-    n_cells = adata_sub.n_obs
-    if n_cells < 100:
-        print(f"⚠️ 样本 {sample} 过滤后细胞数过少 ({n_cells})，跳过。")
-        continue
-        
-    print(f"💡 过滤后参与计算的体量：细胞数 {n_cells}，基因数 {adata_sub.n_vars}")
-    
-    # 3. 计算该样本应有的 metacell 数量
-    n_SEACells = int(np.round(n_cells / 20.0))
-    
-    # 标准前处理流程（在过滤后的精简矩阵上高速运行）
-    adata_sub.layers['counts'] = adata_sub.X.copy()
-    sc.pp.normalize_total(adata_sub, target_sum=1e4)
-    sc.pp.log1p(adata_sub)
-    sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=False)
-    sc.pp.scale(adata_sub, max_value=10)
-    sc.tl.pca(adata_sub, svd_solver='arpack')    
-    
-    # 4. 构建模型
-    model = SEACells.core.SEACells(
-        adata_sub, 
-        build_kernel_on='X_pca',  
-        n_SEACells=n_SEACells, 
-        n_waypoint_eigs=10,
-        convergence_epsilon=1e-4
-    )
-    
-    # 5. 初始化并拟合模型
-    model.construct_kernel_matrix()
-    model.initialize_archetypes()
-    
-    try:
-        model.fit(min_iter=10, max_iter=150) 
-    except RuntimeWarning:
-        print(f"提示: 样本 {sample} 达到 150 次迭代，继续进行...")
-
-    # 6. 【核心修改】：提取分配结果，回溯并汇总【全基因原始矩阵】
-    # 获取高质细胞的 SEACell 分配标签（此时仅包含通过质控的细胞）
-    assignments = model.get_hard_assignments()
-    
-    # 将质控通过的细胞标签同步回包含【全基因】的原始备份矩阵中
-    adata_sub_raw = adata_sub_raw[assignments.index].copy() # 仅同步通过滤的细胞，剔除低质细胞
-    adata_sub_raw.obs['SEACell'] = assignments['SEACell']
-    
-    # 关键点：将 Raw counts 存入原始全基因矩阵的 counts layer
-    adata_sub_raw.layers['counts'] = adata_sub_raw.X.copy()
-    
-    # 使用包含【全部基因】的原始矩阵进行 Metacell 表达量聚合
-    mac_adata_sub = SEACells.core.summarize_by_SEACell(
-        adata_sub_raw, 
-        SEACells_label='SEACell', 
-        summarize_layer='counts'
-    )
-    
-    # 加上样本来源标记，方便后续大整合
-    mac_adata_sub.obs['orig.ident'] = sample
-    
-    # 保存结果
-    seacell_results[sample] = model
-    mac_adatas.append(mac_adata_sub)
-    completed_samples.append(sample)
-    print(f"✅ 样本 {sample} 成功生成包含全部原始基因的 Metacell 矩阵。")
-
-print("\n🎉 所有样本处理完毕！")
