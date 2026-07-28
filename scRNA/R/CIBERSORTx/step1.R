@@ -2,6 +2,23 @@
 library(Seurat)
 library(data.table)
 library(tidyverse)
+CIBERSORTx=function(seuratObj){
+  #从Seurat对象中制作单细胞表达矩阵（行为基因，列为细胞）
+  set.seed(123456)
+  Idents(seuratObj)=seuratObj$celltypes
+  seuratObj=subset(seuratObj, downsample = 2000)
+  print(dim(seuratObj))
+  exp_matrix = GetAssayData(seuratObj,layer = "counts")#表达矩阵
+  metadata = seuratObj@meta.data#metadata
+  identical(row.names(seuratObj@meta.data),colnames(exp_matrix))#TRUE
+  exp_matrix = exp_matrix %>% as.data.frame() %>% 
+    rownames_to_column(var = "GeneSymbol") %>%
+    dplyr::select(GeneSymbol,everything())
+  exp_matrix[1:3,1:12]
+  colnames(exp_matrix)[-1] = as.character(seuratObj$celltypes)
+  fwrite(exp_matrix, "./Step1.CibersortX_scRNAassay_secondtype.txt",sep = "\t",row.names =F)
+}
+
 CIBERSORTx = function(seuratObj, celltype_col = "celltypes", max_cells_per_type = 2000, output_path = "./Step1.CibersortX_scRNAassay_secondtype.txt"){
   set.seed(123456)
   # 1. 检查并设置 Identity
