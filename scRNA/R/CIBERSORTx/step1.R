@@ -10,6 +10,12 @@ CIBERSORTx = function(seuratObj, celltype_col = "celltypes", max_cells_per_type 
   }
   Idents(seuratObj) <- seuratObj@meta.data[[celltype_col]]
   # 2. 按细胞类型下采样 (Downsample)
+  non_mt_ribo <- !grepl("^MT-|^RPS|^RPL", rownames(seuratObj), ignore.case = TRUE)
+  seuratObj <- seuratObj[non_mt_ribo, ]
+  raw_counts <- GetAssayData(seuratObj, assay = "RNA", layer = "counts")
+  expressed_genes <- Matrix::rowSums(raw_counts > 0) >= 10
+  seuratObj <- seuratObj[expressed_genes, ]
+  seuratObj=filter_genes_seurat(seuratObj)
   seuratObj <- subset(seuratObj, downsample = max_cells_per_type)
   message(paste0("下采样后数据维度：", paste(dim(seuratObj), collapse = " x ")))
   # 3. 归一化为 CPM (Counts Per Million，非 Log 空间)
