@@ -70,3 +70,8 @@ CIBERSORTx = function(seuratObj, celltype_col = "celltypes", max_cells_per_type 
 scdata$celltypes=scdata$level3
 table(scdata$celltypes)
 CIBERSORTx(scdata)
+
+fwrite(GNEC_TPM, 
+       file = "bulk_mixture_tpm.txt", 
+       sep = "\t", 
+       quote = FALSE)
