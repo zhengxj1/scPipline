@@ -140,6 +140,9 @@ scRNA_harmony <- read_h5(file = "data_py.h5",
 scRNA_harmony[["counts"]]=NULL
 max(scRNA_harmony@assays$RNA$counts)
 scRNA_harmony[["RNA"]] <- as(object = scRNA_harmony[["RNA"]], Class = "Assay5")
+scRNA_harmony[["RNA"]] <- as(object = scRNA_harmony[["RNA"]], Class = "Assay5")
+scRNA_harmony[["RNA"]] <- split(scRNA_harmony[["RNA"]], f = scRNA_harmony$orig.ident)
+
 
 setlevel <- function(adata, batch_key, min_cells = 10) {
   celltype_counts <- table(adata@meta.data[[batch_key]])
