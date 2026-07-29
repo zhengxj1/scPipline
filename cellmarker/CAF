@@ -1,0 +1,34 @@
+MSCs=c('LEPR',
+  'CD44',
+  'NT5E',#CD73
+  'ENG', #CD105, but higher in endothelial
+  'THY1', #CD90 MSC,pericite, and others
+  'MCAM', #CD146 MSC, pericite
+  'NGFR' #CD271 MSC and Cancer stem cell
+   )
+Pericyte=c("ACTA2","RGS5","MCAM", "PDGFRB","MYH11")  #perivascular-like cells,maybe also called CAF
+
+CAFs=c("COL1A1","VIM",#all,
+        'TAGLN','MYH11',"ACTA2",'CNN1',"PDGFRB","FN1",##myCAF
+        'IL6', 'IL1B', 'COX2',"CXCL12","CXCL13",#iCAF
+        "LUM",'FGF7',"PDGFRA","FAP",#matrix fibro
+        "MCAM",'CD34','PECAM1',##vCAF 
+        "HLA-DRA","CD74", ###Antigen-presenting CAFs
+        'PLIN2','FABP4' ###Lipid-droplet-accumulating CAFs
+         )
+Normal_fibroblast=c('COL1A1','DCN','THY1')
+
+
+Normal_fibroblast=c('DCN','THY1')
+proliferating=c("MKI67","TOP2A")
+pericyte=c("ACTA2","PDGFRA","RGS5","MCAM","NG2","COL18A1")
+
+general=c(CAFs,Normal_fibroblast,pericyte,proliferating)
+
+DotPlot(scRNA_harmony,features =unique(general),cols = c("blue","#E64B35FF"))+theme(axis.text = element_text(angle = 50, vjust = 1, hjust = 1))
+
+
+
+"ACTA2",'TAGLN','MYH11'标记的myoCAF可以进一步分为DES+ myofibroblasts and MFAP5+ myofibroblasts
+
+FAP成纤维高表达FAP, MMP1, and MMP3
