@@ -22,7 +22,7 @@ cal_fraction <- function(SeuratObj, cluster_col, group_col) {
   meta.temp <- SeuratObj@meta.data[, c(cluster_col, group_col)]
   # 初始化结果列表
   prop.table.error <- list()
-  group_levels <- unique(meta.temp[[group_col]])
+  group_levels <- unique(as.character(meta.temp[[group_col]]))
   for (i in seq_along(group_levels)) {
     group_name <- group_levels[i]
     # 取当前组对应的细胞标签向量
