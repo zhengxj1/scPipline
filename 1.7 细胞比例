@@ -148,10 +148,10 @@ for (i in 1:(length(group_levels) - 1)) {
 stat.test <- table.plot %>%
   group_by(cell) %>% 
   wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
-  adjust_pvalue(method = "fdr") %>% 
+  adjust_pvalue(method = "none") %>%  # 1. 改为 none (不进行校正)
   add_xy_position(x = "cell", dodge = 0.8) %>% 
-  # 格式化 P 值，用于标签显示
-  mutate(label = format.pval(p.adj, digits = 3, eps = 0.001))
+  # 2. 将 p.adj 替换为原始 p 值
+  mutate(label = format.pval(p, digits = 3, eps = 0.001))
 
 p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
   # 绘制箱线图
