@@ -313,7 +313,9 @@ sc.pl.umap(adata, color = ['leiden_harmony_0.1'],save="_celltypes.pdf",title="Ce
 adata.obs["leiden"] = adata.obs["leiden_harmony_0.1"].copy()
 sc.tl.rank_genes_groups(adata, "leiden", mask_var="highly_variable", method="t-test")
 sc.pl.rank_genes_groups(adata, n_genes=25, sharey=False)
-pd.DataFrame(adata.uns["rank_genes_groups"]["names"]).head(5)
+with pd.option_context('display.max_rows', 50, 'display.max_columns', None):
+    display(pd.DataFrame(adata.uns["rank_genes_groups"]["names"]).head(50))
+    
 pd.DataFrame(adata.uns["rank_genes_groups"]["names"]).head(20)
 qc_summary = adata.obs.groupby('leiden_harmony_0.1')[['pct_counts_mt', 'n_genes_by_counts']].mean()
 print(qc_summary)
