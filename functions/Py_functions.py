@@ -34,13 +34,46 @@ def remove_small_batches(adata, batch_key, min_cells):
     adata_filtered = adata[adata.obs[batch_key].isin(valid_batches)].copy()
     return adata_filtered
 
-def select_celltypes(adata, batch, selected_celltypes):
-    selected_cells = adata.obs[batch].isin(selected_celltypes)
-    adata_subset = adata[selected_cells]
+def select_celltypes(adata, obs_key, selected_celltypes):
+    """
+    从 AnnData 中仅保留指定的细胞类型或聚类簇
+    
+    参数:
+    - adata: AnnData 对象
+    - obs_key: str, adata.obs 中的列名 (如 'leiden', 'cell_type')
+    - selected_celltypes: str, int, list 或 set, 需要保留的类别名称
+    """
+    # 1. 确保 selected_celltypes 为列表格式 (允许传入单值，如 11 或 '11')
+    if isinstance(selected_celltypes, (str, int)):
+        selected_celltypes = [selected_celltypes]
+    
+    # 2. 统一转换为字符串列表，避免 int 与 str 混淆导致提取为空
+    selected_str = [str(x) for x in selected_celltypes]
+    # 3. 提取布尔掩码
+    obs_series = adata.obs[obs_key].astype(str)
+    selected_cells = obs_series.isin(selected_str)
+    # 4. 提取子集并显式 .copy()，避免后续修改触发 AnnData View 警告
+    adata_subset = adata[selected_cells].copy()
     return adata_subset
 
-def exclude_celltypes(adata,  batch, selected_celltypes):
-    unselected_cells = ~adata.obs[batch].isin(selected_celltypes)
+def exclude_celltypes(adata, obs_key, selected_celltypes):
+    """
+    从 AnnData 中剔除指定的细胞类型或聚类簇
+    参数:
+    - adata: AnnData 对象
+    - obs_key: str, adata.obs 中的列名 (如 'leiden', 'cell_type')
+    - selected_celltypes: str, int, list 或 set, 需要剔除的类别名称
+    """
+    # 确保 selected_celltypes 是列表/集合格式
+    if isinstance(selected_celltypes, (str, int)):
+        selected_celltypes = [selected_celltypes]
+    
+    # 转换为字符串列表，匹配 Scanpy 默认的 categorical string 类型
+    selected_str = [str(x) for x in selected_celltypes]
+    # 获取需要剔除的布尔掩码 (兼容 string 和原类型)
+    obs_series = adata.obs[obs_key].astype(str)
+    unselected_cells = ~obs_series.isin(selected_str)
+    # 过滤并返回新 AnnData 对象
     adata_subset = adata[unselected_cells].copy()
     return adata_subset
 
