@@ -136,10 +136,16 @@ diopy.output.write_h5(adata,
 
 options(Seurat.object.assay.version = "v3")
 scRNA_harmony <- read_h5(file = "data_py.h5",
-                assay.name = 'RNA', 
-                target.object = 'seurat')
-scRNA_harmony[["counts"]]=NULL
+                         assay.name = 'RNA', 
+                         target.object = 'seurat')
 max(scRNA_harmony@assays$RNA$counts)
+max(scRNA_harmony@assays$counts$counts)
+Key(scRNA_harmony[["RNA"]])
+Key(scRNA_harmony[["counts"]])
+Key(scRNA_harmony[["RNA"]]) <- "rna_"
+Key(scRNA_harmony[["counts"]]) <- "counts_"
+validObject(scRNA_harmony)
+
 scRNA_harmony[["RNA"]] <- as(object = scRNA_harmony[["RNA"]], Class = "Assay5")
 scRNA_harmony[["RNA"]] <- as(object = scRNA_harmony[["RNA"]], Class = "Assay5")
 scRNA_harmony[["RNA"]] <- split(scRNA_harmony[["RNA"]], f = scRNA_harmony$orig.ident)
