@@ -130,6 +130,7 @@ adata = sc.concat(data_dic,label='orig.ident', join='outer',index_unique='_')
 
 
 #### diopy Python Export, R inport####
+adata.obsm.clear()
 diopy.output.write_h5(adata, 
                       file = 'data_py.h5')
 
