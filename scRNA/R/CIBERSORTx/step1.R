@@ -62,7 +62,8 @@ CIBERSORTx = function(seuratObj, celltype_col = "celltypes", max_cells_per_type 
     rownames_to_column(var = "GeneSymbol") %>%
     dplyr::select(GeneSymbol,everything())
   cpm_matrix[1:3,1:12]
-  colnames(cpm_matrix)[-1] = as.character(seuratObj$celltypes)
+  cell_labels <- as.character(seuratObj@meta.data[[celltype_col]])
+  colnames(cpm_matrix)[-1] <- cell_labels
   fwrite(cpm_matrix, file = output_path,sep = "\t",row.names =F)
   message(paste("成功导出至：", output_path))
 }
