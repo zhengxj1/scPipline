@@ -271,3 +271,105 @@ print("针对基序信息过滤后的 Loom 文件已保存。")
 attrs)
 print("Loom file saved.")
 
+
+
+sample_col = "orig.ident"  # 样本列名
+celltype_col = "level5"  # 细胞类型列名，若不需要可设为 None 或 ""
+min_cells_threshold = 20  # 每个子群的最少细胞数阈值
+cells_per_metacell = 20.0  # 每个 metacell 期望包含的细胞数 (用于计算 n_SEACells)
+
+if celltype_col and celltype_col in adata.obs.columns:
+    group_cols = [sample_col, celltype_col]
+    # 将多列合并为一个临时标识列
+    adata.obs["_seacell_group"] = (
+        adata.obs[sample_col].astype(str)
+        + "__"
+        + adata.obs[celltype_col].astype(str)
+    )
+else:
+    group_cols = [sample_col]
+    adata.obs["_seacell_group"] = adata.obs[sample_col].astype(str)
+    
+
+seacell_results = {}
+mac_adatas = []
+
+unique_groups = adata.obs["_seacell_group"].unique()
+total_groups = len(unique_groups)
+
+for idx, grp in enumerate(unique_groups, 1):
+    print(f"[{idx}/{total_groups}] 正在处理分组: {grp}")
+
+    # 提取子集
+    adata_sub = adata[adata.obs["_seacell_group"] == grp].copy()
+    n_cells = adata_sub.n_obs
+
+    # 细胞数过少则跳过
+    if n_cells < min_cells_threshold:
+        print(f"  -> 细胞数不足 ({n_cells} < {min_cells_threshold})，跳过。")
+        continue
+
+    # 计算该组 metacell 数量（至少保留 1 个）
+    n_SEACells = max(1, int(np.round(n_cells / cells_per_metacell)))
+
+    # 标准化与降维预处理
+    adata_sub.layers["counts"] = adata_sub.X.copy()
+    sc.pp.normalize_total(adata_sub, target_sum=1e4)
+    sc.pp.log1p(adata_sub)
+
+    # 如果基因数/细胞数较少，动态适配 HVG 和 PCA 主成分数
+    n_hvg = min(2000, adata_sub.n_vars)
+    sc.pp.highly_variable_genes(adata_sub, n_top_genes=n_hvg, subset=False)
+    sc.pp.scale(adata_sub, max_value=10)
+
+    n_comps = min(30, n_cells - 1, adata_sub.n_vars - 1)
+    sc.tl.pca(adata_sub, n_comps=n_comps, svd_solver="arpack")
+
+    # 构建并拟合 SEACells 模型
+    model = SEACells.core.SEACells(
+        adata_sub,
+        build_kernel_on="X_pca",
+        n_SEACells=n_SEACells,
+        n_waypoint_eigs=min(10, n_comps - 1),
+        convergence_epsilon=1e-4,
+    )
+
+    model.construct_kernel_matrix()
+    model.initialize_archetypes()
+
+    try:
+        model.fit(min_iter=10, max_iter=150)
+    except RuntimeWarning:
+        print(f"  -> 提示: 达到最大迭代次数，已接近收敛，继续处理...")
+
+    # 提取软/硬分配标签（加上 group 前缀避免 concat 后标签重名）
+    adata_sub.obs["SEACell"] = [
+        f"{grp}_{c}" for c in model.get_hard_assignments()["SEACell"]
+    ]
+
+    # 聚合生成 Raw counts 矩阵
+    mac_adata_sub = SEACells.core.summarize_by_SEACell(
+        adata_sub, SEACells_label="SEACell", summarize_layer="counts"
+    )
+
+    # 还原/赋予分组元数据
+    mac_adata_sub.obs[sample_col] = (
+        grp.split("__")[0] if len(group_cols) > 1 else grp
+    )
+    if len(group_cols) > 1:
+        mac_adata_sub.obs[celltype_col] = grp.split("__")[1]
+
+    seacell_results[grp] = model
+    mac_adatas.append(mac_adata_sub)
+
+# 清理临时列
+del adata.obs["_seacell_group"]
+
+# 拼接所有分组的 metacell AnnData
+if mac_adatas:
+    combined_mac_adata = anndata.concat(mac_adatas)
+    print(
+        f"\n处理完成！最终生成的 Metacell 矩阵大小: {combined_mac_adata.shape}"
+    )
+else:
+    print("\n未生成任何 Metacell（可能所有子群细胞数均低于阈值）。")
