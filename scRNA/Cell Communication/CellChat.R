@@ -98,3 +98,111 @@ LR.show
 #"MIF_CD74_CXCR4"
 # Vis
 netVisual_individual(cellchat, signaling = pathways.show,  pairLR.use = "MIF_CD74_CXCR4", layout = "circle")
+
+
+plot_pathway_interaction <- function(cellchat, 
+                                    sender, 
+                                    receiver, 
+                                    top_pathway_number = 10) {
+  all_celltypes <- union(rownames(cellchat@netP$prob), colnames(cellchat@netP$prob))
+  if (!sender %in% all_celltypes) {
+    stop(paste("发送方类型", sender, "不存在，可用类型:", paste(all_celltypes, collapse = ", ")))
+  }
+  if (!receiver %in% all_celltypes) {
+    stop(paste("接收方类型", receiver, "不存在，可用类型:", paste(all_celltypes, collapse = ", ")))
+  }
+  # 提取互作强度
+  pathway_interaction <- sapply(cellchat@netP$pathways, function(pathway) {
+    prob_matrix <- cellchat@netP$prob[, , pathway]
+    if (sender %in% rownames(prob_matrix) && receiver %in% colnames(prob_matrix)) {
+      prob_matrix[sender, receiver]
+    } else {
+      NA_real_
+    }
+  })
+  # 构建结果数据框
+  result <- data.frame(
+    Pathway = cellchat@netP$pathways,
+    Interaction_Strength = pathway_interaction,
+    stringsAsFactors = FALSE
+  ) %>%
+    dplyr::filter(!is.na(Interaction_Strength)) %>%
+    dplyr::arrange(dplyr::desc(Interaction_Strength))
+  # 处理有效通路数不足的情况
+  n_valid <- nrow(result)
+  if (n_valid == 0) {
+    message("未找到", sender, " -> ", receiver, "的显著互作通路")
+    return(invisible(NULL))
+  }
+  top_n <- min(top_pathway_number, n_valid)
+  # 提取前N通路
+  top_pathways <- head(result, top_n)
+  # 可视化
+  p <- ggplot(top_pathways, aes(x = reorder(Pathway, Interaction_Strength), 
+                y = Interaction_Strength)) +
+    geom_bar(stat = "identity", fill = "#4DBBD5", width = 0.7) +
+    coord_flip() +
+    labs(
+      title = paste0(sender, " -> ", receiver, " Signaling Pathways"),
+      x = "Pathway",
+      y = "Communication Probability"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+      axis.text.y = element_text(color = "black"),
+      panel.grid.major.y = element_blank()
+    ) +
+    scale_y_continuous(expand = c(0, 0))  # 移除y轴底部空白
+  print(p) 
+  # 返回结果（静默返回，避免在绘图时重复输出）
+  invisible(result)
+}
+
+batch_plot_all_pathways <- function(cellchat, 
+                                   top_pathway_number = 10,
+                                   output_dir = "cell_cell_imp_pathways",
+                                   width = 6,
+                                   height = 8) {
+  # 创建输出目录
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  }
+  # 获取所有细胞类型
+  all_celltypes <- union(
+    rownames(cellchat@netP$prob), 
+    colnames(cellchat@netP$prob)
+  )
+  # 生成所有组合
+  pairs <- expand.grid(sender = all_celltypes, 
+                      receiver = all_celltypes, 
+                      stringsAsFactors = FALSE)
+  # 进度条设置
+  pb <- txtProgressBar(min = 0, max = nrow(pairs), style = 3)
+  # 遍历所有组合
+  for (i in 1:nrow(pairs)) {
+    sender <- pairs$sender[i]
+    receiver <- pairs$receiver[i]
+    # 生成文件名
+    fname <- file.path(
+      output_dir,
+      sprintf("%s_to_%s.pdf", sender, receiver)
+    )
+    # 生成并保存图形
+    pdf(fname, width = width, height = height)
+    result <- plot_pathway_interaction(
+      cellchat = cellchat,
+      sender = sender,
+      receiver = receiver,
+      top_pathway_number = top_pathway_number
+    )
+    dev.off()   
+    # 更新进度条
+    setTxtProgressBar(pb, i)
+  }
+  
+  close(pb)
+  message("\n已完成所有细胞对的互作分析，结果保存至: ", output_dir)
+}
+
+batch_plot_all_pathways(cellchat)
