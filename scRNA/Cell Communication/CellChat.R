@@ -5,9 +5,9 @@ library(patchwork)
 library(Seurat)
 
 #Step1. 构建cellchat对象
-cellchat_obj=scRNA_harmony
-cellchat=createCellChat(object =cellchat_obj@assays$SCT@data, 
-                            meta = cellchat_obj@meta.data,
+scdata
+cellchat=createCellChat(object =scdata,
+                            meta = scdata@meta.data,
                             group.by = "celltypes")
 
 #Step2. 加载CellChatDB数据库
