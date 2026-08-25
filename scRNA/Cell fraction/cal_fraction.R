@@ -63,7 +63,7 @@ ggplot(tab.1, aes(x=Group, y=Estimate)) +
   labs( x = NULL, y = "Cell Prop") +
   scale_fill_manual(values = color_maping) +
   theme_science()
-ggsave(paste(dir,"plot_out/Group_celltype1.pdf"),width = 10,height = 5)
+ggsave(paste0(save_path,"plot_out/Group_celltype1.pdf"),width = 10,height = 5)
 
 ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
   # position = "fill" 会自动将 Y 轴归一化为 1 (100%)，展示比例
@@ -72,12 +72,12 @@ ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
   labs(x = NULL, y = "Relative Proportion", fill = "Cell Type") +
   scale_fill_manual(values = color_maping) +
   theme_science()
-ggsave('Group_celltype2.pdf',width = 4,height = 5)
+ggsave(paste0(save_path,"plot_out/Group_celltype2.pdf"),,width = 4,height = 5)
 
 #3.1 计算各样本组间细胞比例差异(例如疾病VS对照)####
 dir='cell_fraction'
-cluster_col='level3'
-group_col='ANP'
+cluster_col='level1'
+group_col='NMFclass'
 tab.2 <- cal_fraction(scdata,cluster_col,'orig.ident')
 colnames(tab.2)[4] <- "Patient_ID"
 
@@ -239,7 +239,7 @@ p3<- ggplot(table.plot) +
   xlab("") + ylab("Cellular fraction (%) of all cells") +
   theme_science()
 # Save plot 
-ggsave(p3, filename = paste(dir,"plot_out/all_cell_across_treatment2.pdf", sep=""),width = 14, height = 6)
+ggsave(p3, filename = paste0(save_path,"plot_out/all_cell_across_treatment2.pdf", sep=""),width = 14, height = 6)
 
 # split plot
 RNA@meta.data$Group <- factor(RNA@meta.data$Group,levels=c("TN","MPR","NMPR"))
