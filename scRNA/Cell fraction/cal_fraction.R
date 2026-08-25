@@ -1,5 +1,4 @@
 #细胞比例差异####
-
 #1 环境设置####
 library(rcompanion)
 library(tidyr)
@@ -13,9 +12,9 @@ library(REdaS)
 library(rstatix)
 library(ggpubr)
 
+
 save_path='./'
 dir.create(save_path)
-
 
 cal_fraction <- function(SeuratObj, cluster_col, group_col) {
   # 提取指定的列
@@ -55,13 +54,16 @@ cal_fraction <- function(SeuratObj, cluster_col, group_col) {
 }
 
 #2.计算整体细胞比例####
-tab.1=cal_fraction(scdata,'level1','Sample_type')
+cluster_col='level1'
+group_col='NMFclass'
+  
+tab.1=cal_fraction(scdata,cluster_col,group_col)
 ggplot(tab.1, aes(x=Group, y=Estimate)) +
   geom_bar(stat = "identity", aes(fill=Group)) + facet_grid(cols =  vars(cell)) + 
   labs( x = NULL, y = "Cell Prop") +
   scale_fill_manual(values = color_maping) +
   theme_science()
-ggsave('Group_celltype1.pdf',width = 10,height = 5)
+ggsave(paste(dir,"plot_out/Group_celltype1.pdf"),width = 10,height = 5)
 
 ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
   # position = "fill" 会自动将 Y 轴归一化为 1 (100%)，展示比例
@@ -74,10 +76,12 @@ ggsave('Group_celltype2.pdf',width = 4,height = 5)
 
 #3.1 计算各样本组间细胞比例差异(例如疾病VS对照)####
 dir='cell_fraction'
-tab.2 <- cal_fraction(scdata,'level1','orig.ident')
+cluster_col='level3'
+group_col='ANP'
+tab.2 <- cal_fraction(scdata,cluster_col,'orig.ident')
 colnames(tab.2)[4] <- "Patient_ID"
 
-clin_info <- unique(scdata@meta.data[, c("orig.ident", "Sample_type")])
+clin_info <- unique(scdata@meta.data[, c("orig.ident", group_col)])
 colnames(clin_info)[1] <- "Patient_ID"
 colnames(clin_info)[2] <- "Group"
 
@@ -131,8 +135,8 @@ combined_plot_flip <- p1_stacked_flip + p2_count_flip +
     widths = c(3, 1), # 设置相对宽度 (比例图占 3/4，计数图占 1/4)
     guides = 'collect' 
   ) 
-dir.create(paste(dir,"plot_out", sep=""))
-pdf(paste(dir,"plot_out/celltype_group.pdf", sep=""), width = 12, height = 16) 
+dir.create(paste(save_path,"plot_out", sep=""))
+pdf(paste(save_path,"plot_out/celltype_group.pdf", sep=""), width = 12, height = 16) 
 print(combined_plot_flip)
 dev.off()
 
@@ -182,7 +186,7 @@ p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
   theme_science()+xlab("") + ylab("Cellular fraction (%) of all cells") +
   theme(axis.title.y = element_text(size = 15))
 
-pdf(paste(dir,"plot_out/celltype_group_pvalue.pdf", sep=""), ,width = 6,height = 5) 
+pdf(paste0(save_path,"plot_out/celltype_group_pvalue.pdf") ,width = 6,height = 5) 
 print(p_final_manual)
 dev.off()
 
@@ -190,14 +194,14 @@ dev.off()
 stat.test.all <- table.plot %>%
   group_by(cell) %>% # 对每个细胞类型单独进行统计检验
   wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
-  adjust_pvalue(method = "fdr") %>% # 多重检验校正
+  adjust_pvalue(method = "none") %>% # 多重检验校正
   add_xy_position(x = "Group", dodge = 0.8) %>% # 自动计算支架的 X/Y 轴位置
   # 格式化 P 值，确保它是一个可读的数值标签
-  mutate(label = format.pval(p.adj, digits = 3, eps = 0.001))
+  mutate(label = format.pval(p, digits = 3, eps = 0.001))
 
 # --- 2. 循环绘制并保存图表 (使用 stat_pvalue_manual) ---
 
-pdf(paste0(dir,"plot_out/all_cell_fraction_each_celltype.pdf"), height = 5, width = 4)
+pdf(paste0(save_path,"plot_out/all_cell_fraction_each_celltype.pdf"), height = 5, width = 4)
 for(i in unique(table.plot$cell)){
   stat.temp <- subset(stat.test.all, cell == i)
   p <- ggplot(subset(table.plot, cell == i), aes(x = Group, y = Estimate, color = Group)) +
