@@ -9,8 +9,8 @@ cellphonedb method statistical_analysis test_meta.txt test_counts.txt
 cellphonedb method analysis test_meta.txt test_counts.txt 
 cellphonedb method analysis test_meta.txt test_counts.h5ad
 
+python
 
-
-
+import cellphonedb
 
 
