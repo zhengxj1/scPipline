@@ -98,14 +98,12 @@ import glob
 import cellphonedb
 from cellphonedb.src.core.methods import cpdb_statistical_analysis_method
 
-# 定义路径 - 使用绝对路径
+
 base_dir = "/home/jing/Desktop/biopipline/cellphoneDB"
 input_dir = os.path.join(base_dir, "cellphonedb_input")
-output_base_dir = os.path.join(base_dir, "cellphonedb_output")
+out_path = os.path.join(base_dir, "cellphonedb_output")
 os.makedirs(out_path, exist_ok=True)
 
-##不可以终端跑
-# 指定数据库路径（如果就在当前目录下，可直接写 "cellphonedb.zip"）
 cpdb_file_path = os.path.join(base_dir, "cellphonedb.zip")
 if not os.path.exists(cpdb_file_path):
     # 兼容 NatProtocol 路径
@@ -162,27 +160,4 @@ for meta_path in meta_files:
         print(f"运行 [{prefix}] 时出错: {e}")
 
 print("\n所有任务执行完毕！")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
