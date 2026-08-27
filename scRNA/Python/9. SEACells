@@ -12,29 +12,24 @@ import anndata
 
 seacell_results = {}
 mac_adatas = []
+completed_samples = []
 
 for sample in adata.obs['orig.ident'].unique():
     print(f"正在处理样本: {sample}")
-    
     # 1. 提取单样本的子集 (此时包含全部原始细胞和完整基因)
     adata_sub_raw = adata[adata.obs['orig.ident'] == sample].copy()
-    
     # 2. 对用于计算的子集进行过滤，减少计算量、提升准确性
     adata_sub = adata_sub_raw.copy()
-    
     # 执行过滤：剔除表达基因少于200的低质细胞，以及在少于30个细胞中表达的低频基因
     sc.pp.filter_genes(adata_sub, min_cells=30)
-    
     n_cells = adata_sub.n_obs
     if n_cells < 100:
         print(f"⚠️ 样本 {sample} 过滤后细胞数过少 ({n_cells})，跳过。")
         continue
         
     print(f"💡 过滤后参与计算的体量：细胞数 {n_cells}，基因数 {adata_sub.n_vars}")
-    
     # 3. 计算该样本应有的 metacell 数量
     n_SEACells = int(np.round(n_cells / 20.0))
-    
     # 标准前处理流程（在过滤后的精简矩阵上高速运行）
     adata_sub.layers['counts'] = adata_sub.X.copy()
     sc.pp.normalize_total(adata_sub, target_sum=1e4)
@@ -42,7 +37,6 @@ for sample in adata.obs['orig.ident'].unique():
     sc.pp.highly_variable_genes(adata_sub, n_top_genes=2000, subset=True)
     sc.pp.scale(adata_sub, max_value=10)
     sc.tl.pca(adata_sub, svd_solver='arpack')    
-    
     # 4. 构建模型
     model = SEACells.core.SEACells(
         adata_sub, 
@@ -64,14 +58,12 @@ for sample in adata.obs['orig.ident'].unique():
     # 6. 【核心修改】：提取分配结果，回溯并汇总【全基因原始矩阵】
     # 获取高质细胞的 SEACell 分配标签（此时仅包含通过质控的细胞）
     assignments = model.get_hard_assignments()
-    
     # 将质控通过的细胞标签同步回包含【全基因】的原始备份矩阵中
     adata_sub_raw = adata_sub_raw[assignments.index].copy() # 仅同步通过滤的细胞，剔除低质细胞
     adata_sub_raw.obs['SEACell'] = assignments['SEACell']
-    
+    adata_sub_raw.obs['SEACell'] = f"{sample}_" + assignments['SEACell'].astype(str)
     # 关键点：将 Raw counts 存入原始全基因矩阵的 counts layer
     adata_sub_raw.layers['counts'] = adata_sub_raw.X.copy()
-    
     # 使用包含【全部基因】的原始矩阵进行 Metacell 表达量聚合
     mac_adata_sub = SEACells.core.summarize_by_SEACell(
         adata_sub_raw, 
@@ -81,7 +73,7 @@ for sample in adata.obs['orig.ident'].unique():
     
     # 加上样本来源标记，方便后续大整合
     mac_adata_sub.obs['orig.ident'] = sample
-    
+    mac_adata_sub.obs_names = f"{sample}_" + mac_adata_sub.obs_names.astype(str)
     # 保存结果
     seacell_results[sample] = model
     mac_adatas.append(mac_adata_sub)
@@ -151,10 +143,9 @@ for sample in adata.obs['orig.ident'].unique():
     # 将质控通过的细胞标签同步回包含【全基因】的原始备份矩阵中
     adata_sub_raw = adata_sub_raw[assignments.index].copy() # 仅同步通过滤的细胞，剔除低质细胞
     adata_sub_raw.obs['SEACell'] = assignments['SEACell']
-    
+    adata_sub_raw.obs['SEACell'] = f"{sample}_" + assignments['SEACell'].astype(str)
     # 关键点：将 Raw counts 存入原始全基因矩阵的 counts layer
     adata_sub_raw.layers['counts'] = adata_sub_raw.X.copy()
-    
     # 使用包含【全部基因】的原始矩阵进行 Metacell 表达量聚合
     mac_adata_sub = SEACells.core.summarize_by_SEACell(
         adata_sub_raw, 
@@ -164,7 +155,7 @@ for sample in adata.obs['orig.ident'].unique():
     
     # 加上样本来源标记，方便后续大整合
     mac_adata_sub.obs['orig.ident'] = sample
-    
+    mac_adata_sub.obs_names = f"{sample}_" + mac_adata_sub.obs_names.astype(str)
     # 保存结果
     seacell_results[sample] = model
     mac_adatas.append(mac_adata_sub)
@@ -174,7 +165,6 @@ for sample in adata.obs['orig.ident'].unique():
 # 7. 合并所有 metacell
 combined_mac_adata = anndata.concat(mac_adatas)
 combined_mac_adata.obs['sample_SEACell'] = combined_mac_adata.obs['orig.ident'] + '_' + combined_mac_adata.obs.index
-combined_mac_adata.obs_names = combined_mac_adata.obs['sample_SEACell']
 combined_mac_adata.write('combined_mac_adata.h5ad')
 
 
