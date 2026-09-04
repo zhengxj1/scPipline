@@ -1,11 +1,262 @@
 .libPaths(c("/home/jing/anaconda3/envs/SCP/lib/R/library"))
 
+#load packages####
+library(SCP)
+library(monocle)
+library(Seurat)
+library(viridis)
+library(tidyverse)
+library(Seurat)
+library(SeuratData)
+library(VGAM)
+devtools::load_all('./monocle')
+dir.create("./pseudotime monocle2")
+
+DefaultAssay(scRNA_harmony)="RNA"
+##1. 创建对象####
+run_monocle2=function(monocleobject, features = NULL, feature_type = "Disp"){
+  
+}
+dir.create("./pseudotime monocle2")
+monocleobject=scRNA_harmony
+matrix<-as(as.matrix(monocleobject@assays$RNA@counts), 'sparseMatrix')
+gene_ann <- data.frame(
+  gene_short_name = row.names(matrix), 
+  row.names = row.names(matrix)
+)
+sample_ann <- monocleobject@meta.data
+
+fd <- new("AnnotatedDataFrame",data=gene_ann)
+pd<-new("AnnotatedDataFrame",data=sample_ann)
+#?newCellDataSet
+sc_cds <- newCellDataSet(
+  matrix, 
+  phenoData = pd,
+  featureData =fd,
+  expressionFamily = negbinomial.size(),
+  lowerDetectionLimit=0.1)
+#2. 质控####
+sc_cds <- detectGenes(sc_cds, min_expr = 0.1) 
+sc_cds <- sc_cds[fData(sc_cds)$num_cells_expressed > 10, ]
+
+#3.标准化和归一化####
+cds <- sc_cds
+cds <- estimateSizeFactors(cds)
+cds <- estimateDispersions(cds)
+
+#4.去除干扰因素：多样本整合####
+
+# 5. 筛选高变基因:无监督的三个方法
+# 5.1基于dpFeatures方法，fullModelFormulaStr是选择pData中的哪一个变量
+if (is.null(feature_type)) {
+  if (feature_type == "HVF") {
+    features <- VariableFeatures(monocleobject, assay ="RNA")
+    if (length(features) == 0) {
+      features <- VariableFeatures(FindVariableFeatures(monocleobject, assay = DefaultAssay(monocleobject)), assay = assay)
+      return(features)
+    }
+  }
+  if (feature_type == "Disp") {
+    disp_table <- dispersionTable(cds)
+    features <- subset(disp_table, mean_expression >= 0.1)$gene_id
+    return(features)
+  }
+  if(feature_type =="differentialGeneTest"){
+    
+    diff_test_res <- differentialGeneTest(monocle_cds,fullModelFormulaStr = paste0("~",cellAnno))##~后面是表示对谁做差异分析的变量
+    diff_test_res_sig <- diff_test_res[order(diff_test_res$qval,decreasing=F),]
+    
+    ordering_sce <- diff_test_res_sig[diff_test_res_sig$qval< 0.01,]
+    
+    if(nrow(ordering_sce)>3000){
+      
+      features <- ordering_sce$gene_short_name[1:3000]
+      
+    }else{
+      
+      features <- rdering_sce$gene_short_name
+    }
+  }
+  if (!dir.exists("./pseudotime monocle2")) {
+    dir.create("./pseudotime monocle2")
+  }
+  cds <- setOrderingFilter(cds, features)
+  plot_ordering_genes(cds)
+  ggsave("plot_ordering_genes.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  
+  # 6: 降维。降维的目的是为了更好的展示数据。函数里提供了很多种方法,
+  # 不同方法的最后展示的图都不太一样, 其中“DDRTree”是Monocle2使用的默认方法
+  cds <- reduceDimension(cds, max_components = 2,reduction_method = 'DDRTree',verbose=T,residualModelFormulaStr = "~orig.ident",)
+  
+  # 7: 对细胞进行排序
+  cds <- orderCells(cds)
+  save(cds,file="pseudotime monocle2/cds.rda")
+  # 8.State轨迹分布图
+  embeddings <- t(cds@reducedDimS)
+  colnames(embeddings) <- paste0(cds@dim_reduce_type, "_", 1:ncol(embeddings))
+  monocleobject[[cds@dim_reduce_type]] <- CreateDimReducObject(embeddings = embeddings, key = paste0(cds@dim_reduce_type, "_"), assay = "RNA")
+  monocleobject$Monocle2_State<- cds[["State"]]
+  monocleobject$Pseudotime<- cds$Pseudotime
+  DimPlot(monocleobject,group.by ="Monocle2_State",reduction = "umap")+scale_color_manual(values = color_qualitative5)
+  ggsave("Dimaplot_state.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  FeaturePlot(monocleobject,features = "Pseudotime",reduction = "umap",cols = color_gradient2)
+  ggsave("featureplot_time.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  
+  
+  ##Cluster轨迹分布图
+  plot_cell_trajectory(cds, color_by = "celltypes")+scale_color_manual(values =color_qualitative2)
+  ggsave("celltypes.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  ##Pseudotime轨迹图
+  plot_cell_trajectory(cds, color_by = "Pseudotime")+ scale_color_viridis(option = "D")
+  ggsave("Pseudotime.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  ##state轨迹图
+  plot_cell_trajectory(cds, color_by = "State")
+  ggsave("state.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  
+  meta=monocleobject@meta.data
+  xmin <- min(meta$Pseudotime)
+  xmax <- max(meta$Pseudotime)
+  ggplot(meta, aes(x=Pseudotime)) +
+    geom_density(aes(color=celltypes), size = 1.5) +
+    xlim(xmin, xmax) +
+    labs(title="Density Curves for Pseudotime by Celltypes", y="Frequency") +theme_minimal()+
+    scale_color_manual(values =color_qualitative2)+
+    theme(
+      panel.border = element_rect(color = "black", fill = NA, size = 1),  # 设置图的边框
+      panel.background = element_rect(fill = "white")  # 设置图的背景颜色
+    )
+  ggsave("celltype_with_time.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  
+  ggplot(meta) +
+    geom_bar(aes(x=celltypes,fill=Monocle2_State), position="fill")+
+    theme_minimal()+
+    scale_fill_manual(values =color_qualitative2)+
+    theme(
+      panel.border = element_rect(color = "black", fill = NA, size = 1),  # 设置图的边框
+      panel.background = element_rect(fill = "white")  # 设置图的背景颜色
+    )
+  ggsave("celltype_with_state.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
+  
+  
+  ##保存结果
+  write.csv(pData(cds), "./pseudotime monocle2/pseudotime.csv")
+  
+####基因变化图
+  
+  mygene=c("VIM","SPP1")
+  names(mygene)=mygene
+  library(ggrepel)
+  for( name in names(mygene)){
+    monocleobject$mygene=monocleobject@assays$RNA@counts[name,]
+    meta=monocleobject@meta.data
+    ggplot(meta, aes(x=Pseudotime, y=log10(mygene+1))) +
+      geom_jitter(aes(color=Monocle2_State), alpha = 0.7,size = 0.5, width =2)+scale_color_manual(values = color_qualitative5)+           # 添加散点
+      geom_smooth(method = "loess", color="grey",   # 使用线性拟合方法
+                  se = FALSE,span=0.5) +      # 不绘制置信区间
+      theme_minimal()+ labs(title = name,y = "log1p(Eepression Level+1)")+
+      theme(
+        panel.border = element_rect(color = "black", fill = NA, size = 1), 
+        panel.background = element_rect(fill = "white")  # 设置图的背景颜色
+      )
+    ggsave(file=paste(name,".pdf"),width = 5,height = 3,path = "./pseudotime monocle2")
+  }
+
+#寻找随时间变化的基因pseudotime is now a column in the phenotypic data as well as the cell state####
+  my_cds_subset=cds
+  my_pseudotime_de <- differentialGeneTest(my_cds_subset,
+                                           fullModelFormulaStr = "~sm.ns(Pseudotime)",
+                                           cores = 1)
+  pseudotime_de=filter(my_pseudotime_de,use_for_ordering=="TRUE",pval<0.05)
+  pseudotime_de=arrange(pseudotime_de,pval)
+  save(pseudotime_de,file="./pseudotime monocle2/pseudotime_de.rda")
+  sig_genes=pseudotime_de$gene_short_name
+  library(ClusterGVis)
+  df <- plot_pseudotime_heatmap2(cds[sig_genes[1:100],],
+                                 num_clusters =4,
+                                 cores = 1)
+  visCluster(object = df,plot.type = "line")
+  gene = sample(df$wide.res$gene,20,replace = F)
+  visCluster(object = df,plot.type = "heatmap",markGenes = gene)
+  pdf(file = "gh.pdf",height = 8,width = 6,onefile = F)
+  
+  visCluster(object = df,plot.type = "heatmap",
+             markGenes = gene)
+  dev.off()
+  
+  plot_genes_in_pseudotime(cds["RAMP1",],color_by ="level5") 
+  
+  
+#山脊图####
+  library(ggridges)
+  library(RColorBrewer)
+  library(scales)
+  ggplot(plotdf, aes(Pseudotime,colour=FIB_labels, file=FIB_labels))+
+    scale_x_continuous(limits = c(0, 50))+
+    geom_density(bw=0.5,size=1,alpha=0.5)+
+    scale_fill_manual(name="", values = col)+
+    scale_color_manual(name="",values=col)+
+    theme_minimal() +  
+    theme(panel.grid = element_blank())
+
+##分支点分析####
+  BEAM_res=BEAM(cds,branch_point = 1,cores = 4)
+  #会返回每个基因的显著性，显著的基因就是那些随不同branch变化的基因
+  #这一步很慢
+  BEAM_res=BEAM_res[,c("gene_short_name","pval","qval")]
+  saveRDS(BEAM_res, file = "BEAM_res.rds")
+  
+  tmp1=plot_genes_branched_heatmap(cds[row.names(subset(BEAM_res,qval<1e-4)),],
+                                   branch_point = 1,
+                                   num_clusters = 3, #这些基因被分成几个group
+                                   cores = 4,
+                                   branch_labels = c("Cell fate 1", "Cell fate 2"),
+                                   #hmcols = NULL, #默认值
+                                   hmcols = colorRampPalette(rev(brewer.pal(9, "PRGn")))(62),
+                                   branch_colors = c("#979797", "#F05662", "#7990C8"), #pre-branch, Cell fate 1, Cell fate 2分别用什么颜色
+                                   use_gene_short_name = T,
+                                   show_rownames = F,
+                                   return_heatmap = T #是否返回一些重要信息
+  )
+  
+  ##富集分析
+  library(clusterProfiler)
+  library(org.Hs.eg.db)
+  allcluster_go=data.frame()
+  for (i in unique(gene_group$Cluster)) {
+    small_gene_group=filter(gene_group,gene_group$Cluster==i)
+    df_name=bitr(small_gene_group$gene, fromType="SYMBOL", toType=c("ENTREZID"), OrgDb="org.Hs.eg.db")
+    go <- enrichGO(gene         = unique(df_name$ENTREZID),
+                   OrgDb         = org.Hs.eg.db,
+                   keyType       = 'ENTREZID',
+                   ont           = "BP",
+                   pAdjustMethod = "BH",
+                   pvalueCutoff  = 0.05,
+                   qvalueCutoff  = 0.2,
+                   readable      = TRUE)
+    go_res=go@result
+    if (dim(go_res)[1] != 0) {
+      go_res$cluster=i
+      allcluster_go=rbind(allcluster_go,go_res)
+    }
+  }
+  head(allcluster_go[,c("ID","Description","qvalue","cluster")])
+  
 
 
 
 
 
-
+  #查看在分叉处的差异基因
+  BEAM_res <- BEAM(cds, branch_point = 1, cores = 1)
+  BEAM_res <- BEAM_res[order(BEAM_res$qval),]
+  BEAM_res <- BEAM_res[,c("gene_short_name", "pval", "qval")]
+  write.csv(BEAM_res,file = "BEAM_res.csv")
+  plot_genes_branched_heatmap(mouse_monocle[row.names(subset(BEAM_res, qval < 1e-120)),],
+                              branch_point = 1,
+                              num_clusters = 6,
+                              cores = 1,
+                              use_gene_short_name = T,
+                              show_rownames = T)
 
 
 
