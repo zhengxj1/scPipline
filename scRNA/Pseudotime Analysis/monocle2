@@ -35,7 +35,6 @@ sc_cds <- newCellDataSet(
   featureData =fd,
   expressionFamily = negbinomial.size(),
   lowerDetectionLimit=0.1)
-#2. 质控####
 sc_cds <- detectGenes(sc_cds, min_expr = 0.1) 
 sc_cds <- sc_cds[fData(sc_cds)$num_cells_expressed > 10, ]
 
@@ -46,7 +45,7 @@ cds <- estimateDispersions(cds)
 
 #4.去除干扰因素：多样本整合####
 
-# 5. 筛选高变基因:无监督的三个方法
+#5. 筛选高变基因####
 # 5.1基于dpFeatures方法，fullModelFormulaStr是选择pData中的哪一个变量
 if (is.null(feature_type)) {
   if (feature_type == "HVF") {
@@ -61,9 +60,16 @@ if (is.null(feature_type)) {
     features <- subset(disp_table, mean_expression >= 0.1)$gene_id
     return(features)
   }
+  if (feature_type == "scDEG") {
+    diff.wilcox = FindAllMarkers(monocleobject, only.pos = TRUE, min.pct = 0.1,thresh.use = 0.1)
+    all.markers = diff.wilcox %>%dplyr::select(gene, everything()) %>% subset(p_val<0.05)
+    features<- subset(all.markers,p_val_adj<0.001)$gene
+    return(features)
+  }
   if(feature_type =="differentialGeneTest"){
     
-    diff_test_res <- differentialGeneTest(monocle_cds,fullModelFormulaStr = paste0("~",cellAnno))##~后面是表示对谁做差异分析的变量
+    diff_test_res <- differentialGeneTest(monocle_cds,fullModelFormulaStr = paste0("~",celltype),
+                                          reducedModelFormulaStr = "~ orig.ident")##~后面是表示对谁做差异分析的变量
     diff_test_res_sig <- diff_test_res[order(diff_test_res$qval,decreasing=F),]
     
     ordering_sce <- diff_test_res_sig[diff_test_res_sig$qval< 0.01,]
@@ -84,9 +90,11 @@ if (is.null(feature_type)) {
   plot_ordering_genes(cds)
   ggsave("plot_ordering_genes.pdf",path = "./pseudotime monocle2",height = 5,width = 5)
   
-  # 6: 降维。降维的目的是为了更好的展示数据。函数里提供了很多种方法,
+ # 6: 降维####
+  #。降维的目的是为了更好的展示数据。函数里提供了很多种方法
   # 不同方法的最后展示的图都不太一样, 其中“DDRTree”是Monocle2使用的默认方法
-  cds <- reduceDimension(cds, max_components = 2,reduction_method = 'DDRTree',verbose=T,residualModelFormulaStr = "~orig.ident",)
+  cds <- reduceDimension(cds, max_components = 2,reduction_method = 'DDRTree',
+                         verbose=T,residualModelFormulaStr = "~orig.ident",)
   
   # 7: 对细胞进行排序
   cds <- orderCells(cds)
