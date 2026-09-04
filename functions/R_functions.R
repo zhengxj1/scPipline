@@ -13,14 +13,1062 @@ library(glue)
 library(Seurat)
 library(ComplexHeatmap)
 library(circlize)
+library(harmony)
+library(SoupX)
+library(scDblFinder)
+library(celldex)
+library(SingleR)
+library(BiocParallel)
+library(Seurat)
+library(SeuratData)
+library(patchwork)
 
-p_load(params, tidyverse, glue, janitor, yarrr)
-p_load(RColorBrewer)
-library("wesanderson");library("yarrr");library("rcartocolor")
+#2. color####
+color_maping=c(
+  "ASCL1" = "#E41A1C", "ASCL2" = "#984EA3", "YAP1"  = "#377EB8", "NEUROD1"  = "#4DAF4A",
+  "GNEC" = "#0073C2", "TCGA_STAD" = "#EFC000", "TCGA_Normal" = "#008B45",
+  "NEC" = "#0073C2", "PRI" = "#EFC000", "N" = "#008B45","Stemness" = "#EFC000", "AC" = "#008B45",
+  "Epithelial" ='#1f77b4',"Stromal" ='#ff7f0e',"Fibroblast" ='#ff7f0e',"Fibro" ='#ff7f0e','Endothelial'='#9467bd',
+  'T_cell'='#2ca02c', 'Myeloid'='#d62728','B_cell'='#8c564b','NK_cell'='#e377c2',
+  'Neutrophil'="#882E72",'Immune'="#3B3B3BFF", 'Mast'= '#7f7f7f','Pericyte'="#6a3d9a",
+  'Plasma'='#bcbd22',  'SMC'="#FFFF33",
+  "Diffused" = '#d62728', "Intestinal" = '#2ca02c', "MIX" ='#ff7f0e',
+  "iCAF" = '#d62728', "NF" = '#2ca02c', "myoCAF" ='#ff7f0e','mCAF'="#1b5ba4",'Cycling_CAF'='#2B3D26'
+)
 
 
+colorlist <- list(
+  color_qualitative = list(
+    C_5=c("#89c8e8","#caa2f4","#1f78b4","#6a3d9a","#8acc72"),
+    C_Set1_9=c("#E41A1C","#377EB8","#4DAF4A","#984EA3","#FF7F00",
+               "#FFFF33","#A65628","#F781BF","#999999"),
+    C_Set2_8=c("#66C2A5", "#FC8D62", "#8DA0CB", "#E78AC3", "#A6D854",
+               "#FFD92F", "#E5C494", "#B3B3B3"),
+    C_Set3_12=c("#8DD3C7", "#FFFFB3", "#BEBADA", "#FB8072", 
+                "#80B1D3", "#FDB462", "#B3DE69", "#FCCDE5",
+                "#D9D9D9", "#BC80BD", "#CCEBC5", "#FFED6F"),
+    C_9=c("#ebd57c","#e18748","#ed4437","#fe9e37","#b24646",
+          "#96873b","#b49d99","#b37557","#fc9a9a"),
+    C_12=c("#ea5c6f","#f7905a","#e187cb","#fb948d","#e2b159",
+           "#ebed6f","#b2db87","#7ee7bb","#64cccf","#a9dce6",
+           "#a48cbe","#e4b7d6"),
+    C_13 = c('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
+             '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', "#3B3B3BFF",
+             '#17becf', "#FFFF33", "#882E72"),
+    C_12_2=c("#1b5ba4","#e95217","#f7ab56","#269c39","#8dc151",
+             "#da000e","#d0498a","#d3d6e8","#ed6b89","#69348d",
+             "#cfb0d3","#8d180c"),
+    C_30=c("#a4cde1","#67a4cc","#277fb8","#549da3","#96cb8f",
+           "#8bc96d","#4dae47","#5c9e43","#b79973","#f38989",
+           "#ec5051","#e32427","#ef6a45","#f9b769","#f9a341",
+           "#f48521","#ee8e46","#d4a6a8","#af93c4","#8660a8",
+           "#815e99","#c6b598","#f6f28f","#d4a55b","#b05a28"),
+    color=c('#00FFFF', '#222222', '#F3C300', '#875692', '#F38400', '#A1CAF1',
+            '#BE0032', '#C2B280', '#848482', '#008856', '#E68FAC', '#0067A5', '#F99379', '#604E97', '#F6A600',
+            '#B3446C', '#DCD300', '#882D17', '#8DB600', '#654522', '#E25822', '#2B3D26'),
+    C_36 = c('#E5D2DD', '#53A85F', '#F1BB72', '#F3B1A0', '#D6E7A3',
+             '#57C3F3', '#476D87', '#E95C59', '#E59CC4', '#AB3282',
+             '#23452F', '#BD956A', '#8C549C', '#585658', '#9FA3A8',
+             '#E0D4CA', '#5F3D69', '#C5DEBA', '#58A4C3', '#E4C755',
+             '#F7F398', '#AA9A59', '#E63863', '#E39A35', '#C1E6F3',
+             '#6778AE', '#91D0BE', '#B53E2B', '#712820', '#DCC1DD',
+             '#CCE0F5', '#CCC9E6', '#625D9E', '#68A180', '#3A6963',
+             '#968175'),
+    color29 = c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00",
+                "#FFFF33", "#A65628", "#F781BF", "#999999", "#BC8F8F",
+                "#20B2AA", "#00F5FF", "#FF34B3", "#000000", "#FFA500",
+                "#ADFF2F", "#FF6A6A", "#7FFFD4", "#AB82FF", "#90EE90",
+                "#00CD00", "#008B8B", "#6495ED", "#FFC1C1", "#CD5C5C",
+                "#8B008B", "#FF3030", "#7CFC00", "#708090"),
+    color18 = c('#eb4b3a', "#48bad0", "#1a9781", "#882E72", "#91D1C2FF",
+                "#7E6148FF", "#8491B4FF", "#3C5488FF", "#ef9a80", '#E5D2DD',
+                "#E64B35FF", "#350048", "#355783", "#4DBBD5FF", "#00A087FF",
+                "#F39B7FFF", "#DC0000FF", "#B09C85FF"),
+    colorcell_30 = c("#DC050C", "#1965B0", "#882E72", "#E7298A", "#E78AC3",
+                     "#B17BA6", "#FF7F00", "#FB8072", "#7BAFDE", "#FDB462",
+                     "#33A02C", "#B2DF8A", "#55A1B1", "#8DD3C7", "#A6761D",
+                     "#E6AB02", "#7570B3", "#BEAED4", "#666666", "#999999",
+                     "#aa8282", "#d4b7b7", "#8600bf", "#ba5ce3", "#808000",
+                     "#aeae5c", "#1e90ff", "#00bfff", "#56ff0d", "#ffff00"),
+    color9 = c("#00468BFF", "#ED0000FF", "#42B540FF", "#0099B4FF", "#925E9FFF",
+               "#FDAF91FF", "#AD002AFF", "#ADB6B6FF", "#1B1919FF"),
+    color19 = c("#E6AB02", "#E7298A", "#7570B3", "#D95F02", "#1B9E77",
+                "#CAB2D6", "#FDBF6F", "#F7AEB3", "#B2DF8A", "#A6CEE3",
+                "#999999", "#F780BF", "#D6372E", "#FADD4B", "#70B460",
+                "#E690C1", "#985EA8", "#A3A3A3", "#B7D3E5"),
+    color22 = c("#374E55FF", "#DF8F44FF", "#00A1D5FF", "#B24745FF", "#79AF97FF",
+                "#6A6599FF", "#80796BFF", "#3B3B3BFF", "#F39B7FFF"),
+    color10 = c("#0073C2FF", "#EFC000FF", "#868686FF", "#CD534CFF", "#7AA6DCFF",
+                "#003C67FF", "#8F7700FF", "#3B3B3BFF", "#A73030FF", "#4A6990FF")
+  ),
+  color_group = list(
+    C_2_1=c("#350048", "#FCE51D"),
+    C_2_2=c("#D62728", "#1F77B4"),
+    C_2_3=c('#E64B35FF','#4DBBD5FF'),
+    C_2_3=c("#E7B800", "#2E9FDF"),
+    C_3=c("#f29600","#4974a4","#b81316"),
+    C_5 = c('#eb4b3a', "#48bad0", "#1a9781",
+            "#355783", "#ef9a80"), # 5 种颜色
+    C_4 = c('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728') # 4 种颜色
+  ),
+  color_gradient = list(
+    color_gradient1 = c("#350048", "#FCE51D"), # 简单的深紫到亮黄
+    color_gradient3 = colorRampPalette(c("#3288BD", "white", "#D53E4F"))(50), # 蓝-白-红 渐变（50级）
+    color_gradient4 = "viridis_magma_dark_high", # Placeholder for scCustomize or a specific R color palette
+    color_gradient5 =c('#330066','#336699','#66CC66','#FFCC33')
+  )
+)
+#genesets####
 
 
+#3. functions####
+run_gene_heatplot <- function(scdata, 
+                              gene_sets, 
+                              patient_col = "orig.ident", 
+                              group_col = NULL,           # 若传 NULL，则只按 patient_col 聚合绘图
+                              group_order = NULL,         # 自定义列排列顺序
+                              celltype_filter = NULL,
+                              assay = "RNA",
+                              color_mapping = NULL,       # 顶部注释颜色映射 (命名向量)
+                              cap_limit = 2,              # Z-score 截断上下限 (默认 [-2, 2])
+                              save_path = "./Allmarkers_and_GSEA",
+                              file_name = "Gene_Heatmap") {
+  
+  dir.create(save_path, recursive = TRUE, showWarnings = FALSE)
+  
+  # 1. 过滤特定细胞亚群
+  scdata_sub <- scdata
+  if (!is.null(celltype_filter)) {
+    message(glue(">>> Filtering for cell type: {celltype_filter}"))
+    scdata_sub <- subset(scdata, subset = celltypes == celltype_filter)
+  }
+  
+  # 2. 构建 Pseudobulk 平均表达矩阵
+  message(glue(">>> Generating Pseudobulk matrix by {patient_col}..."))
+  
+  # 兼容 Seurat V4 (slot) 与 V5 (layer)
+  pb_matrix <- tryCatch({
+    AverageExpression(scdata_sub, group.by = patient_col, assays = assay, layer = "data")[[1]]
+  }, error = function(e) {
+    AverageExpression(scdata_sub, group.by = patient_col, assays = assay, slot = "data")[[1]]
+  })
+  
+  # 修复 Seurat 前缀与命名字符
+  pb_matrix <- as.matrix(pb_matrix)
+  colnames(pb_matrix) <- gsub(paste0("^", assay, "\\."), "", colnames(pb_matrix))
+  colnames(pb_matrix) <- gsub("\\.\\.", "_", colnames(pb_matrix))
+  
+  # 3. 对齐基因与模块 (严格保持 list 传入顺序)
+  rownames(pb_matrix) <- toupper(rownames(pb_matrix))
+  gene_sets_upper <- lapply(gene_sets, toupper)
+  
+  valid_genes <- c()
+  gene_pathway_map <- data.frame(Gene = character(), Pathway = character(), stringsAsFactors = FALSE)
+  
+  for (pw in names(gene_sets_upper)) {
+    intersect_g <- gene_sets_upper[[pw]][gene_sets_upper[[pw]] %in% rownames(pb_matrix)]
+    intersect_g <- setdiff(intersect_g, valid_genes) # 避免重复
+    
+    if (length(intersect_g) > 0) {
+      valid_genes <- c(valid_genes, intersect_g)
+      tmp_df <- data.frame(Gene = intersect_g, Pathway = pw, stringsAsFactors = FALSE)
+      gene_pathway_map <- rbind(gene_pathway_map, tmp_df)
+    }
+  }
+  
+  if (length(valid_genes) == 0) stop("Error: 提供的基因在矩阵中均未检测到表达！")
+  
+  pb_matrix <- pb_matrix[valid_genes, , drop = FALSE]
+  gene_pathway_map$Pathway <- factor(gene_pathway_map$Pathway, levels = names(gene_sets_upper))
+  
+  # 4. 排序样本/亚群列
+  if (!is.null(group_col) && group_col != patient_col) {
+    # 存在独立父级分组 (如 Group + Patient)
+    meta_info <- scdata_sub@meta.data %>%
+      dplyr::select(all_of(c(patient_col, group_col))) %>%
+      distinct() %>%
+      filter(!!sym(patient_col) %in% colnames(pb_matrix))
+    
+    if (!is.null(group_order)) {
+      meta_info[[group_col]] <- factor(meta_info[[group_col]], levels = group_order)
+    }
+    meta_info <- meta_info %>% arrange(!!sym(group_col), !!sym(patient_col))
+    ordered_cols <- as.character(meta_info[[patient_col]])
+    
+    # 顶部注释条
+    anno_col_df <- data.frame(Group = meta_info[[group_col]])
+    rownames(anno_col_df) <- ordered_cols
+    colnames(anno_col_df) <- group_col
+    
+    if (is.null(color_mapping)) {
+      top_ha <- HeatmapAnnotation(df = anno_col_df)
+    } else {
+      top_ha <- HeatmapAnnotation(df = anno_col_df, col = list(color_mapping))
+    }
+  } else {
+    # 单纯按细胞亚型 (level5) 排列
+    if (!is.null(group_order)) {
+      ordered_cols <- group_order[group_order %in% colnames(pb_matrix)]
+    } else {
+      ordered_cols <- colnames(pb_matrix)
+    }
+    
+    # 自动生成离散色彩注释
+    if (is.null(color_mapping)) {
+      col_pal <- scales::hue_pal()(length(ordered_cols))
+      names(col_pal) <- ordered_cols
+    } else {
+      col_pal <- color_mapping
+    }
+    top_ha <- HeatmapAnnotation(
+      Cluster = ordered_cols,
+      col = list(Cluster = col_pal),
+      show_legend = TRUE
+    )
+  }
+  
+  pb_matrix <- pb_matrix[, ordered_cols, drop = FALSE]
+  
+  # 5. 行 Z-score 标准化与极值截断 (强化视觉对比度)
+  mat_scaled <- t(scale(t(pb_matrix)))
+  mat_scaled[mat_scaled > cap_limit] <- cap_limit
+  mat_scaled[mat_scaled < -cap_limit] <- -cap_limit
+  
+  # 6. 设置高对比度颜色映射 (Classic Navy-White-Red)
+  col_fun <- colorRamp2::colorRamp2(
+    c(-cap_limit, 0, cap_limit), 
+    c("#0099CC", "white", "#CC0033")
+  )
+  
+  # 7. 绘制 ComplexHeatmap
+  message(">>> Generating ComplexHeatmap...")
+  
+  ph <- Heatmap(
+    mat_scaled,
+    name = "Z-Score",
+    col = col_fun,
+    top_annotation = top_ha,
+    row_split = gene_pathway_map$Pathway, # 按通路分块展示
+    cluster_rows = F,                # 保持传入 list 的基因顺序
+    cluster_columns = T,             # 保持指定的分群顺序
+    row_title_rot = 0,
+    row_title_gp = gpar(fontsize = 10, fontface = "bold"),
+    row_names_gp = gpar(fontsize = 9, fontface = "italic"),
+    column_names_gp = gpar(fontsize = 10),
+    column_names_rot = 90,
+    column_names_side = "bottom",
+    rect_gp = gpar(col = "white", lwd = 1), # 白色网格线
+    border = TRUE
+  )
+  
+  # 动态计算尺寸并保存
+  plot_width <- max(7, length(ordered_cols) * 0.45 + 3)
+  plot_height <- max(6, length(valid_genes) * 0.16 + 2)
+  
+  pdf(file.path(save_path, paste0(file_name, ".pdf")), width = plot_width, height = plot_height)
+  draw(ph)
+  dev.off()
+  
+  png(file.path(save_path, paste0(file_name, ".png")), width = plot_width, height = plot_height, units = "in", res = 300)
+  draw(ph)
+  dev.off()
+  
+  message(glue(">>> Heatmap 已成功保存至: {save_path}/{file_name}.pdf"))
+  return(list(plot = ph, matrix = mat_scaled))
+}
+run_gsva_heatplot <- function(scdata, 
+                              gene_sets, 
+                              patient_col = "orig.ident", 
+                              group_col = NULL,           # 若传 NULL，则只按 patient_col 聚合绘图
+                              group_order = NULL,         # 自定义列排列顺序
+                              celltype_filter = NULL,
+                              assay = "RNA",
+                              kcdf = "Gaussian",          # 连续型表达量用 Gaussian
+                              color_mapping = NULL,       # 顶部注释颜色映射
+                              cap_limit = 2,              # Z-score 截断上下限 (默认 [-2, 2])
+                              cluster_rows = TRUE,        # GSVA 通路通常建议开启行聚类
+                              cluster_columns = FALSE,    # 是否对列进行聚类
+                              save_path = "./GSVA_results",
+                              file_name = "GSVA_Heatmap") {
+  
+  dir.create(save_path, recursive = TRUE, showWarnings = FALSE)
+  
+  # 1. 过滤特定细胞亚群
+  scdata_sub <- scdata
+  if (!is.null(celltype_filter)) {
+    message(glue(">>> Filtering for cell type: {celltype_filter}"))
+    scdata_sub <- subset(scdata, subset = celltypes == celltype_filter)
+  }
+  
+  # 2. 构建 Pseudobulk 平均表达矩阵
+  message(glue(">>> Generating Pseudobulk matrix by {patient_col}..."))
+  
+  # 兼容 Seurat V4 (slot) 与 V5 (layer)
+  pb_matrix <- tryCatch({
+    AverageExpression(scdata_sub, group.by = patient_col, assays = assay, layer = "data")[[1]]
+  }, error = function(e) {
+    AverageExpression(scdata_sub, group.by = patient_col, assays = assay, slot = "data")[[1]]
+  })
+  
+  pb_matrix <- as.matrix(pb_matrix)
+  colnames(pb_matrix) <- gsub(paste0("^", assay, "\\."), "", colnames(pb_matrix))
+  colnames(pb_matrix) <- gsub("\\.\\.", "_", colnames(pb_matrix))
+  
+  # 清洗基因名并统一大写
+  pb_matrix <- pb_matrix[rowSums(pb_matrix) > 0, ]
+  rownames(pb_matrix) <- toupper(rownames(pb_matrix))
+  gene_sets_upper <- lapply(gene_sets, toupper)
+  
+  # 3. 运行 GSVA 通路富集分析 (兼容 GSVA 1.50+ 新接口与旧版接口)
+  message(">>> Calculating GSVA enrichment scores...")
+  gsva_matrix <- tryCatch({
+    # GSVA >= 1.50 (新语法)
+    param <- gsvaParam(exprData = pb_matrix, geneSets = gene_sets_upper, kcdf = kcdf, minSize = 2)
+    gsva(param)
+  }, error = function(e) {
+    # GSVA 旧版语法
+    gsva(expr = pb_matrix, gset.idx.list = gene_sets_upper, kcdf = kcdf, min.sz = 2, verbose = FALSE)
+  })
+  
+  # 4. 排序样本/亚群列
+  if (!is.null(group_col) && group_col != patient_col) {
+    meta_info <- scdata_sub@meta.data %>%
+      dplyr::select(all_of(c(patient_col, group_col))) %>%
+      distinct() %>%
+      filter(!!sym(patient_col) %in% colnames(gsva_matrix))
+    
+    if (!is.null(group_order)) {
+      meta_info[[group_col]] <- factor(meta_info[[group_col]], levels = group_order)
+    }
+    meta_info <- meta_info %>% arrange(!!sym(group_col), !!sym(patient_col))
+    ordered_cols <- as.character(meta_info[[patient_col]])
+    
+    anno_col_df <- data.frame(Group = meta_info[[group_col]])
+    rownames(anno_col_df) <- ordered_cols
+    colnames(anno_col_df) <- group_col
+    
+    if (is.null(color_mapping)) {
+      top_ha <- HeatmapAnnotation(df = anno_col_df)
+    } else {
+      top_ha <- HeatmapAnnotation(df = anno_col_df, col = list(color_mapping))
+    }
+  } else {
+    if (!is.null(group_order)) {
+      ordered_cols <- group_order[group_order %in% colnames(gsva_matrix)]
+    } else {
+      ordered_cols <- colnames(gsva_matrix)
+    }
+    
+    if (is.null(color_mapping)) {
+      col_pal <- scales::hue_pal()(length(ordered_cols))
+      names(col_pal) <- ordered_cols
+    } else {
+      col_pal <- color_mapping
+    }
+    top_ha <- HeatmapAnnotation(
+      Cluster = ordered_cols,
+      col = list(Cluster = col_pal),
+      show_legend = TRUE
+    )
+  }
+  
+  gsva_matrix <- gsva_matrix[, ordered_cols, drop = FALSE]
+  
+  # 5. 行 Z-score 标准化与极值截断
+  mat_scaled <- t(scale(t(gsva_matrix)))
+  mat_scaled[mat_scaled > cap_limit] <- cap_limit
+  mat_scaled[mat_scaled < -cap_limit] <- -cap_limit
+  
+  # 6. 设置高对比度颜色映射 (Classic Cyan-White-Red)
+  col_fun <- colorRamp2::colorRamp2(
+    c(-cap_limit, 0, cap_limit), 
+    c("#0099CC", "white", "#CC0033")
+  )
+  
+  # 7. 绘制 ComplexHeatmap
+  message(">>> Generating ComplexHeatmap...")
+  
+  ph <- Heatmap(
+    mat_scaled,
+    name = "GSVA Z-Score",
+    col = col_fun,
+    top_annotation = top_ha,
+    cluster_rows = cluster_rows,          # 是否对通路进行层级聚类
+    cluster_columns = cluster_columns,    # 是否对分群列进行聚类
+    row_title = "Pathways",
+    row_title_gp = gpar(fontsize = 11, fontface = "bold"),
+    row_names_gp = gpar(fontsize = 10, fontface = "plain"),
+    column_names_gp = gpar(fontsize = 10),
+    column_names_rot = 90,
+    column_names_side = "bottom",
+    rect_gp = gpar(col = "white", lwd = 1), # 白色细网格线
+    border = TRUE
+  )
+  
+  # 动态计算尺寸并保存
+  plot_width <- max(7, length(ordered_cols) * 0.45 + 3.5)
+  plot_height <- max(5, nrow(mat_scaled) * 0.35 + 2)
+  
+  pdf(file.path(save_path, paste0(file_name, ".pdf")), width = plot_width, height = plot_height)
+  draw(ph)
+  dev.off()
+  
+  png(file.path(save_path, paste0(file_name, ".png")), width = plot_width, height = plot_height, units = "in", res = 300)
+  draw(ph)
+  dev.off()
+  
+  message(glue(">>> GSVA Heatmap 已成功保存至: {save_path}/{file_name}.pdf"))
+  return(list(plot = ph, gsva_score = gsva_matrix, scaled_matrix = mat_scaled))
+}
+
+#Seurat快速数据探索####
+compare_cell_proportions <- function(seurat_obj,
+                                     celltype_col = "secondtype",
+                                     group_col = "Patho",
+                                     sample_col = "orig.ident",
+                                     test_method = "wilcox.test",
+                                     label_type = "p.format",
+                                     fill_colors = NULL) {
+  
+  meta <- seurat_obj@meta.data
+  
+  # 1. 检查必要列
+  required_cols <- c(celltype_col, group_col, sample_col)
+  missing_cols <- setdiff(required_cols, colnames(meta))
+  if (length(missing_cols) > 0) {
+    stop(paste("meta.data 中缺少以下列:", paste(missing_cols, collapse = ", ")))
+  }
+  
+  # 统一提取并清洗
+  df_input <- meta %>%
+    dplyr::select(
+      sample = all_of(sample_col),
+      group = all_of(group_col),
+      celltype = all_of(celltype_col)
+    ) %>%
+    filter(!is.na(sample), !is.na(group), !is.na(celltype)) %>%
+    mutate(group = as.factor(group))
+  
+  # 2. 计算每个样本中各类细胞的比例
+  prop_df <- df_input %>%
+    group_by(sample, group, celltype) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(sample) %>%
+    mutate(total = sum(n), proportion = n / total) %>%
+    ungroup()
+  
+  # 3. 补齐缺失亚群比例为 0
+  prop_complete <- prop_df %>%
+    complete(nesting(sample, group), celltype, fill = list(n = 0, proportion = 0))
+  
+  groups <- levels(prop_complete$group)
+  n_groups <- length(groups)
+  
+  if (n_groups < 2) {
+    stop("分组数量小于 2，无法进行组间比较！")
+  }
+  
+  # 4. 统计计算：各组均值 (通过 pivot_wider 避免 across 作用域报错)
+  mean_df <- prop_complete %>%
+    group_by(celltype, group) %>%
+    summarise(mean_prop = mean(proportion), .groups = "drop") %>%
+    pivot_wider(names_from = group, values_from = mean_prop, names_prefix = "mean_")
+  
+  # 计算组间检验 P 值
+  pval_df <- prop_complete %>%
+    group_by(celltype) %>%
+    summarise(
+      p_val = suppressWarnings({
+        if (n_groups == 2) {
+          tryCatch(wilcox.test(proportion ~ group)$p.value, error = function(e) 1)
+        } else {
+          if (test_method == "anova") {
+            tryCatch(summary(aov(proportion ~ group))[[1]][["Pr(>F)"]][1], error = function(e) 1)
+          } else {
+            tryCatch(kruskal.test(proportion ~ group)$p.value, error = function(e) 1)
+          }
+        }
+      }),
+      .groups = "drop"
+    )
+  
+  # 合并统计结果
+  stat_res <- left_join(mean_df, pval_df, by = "celltype") %>%
+    mutate(
+      p_adj = p.adjust(p_val, method = "BH"),
+      significance = case_when(
+        p_val < 0.001 ~ "***",
+        p_val < 0.01  ~ "**",
+        p_val < 0.05  ~ "*",
+        TRUE          ~ "ns"
+      )
+    ) %>%
+    arrange(p_val)
+  
+  # 5. 颜色配置
+  if (is.null(fill_colors)) {
+    if (n_groups == 2) {
+      fill_colors <- c("#4E79A7", "#E15759")
+    } else if (n_groups == 3) {
+      fill_colors <- c("#4E79A7", "#59A14F", "#E15759")
+    } else {
+      fill_colors <- scales::hue_pal()(n_groups)
+    }
+  }
+  
+  # 6. 画图
+  method_to_use <- if(n_groups == 2) "wilcox.test" else if(test_method == "anova") "anova" else "kruskal.test"
+  
+  p <- ggplot(prop_complete, aes(x = celltype, y = proportion, fill = group)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.8, position = position_dodge(0.8), width = 0.6) +
+    geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8),
+               size = 1.2, alpha = 0.7, color = "black") +
+    stat_compare_means(
+      aes(group = group),
+      method = method_to_use,
+      label = label_type,
+      label.y = max(prop_complete$proportion) * 1.05,
+      size = 3.2
+    ) +
+    scale_fill_manual(values = fill_colors) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+    theme_classic() +
+    labs(
+      title = paste0("Cell Proportion Comparison (", celltype_col, ")"),
+      subtitle = paste0("Test: ", ifelse(n_groups == 2, "Wilcoxon test", 
+                                         ifelse(test_method == "anova", "One-way ANOVA", "Kruskal-Wallis test"))),
+      x = "Cell Types",
+      y = "Proportion per Sample",
+      fill = group_col
+    ) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+      plot.subtitle = element_text(hjust = 0.5, size = 10, color = "grey30"),
+      axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, face = "bold", color = "black"),
+      axis.text.y = element_text(color = "black"),
+      legend.position = "top"
+    )
+  print(p)
+  return(list(stat_res = stat_res, plot = p, data = prop_complete))
+}
+#' 统一患者水平生存分析函数 (支持 Seurat 对象或普通 Metadata 数据框)
+#'
+#' @param data Seurat 单细胞对象 或 包含临床信息的 data.frame
+#' @param patient.col 病人/样本 ID 列名 (默认 "orig.ident")
+#' @param time.col 生存时间列名 (数值型，默认 "OS_time")
+#' @param status.col 生存状态列名 (0/1 或 FALSE/TRUE，默认 "OS_status")
+#' @param by 分析维度: 
+#'   - "clinical": 临床分组 (支持 data.frame 和 Seurat)
+#'   - "cell_abundance": 细胞类型丰度占比 (仅支持 Seurat)
+#'   - "gene": 基因平均表达量 (仅支持 Seurat)
+#' @param group.col 当 by = "clinical" 时指定的分组列名 (如 "ANP", "treatment")
+#' @param cell.col 当 by = "cell_abundance" 时指定的细胞注释列名 (如 "level5")
+#' @param target_cell 当 by = "cell_abundance" 时指定的目标亚群 (如 "myoCAF")
+#' @param gene 当 by = "gene" 时指定的目标基因 (如 "CALCA")
+#' @param assay 提取表达量时的 Assay (默认 DefaultAssay(data))
+#' @param cutoff 连续变量二分类切点: "median", "mean", 或 "surv_cutpoint"
+#' @param group_order 指定分组因子顺序 (如 c("Control", "Treatment") 或 c("Low", "High"))
+#' @param palette 曲线调色板 (如 "npg", "jco", "Set1" 或自定义颜色向量)
+#' @param time_unit 坐标轴时间单位标签 (默认 "Months")
+#' @param ... 传递给 survminer::ggsurvplot 的其余参数
+#'
+#' @return 包含 patient_df, fit, cox_model, cox_summary, plot 的 list
+#' @export
+RunPatientSurvival <- function(data,
+                               patient.col = "orig.ident",
+                               time.col = "OS_time",
+                               status.col = "OS_status",
+                               by = c("clinical", "cell_abundance", "gene"),
+                               group.col = NULL,
+                               cell.col = "level5",
+                               target_cell = NULL,
+                               gene = NULL,
+                               assay = NULL,
+                               cutoff = c("median", "mean", "surv_cutpoint"),
+                               group_order = NULL,
+                               palette = "npg",
+                               time_unit = "Months",
+                               ...) {
+  # 1. 依赖库检测
+  for (pkg in c("survival", "survminer", "dplyr")) {
+    if (!requireNamespace(pkg, quietly = TRUE)) {
+      stop(sprintf("Package '%s' is required. Please install it first.", pkg), call. = FALSE)
+    }
+  }
+  
+  by <- match.arg(by)
+  cutoff <- match.arg(cutoff)
+  
+  # 2. 判断输入对象类型并提取元数据
+  is_seurat <- inherits(data, "Seurat")
+  if (is_seurat) {
+    meta <- data@meta.data
+  } else if (is.data.frame(data)) {
+    meta <- data
+    if (by %in% c("cell_abundance", "gene")) {
+      stop("When 'data' is a data.frame, only by = 'clinical' is supported.", call. = FALSE)
+    }
+  } else {
+    stop("'data' must be a Seurat object or a data.frame.", call. = FALSE)
+  }
+  
+  # 3. 检查基础生存列
+  base_cols <- c(patient.col, time.col, status.col)
+  missing_base <- setdiff(base_cols, colnames(meta))
+  if (length(missing_base) > 0) {
+    stop(paste0("Missing required columns in metadata: ", paste(missing_base, collapse = ", ")), call. = FALSE)
+  }
+  
+  # 提取并清洗去重后的病人级别基础表
+  clinical_df <- meta %>%
+    dplyr::select(dplyr::all_of(base_cols)) %>%
+    dplyr::distinct() %>%
+    dplyr::rename(
+      patient_id = dplyr::all_of(patient.col),
+      time       = dplyr::all_of(time.col),
+      status     = dplyr::all_of(status.col)
+    )
+  
+  if (any(duplicated(clinical_df$patient_id))) {
+    warning("Duplicate patient IDs found with conflicting clinical records. Keeping the first occurrence.")
+    clinical_df <- clinical_df[!duplicated(clinical_df$patient_id), ]
+  }
+  
+  clinical_df$time <- as.numeric(clinical_df$time)
+  clinical_df$status <- as.numeric(clinical_df$status)
+  
+  # 4. 根据模式分支聚合计算指标
+  if (by == "clinical") {
+    if (is.null(group.col) || !group.col %in% colnames(meta)) {
+      stop("Please specify a valid 'group.col' present in metadata when by = 'clinical'.", call. = FALSE)
+    }
+    feature_title <- paste0("Survival by ", group.col)
+    
+    group_df <- meta %>%
+      dplyr::select(patient_id = dplyr::all_of(patient.col), Group = dplyr::all_of(group.col)) %>%
+      dplyr::distinct()
+    
+    if (any(duplicated(group_df$patient_id))) {
+      group_df <- group_df[!duplicated(group_df$patient_id), ]
+    }
+    
+    patient_df <- dplyr::inner_join(clinical_df, group_df, by = "patient_id")
+    patient_df <- patient_df %>% dplyr::filter(!is.na(Group) & Group != "" & Group != "NA")
+    patient_df$Group <- droplevels(as.factor(patient_df$Group))
+    
+    if (!is.null(group_order)) {
+      valid_order <- intersect(group_order, levels(patient_df$Group))
+      patient_df$Group <- factor(patient_df$Group, levels = valid_order)
+    }
+    
+  } else if (by == "cell_abundance") {
+    if (is.null(target_cell)) {
+      stop("Please specify 'target_cell' when by = 'cell_abundance'.", call. = FALSE)
+    }
+    if (!cell.col %in% colnames(meta)) {
+      stop(sprintf("Column '%s' not found in metadata.", cell.col), call. = FALSE)
+    }
+    feature_title <- paste0("Cell Abundance: ", target_cell)
+    
+    agg_df <- meta %>%
+      dplyr::group_by(patient_id = .data[[patient.col]]) %>%
+      dplyr::summarise(
+        value = sum(.data[[cell.col]] == target_cell) / dplyr::n(),
+        .groups = "drop"
+      )
+    
+    patient_df <- dplyr::inner_join(clinical_df, agg_df, by = "patient_id")
+    
+  } else if (by == "gene") {
+    if (is.null(gene)) {
+      stop("Please specify 'gene' when by = 'gene'.", call. = FALSE)
+    }
+    if (!requireNamespace("Seurat", quietly = TRUE)) {
+      stop("Package 'Seurat' is required for gene expression extraction.", call. = FALSE)
+    }
+    
+    assay <- assay %||% Seurat::DefaultAssay(data)
+    if (!gene %in% rownames(data[[assay]])) {
+      stop(sprintf("Gene '%s' not found in assay '%s'.", gene, assay), call. = FALSE)
+    }
+    feature_title <- paste0("Gene Expression: ", gene)
+    
+    raw_exp <- tryCatch({
+      SeuratObject::GetAssayData(data, assay = assay, layer = "data")[gene, ]
+    }, error = function(e) {
+      SeuratObject::GetAssayData(data, assay = assay, slot = "data")[gene, ]
+    })
+    meta$temp_exp <- as.numeric(raw_exp)
+    
+    agg_df <- meta %>%
+      dplyr::group_by(patient_id = .data[[patient.col]]) %>%
+      dplyr::summarise(
+        value = mean(.data[["temp_exp"]], na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    patient_df <- dplyr::inner_join(clinical_df, agg_df, by = "patient_id")
+  }
+  
+  # 5. 对连续变量执行二分类切分
+  if (by %in% c("cell_abundance", "gene")) {
+    patient_df <- patient_df %>% dplyr::filter(!is.na(time) & !is.na(status) & !is.na(value))
+    
+    if (cutoff == "median") {
+      cut_val <- stats::median(patient_df$value, na.rm = TRUE)
+      patient_df$Group <- ifelse(patient_df$value >= cut_val, "High", "Low")
+    } else if (cutoff == "mean") {
+      cut_val <- mean(patient_df$value, na.rm = TRUE)
+      patient_df$Group <- ifelse(patient_df$value >= cut_val, "High", "Low")
+    } else if (cutoff == "surv_cutpoint") {
+      res_cut <- survminer::surv_cutpoint(patient_df, time = "time", event = "status", variables = "value")
+      res_cat <- survminer::surv_categorize(res_cut)
+      patient_df$Group <- res_cat$value
+    }
+    patient_df$Group <- factor(patient_df$Group, levels = c("Low", "High"))
+  }
+  
+  # 6. 数据有效性检查
+  patient_df <- patient_df %>% dplyr::filter(!is.na(time) & !is.na(status) & !is.na(Group))
+  n_groups <- length(levels(patient_df$Group))
+  
+  if (nrow(patient_df) < 5) {
+    stop("Too few valid patient records remaining after filtering (N < 5).", call. = FALSE)
+  }
+  
+  # 7. 生存建模 (KM + Cox)
+  fit <- survival::survfit(survival::Surv(time, status) ~ Group, data = patient_df)
+  cox_mod <- survival::coxph(survival::Surv(time, status) ~ Group, data = patient_df)
+  cox_sum <- summary(cox_mod)
+  
+  # 提取二分类 HR
+  hr_label <- ""
+  if (n_groups == 2) {
+    hr <- round(cox_sum$conf.int[1, 1], 2)
+    hr_l <- round(cox_sum$conf.int[1, 3], 2)
+    hr_h <- round(cox_sum$conf.int[1, 4], 2)
+    hr_label <- sprintf(" (HR = %.2f, 95%%CI: %.2f-%.2f)", hr, hr_l, hr_h)
+  }
+  
+  # 调色板自适应
+  if (length(palette) > 1 && length(palette) < n_groups) {
+    palette <- scales::hue_pal()(n_groups)
+  }
+  
+  # 8. 绘制 KM 曲线
+  p <- survminer::ggsurvplot(
+    fit,
+    data = patient_df,
+    pval = TRUE,
+    pval.method = TRUE,
+    conf.int = FALSE,
+    risk.table = TRUE,
+    risk.table.col = "strata",
+    risk.table.height = 0.25,
+    palette = palette,
+    legend.title = paste0("Group", hr_label),
+    legend.labs = levels(patient_df$Group),
+    xlab = paste0("Time (", time_unit, ")"),
+    ylab = "Overall Survival Probability",
+    title = feature_title,
+    ggtheme = ggplot2::theme_classic(base_size = 12),
+    ...
+  )
+  
+  print(p)
+  
+  return(invisible(list(
+    patient_df = patient_df,
+    fit = fit,
+    cox_model = cox_mod,
+    cox_summary = cox_sum,
+    plot = p
+  )))
+}
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+
+quickFindMarkers <- function(srt,
+                                     group.by = NULL,
+                                     celltypes = NULL,
+                                     topn = 5,
+                                     logfc.threshold = 0.25,
+                                     min.pct = 0.25,
+                                     only.pos = TRUE,
+                                     p_val_cutoff = 0.05) {
+  # 1. 依赖检测
+  for (pkg in c("Seurat", "dplyr")) {
+    if (!requireNamespace(pkg, quietly = TRUE)) {
+      stop(sprintf("Package '%s' is required. Please install it first.", pkg), call. = FALSE)
+    }
+  }
+  
+  # 2. 设置分组并进行子集过滤
+  if (!is.null(group.by)) {
+    Seurat::Idents(srt) <- srt@meta.data[[group.by]]
+  } else {
+    group.by <- "ident"
+  }
+  
+  if (!is.null(celltypes)) {
+    valid_subgroups <- intersect(celltypes, levels(Seurat::Idents(srt)))
+    if (length(valid_subgroups) < 2) {
+      stop("Specified 'celltypes' must contain at least 2 valid clusters present in the data.", call. = FALSE)
+    }
+    srt_sub <- subset(srt, idents = valid_subgroups)
+    Seurat::Idents(srt_sub) <- factor(Seurat::Idents(srt_sub), levels = valid_subgroups)
+  } else {
+    srt_sub <- srt
+    valid_subgroups <- levels(Seurat::Idents(srt_sub))
+  }
+  
+  message(sprintf("Calculating markers across %d groups: %s ...", 
+                  length(valid_subgroups), paste(valid_subgroups, collapse = ", ")))
+  
+  # 3. 差异表达计算
+  markers_all <- Seurat::FindAllMarkers(
+    object = srt_sub,
+    only.pos = only.pos,
+    min.pct = min.pct,
+    logfc.threshold = logfc.threshold,
+    verbose = FALSE
+  )
+  
+  if (nrow(markers_all) == 0) {
+    warning("No marker genes met the filtering threshold.")
+    return(list(all_markers = markers_all, top_markers = NULL, marker_list = NULL))
+  }
+  
+  # 兼容 Seurat v4 (avg_log2FC / avg_logFC)
+  fc_col <- intersect(c("avg_log2FC", "avg_logFC"), colnames(markers_all))[1]
+  
+  # 4. 过滤并提取 TopN 表格
+  top_markers_df <- markers_all %>%
+    dplyr::filter(p_val_adj < p_val_cutoff) %>%
+    dplyr::group_by(cluster) %>%
+    dplyr::slice_max(order_by = .data[[fc_col]], n = topn, with_ties = FALSE) %>%
+    dplyr::ungroup()
+  
+  # 转换为命名的 list 便于后续直接调用
+  marker_list <- split(top_markers_df$gene, top_markers_df$cluster)
+  marker_list <- marker_list[intersect(valid_subgroups, names(marker_list))]
+  
+  return(top_markers_df)}
+  
+#美化出图####
+#' 绘制高颜值单细胞分组气泡图 (GroupDotPlot)
+#'
+#' @param srt Seurat 单细胞对象 (兼容 Seurat v4/v5)
+#' @param features 基因向量或命名列表 (传入 list 时自动按组切块展示分面)
+#' @param group.by 细胞分组变量 (元数据列名，默认为 NULL 即使用 Idents(srt))
+#' @param assay 使用的 Assay (默认 DefaultAssay(srt))
+#' @param layer 提取表达量的层/插槽 (默认 "data")
+#' @param scale 是否对基因平均表达量进行 Z-score 标准化 (TRUE 或 FALSE)
+#' @param scale_min 表达量/Z-score 下限截断值 (默认 -2)
+#' @param scale_max 表达量/Z-score 上限截断值 (默认 2)
+#' @param dot_min 最小点大小 (默认 0)
+#' @param dot_scale 最大点大小 (默认 6)
+#' @param col_palette 渐变配色方案 (可选 "RdBu", "Spectral", "Viridis", 或自定义颜色向量)
+#' @param flip 是否翻转坐标轴 (默认 FALSE 为 X 轴基因，Y 轴分组；TRUE 为 X 轴分组，Y 轴基因)
+#' @param cluster_groups 是否对细胞分组 (Y轴) 进行层次聚类排序 (默认 FALSE)
+#'
+#' @return ggplot2 对象
+#' @export
+GroupDotPlot <- function(srt,
+                         features,
+                         group.by = NULL,
+                         assay = NULL,
+                         layer = "data",
+                         scale = TRUE,
+                         scale_min = -2,
+                         scale_max = 2,
+                         dot_min = 0,
+                         dot_scale = 6,
+                         col_palette = "RdBu",
+                         flip = FALSE,
+                         cluster_groups = FALSE) {
+  # 1. 依赖库检查
+  for (pkg in c("Seurat", "ggplot2", "Matrix", "dplyr", "tidyr", "scales")) {
+    if (!requireNamespace(pkg, quietly = TRUE)) {
+      stop(sprintf("Package '%s' is required. Please install it first.", pkg), call. = FALSE)
+    }
+  }
+  
+  if (is.null(assay)) {
+    assay <- Seurat::DefaultAssay(srt)
+  }
+  
+  # 2. 解析 features 与 分组信息
+  is_feature_list <- is.list(features)
+  if (is_feature_list) {
+    feature_df <- data.frame(
+      Feature = unlist(features, use.names = FALSE),
+      FeatureGroup = rep(names(features), times = vapply(features, length, integer(1))),
+      stringsAsFactors = FALSE
+    )
+    feature_names <- feature_df$Feature
+  } else {
+    feature_names <- as.character(features)
+    feature_df <- data.frame(Feature = feature_names, stringsAsFactors = FALSE)
+  }
+  
+  # 3. 提取矩阵数据 (兼容 Seurat v4/v5)
+  all_features <- rownames(srt[[assay]])
+  valid_idx <- feature_names %in% all_features
+  valid_features <- feature_names[valid_idx]
+  
+  if (length(valid_features) == 0) {
+    stop("None of the specified features were found in the assay.", call. = FALSE)
+  }
+  if (length(valid_features) < length(feature_names)) {
+    missing_feats <- feature_names[!valid_idx]
+    warning(paste0("Features omitted (not found): ", paste(missing_feats, collapse = ", ")))
+    feature_df <- feature_df[feature_df$Feature %in% valid_features, , drop = FALSE]
+  }
+  
+  raw_mat <- tryCatch({
+    SeuratObject::GetAssayData(srt, assay = assay, layer = layer)
+  }, error = function(e) {
+    SeuratObject::GetAssayData(srt, assay = assay, slot = layer)
+  })
+  
+  expr_mat <- raw_mat[valid_features, , drop = FALSE]
+  
+  # 4. 获取分组向量
+  if (is.null(group.by)) {
+    group_vec <- Seurat::Idents(srt)
+  } else {
+    if (!group.by %in% colnames(srt@meta.data)) {
+      stop(sprintf("Column '%s' not found in seurat metadata.", group.by), call. = FALSE)
+    }
+    group_vec <- srt@meta.data[[group.by]]
+  }
+  group_vec <- as.factor(group_vec)
+  group_levels <- levels(group_vec)
+  
+  # 5. 统计各组平均表达量与表达比例
+  plot_data_list <- list()
+  
+  for (grp in group_levels) {
+    cells_idx <- which(group_vec == grp)
+    if (length(cells_idx) > 0) {
+      sub_mat <- expr_mat[, cells_idx, drop = FALSE]
+      avg_exp <- Matrix::rowMeans(sub_mat)
+      pct_exp <- Matrix::rowSums(sub_mat > 0) / length(cells_idx) * 100
+    } else {
+      avg_exp <- rep(0, length(valid_features))
+      pct_exp <- rep(0, length(valid_features))
+    }
+    plot_data_list[[grp]] <- data.frame(
+      Feature = valid_features,
+      Group = grp,
+      AvgExp = avg_exp,
+      PctExp = pct_exp,
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  plot_data <- do.call(rbind, plot_data_list)
+  
+  # 6. Z-score 标准化与截断
+  if (isTRUE(scale)) {
+    plot_data <- plot_data %>%
+      dplyr::group_by(Feature) %>%
+      dplyr::mutate(
+        ExpVal = as.vector(scale(AvgExp)),
+        ExpVal = ifelse(is.na(ExpVal), 0, ExpVal),
+        ExpVal = pmin(pmax(ExpVal, scale_min), scale_max)
+      ) %>%
+      dplyr::ungroup()
+    legend_title <- "Mean Exp\n(Z-score)"
+  } else {
+    plot_data$ExpVal <- plot_data$AvgExp
+    legend_title <- "Mean Exp"
+  }
+  
+  # 7. 合并基因分组信息并设定因子顺序
+  if (is_feature_list) {
+    plot_data <- dplyr::left_join(plot_data, feature_df, by = "Feature")
+    plot_data$Feature <- factor(plot_data$Feature, levels = unique(feature_df$Feature))
+    plot_data$FeatureGroup <- factor(plot_data$FeatureGroup, levels = unique(feature_df$FeatureGroup))
+  } else {
+    plot_data$Feature <- factor(plot_data$Feature, levels = unique(valid_features))
+  }
+  
+  # 聚类分组排序 (可选)
+  if (isTRUE(cluster_groups) && length(group_levels) > 2) {
+    wide_mat <- plot_data %>%
+      dplyr::select(Feature, Group, ExpVal) %>%
+      tidyr::pivot_wider(names_from = Feature, values_from = ExpVal) %>%
+      tibble::column_to_rownames("Group")
+    group_hclust <- stats::hclust(stats::dist(as.matrix(wide_mat)))
+    plot_data$Group <- factor(plot_data$Group, levels = group_hclust$labels[group_hclust$order])
+  } else {
+    plot_data$Group <- factor(plot_data$Group, levels = group_levels)
+  }
+  
+  # 8. 调色板设置
+  if (length(col_palette) == 1) {
+    if (col_palette == "RdBu") {
+      colors <- c("#2166AC", "#67A9CF", "#F7F7F7", "#FDDBC7", "#EF8A62", "#B2182B")
+    } else if (col_palette == "Spectral") {
+      colors <- rev(c("#9E0142", "#D53E4F", "#F46D43", "#FDAE61", "#FEE08B", "#FFFFBF", "#E6F598", "#ABDDA4", "#66C2A5", "#3288BD", "#5E4FA2"))
+    } else if (col_palette == "Viridis") {
+      colors <- c("#440154", "#3B528B", "#21908C", "#5DC863", "#FDE725")
+    } else {
+      colors <- c("#313695", "#FFFFBF", "#A50026")
+    }
+  } else {
+    colors <- col_palette
+  }
+  
+  # 9. ggplot2 绘图
+  p <- ggplot2::ggplot(plot_data, ggplot2::aes(x = Feature, y = Group)) +
+    ggplot2::geom_point(ggplot2::aes(size = PctExp, color = ExpVal)) +
+    ggplot2::scale_size_continuous(
+      name = "Percent\nExpressed (%)",
+      range = c(dot_min, dot_scale),
+      limits = c(0, 100),
+      breaks = c(0, 25, 50, 75, 100)
+    ) +
+    ggplot2::scale_color_gradientn(
+      name = legend_title,
+      colors = colors,
+      guide = ggplot2::guide_colorbar(
+        frame.colour = "black",
+        ticks.colour = "black",
+        barwidth = 0.8,
+        barheight = 4
+      )
+    ) +
+    ggplot2::theme_bw(base_size = 12) +
+    ggplot2::theme(
+      panel.grid.major = ggplot2::element_line(color = "grey92", linewidth = 0.4),
+      panel.grid.minor = ggplot2::element_blank(),
+      panel.border = ggplot2::element_rect(colour = "black", fill = NA, linewidth = 0.8),
+      axis.text.x = ggplot2::element_text(angle = 90, hjust = 1, vjust = 1, color = "black", size = 10),
+      axis.text.y = ggplot2::element_text(color = "black", size = 10),
+      axis.title = ggplot2::element_blank(),
+      legend.title = ggplot2::element_text(size = 9, face = "bold"),
+      legend.text = ggplot2::element_text(size = 8),
+      legend.box.spacing = ggplot2::unit(0.2, "cm"),
+      strip.background = ggplot2::element_rect(fill = "grey95", colour = "black", linewidth = 0.6),
+      strip.text = ggplot2::element_text(face = "bold", size = 10)
+    )
+  
+  # 10. 分块与轴翻转处理
+  if (is_feature_list && !flip) {
+    p <- p + ggplot2::facet_grid(~ FeatureGroup, scales = "free_x", space = "free_x")
+  } else if (is_feature_list && flip) {
+    p <- p + ggplot2::facet_grid(FeatureGroup ~ ., scales = "free_y", space = "free_y")
+  }
+  
+  if (isTRUE(flip)) {
+    p <- p + ggplot2::coord_flip()
+  }
+  
+  return(p)
+}
 
 #functions 数据处理####
 # 1. 获取基因注释
@@ -33,11 +1081,9 @@ filter_genes_matrix <- function(expr_matrix,
                          min_samples = 0.1) {
   library(org.Hs.eg.db)
   # 获取基因注释
-  detailed_info <- select(org.Hs.eg.db,
+  detailed_info <- AnnotationDbi::select(org.Hs.eg.db,
                           keys = rownames(expr_matrix),
-                          columns = c("SYMBOL", "GENENAME", "GENETYPE", 
-                                      "CHR", "CHRLOC", "CHRLOCEND", 
-                                      "ENSEMBL", "ENTREZID", "UNIPROT"),
+                          columns = c("SYMBOL", "GENETYPE", "CHR"),
                           keytype = "SYMBOL")
   
   
@@ -77,7 +1123,7 @@ filter_genes_gene <- function(gene,
                          remove_xy = TRUE) {
   library(org.Hs.eg.db)
   # 获取基因注释
-  detailed_info <- select(org.Hs.eg.db,
+  detailed_info <- AnnotationDbi::select(org.Hs.eg.db,
                           keys = gene,
                           columns = c("SYMBOL", "GENENAME", "GENETYPE", 
                                       "CHR", "CHRLOC", "CHRLOCEND", 
@@ -107,8 +1153,8 @@ filter_genes_seurat <- function(obj,
                                 remove_mitochondrial = TRUE,
                                 remove_ribosomal = TRUE, 
                                 remove_xy = TRUE,
-                                min_cpm = 1, 
-                                min_samples = 0.1) {
+                                min_cpm = 0, 
+                                min_samples = 0) {
   library(org.Hs.eg.db)
   library(stringr)
   library(Seurat)
@@ -120,7 +1166,7 @@ filter_genes_seurat <- function(obj,
   
   # 2. 获取基因注释信息
   # 注意：select 可能会返回一对多的匹配，这里取唯一值
-  gene_info <- select(org.Hs.eg.db,
+  gene_info <- AnnotationDbi::select(org.Hs.eg.db,
                       keys = all_genes,
                       columns = c("SYMBOL", "GENETYPE", "CHR"),
                       keytype = "SYMBOL")
@@ -174,15 +1220,36 @@ filter_genes_seurat <- function(obj,
   return(filtered_obj)
 }
 
-library(harmony)
-library(SoupX)
-library(scDblFinder)
-library(celldex)
-library(SingleR)
-library(BiocParallel)
-library(Seurat)
-library(SeuratData)
-library(patchwork)
+filter_patient_specific_genes <- function(obj, threshold = 0.8, whitelist = NULL, assay = "RNA") {
+  message("Step 1: Calculating patient-level expression matrix...")
+  # 获取 Raw Counts
+  counts <- Seurat::GetAssayData(obj, assay = assay, slot = "counts")
+  idents <- obj$orig.ident
+  # 计算每个病人的 Sum Counts (Pseudobulk)
+  freq_pt <- sapply(unique(idents), function(x) {
+    return(Matrix::rowSums(counts[, idents == x, drop = FALSE]))
+  })
+  message("Step 2: Normalizing and calculating Gini coefficients...")
+  # CPM 标准化 (Log)
+  freq_pt_cpm <- edgeR::cpm(freq_pt, log = TRUE, prior.count = 1)
+  # 计算 Gini 系数
+  gini_pt <- apply(freq_pt_cpm, 1, reldist::gini)
+  # 识别病人特异性基因
+  pt_specific_genes <- names(which(gini_pt > threshold))
+  # 执行白名单保护
+  if (!is.null(whitelist)) {
+    protected <- intersect(pt_specific_genes, whitelist)
+    if (length(protected) > 0) {
+      message(paste("Protecting", length(protected), "genes in whitelist..."))
+      pt_specific_genes <- setdiff(pt_specific_genes, whitelist)
+    }
+  }
+  message(paste("Total genes to remove:", length(pt_specific_genes)))
+  genes_to_keep <- setdiff(rownames(obj), pt_specific_genes)
+  obj_filtered <- subset(obj, features = genes_to_keep)
+  return(obj_filtered)
+}
+
 
 run_seurat <- function(sc) {
   sc <-sc%>% NormalizeData() %>%
@@ -298,6 +1365,8 @@ basic_qc_v5 <- function(input_sce, cols = NULL, mt = 20, rb = 50, hb = 1) {
   
   return(input_sce.filt) 
 }
+
+
 
 celltype_celltype_table <- function(adata, celltype1, celltype2) {
   if (inherits(adata, "Seurat")) {
@@ -1222,27 +2291,25 @@ remove_small_batches <- function(seurat_obj, batch_key, min_cells = 10) {
   return(seurat_filtered)
 }  
   
-pca_analysis <- function(data, is.log) {
-  if (is.log)
-    data <- data
-  else
+pca_analysis <- function(data, is.log = TRUE) {
+  if (!is.log) {
     data <- log2(data + 1)
-  svd <- base::svd(scale(
-    x = t(data),
-    center = TRUE,
-    scale = FALSE
-  ))
-  percent <- svd$d ^ 2 / sum(svd$d ^ 2) * 100
-  percent <-
-    sapply(seq_along(percent),
-           function(i) {
-             round(percent[i], 1)
-           })
+  }
+  
+  # 直接使用 prcomp 进行 PCA 计算
+  # 假设输入的 data 格式为：行是样本，列是基因
+  # prcomp 默认自带 center = TRUE（按列/基因中心化），非常安全
+  pca_res <- prcomp(data, scale. = F) 
+  
+  # 计算方差贡献率
+  percent <- round(pca_res$sdev^2 / sum(pca_res$sdev^2) * 100, 1)
+  
   return(list(
-    sing.val = svd,
-    variation = percent))
+    pcs = pca_res$x,       # pca_res$x 包含了已经乘以奇异值 D 的真实样本坐标
+    variation = percent
+  ))
 }
-scatter.density.pc <- function(
+plot_pca_scatter <- function(
     pcs, 
     pc.var, 
     group.name, 
@@ -1361,30 +2428,25 @@ scatter.density.pc <- function(
     pList[[i]] <- ggdraw(p2)
   }
   pList[[i+1]] <- le
-  return(pList)
-}
+  return(pList)}
 
 pca_analysis_plot <- function(
     data,
     # 数据预处理参数
     is.log = FALSE,
     scale.features = FALSE, # 新增：是否对特征（基因）进行scale（除以标准差）
-    
     # 分组与可视化参数
     group,                   # 必须：分组信息向量
     group.name = "Group",    # 图例名称
     color = NULL,            # 自定义颜色向量，长度需与group水平数一致
-    
     # PCA绘图选择参数
     plot.pc.pairs = 2,       # 绘制前N对PC，可设为数值或向量c(1,2,3)
     title = "PCA Analysis",
-    
     # 图形细节参数
     strokeColor = "black",
     strokeSize = 0.5,
     pointSize = 3,
     alpha = 0.8,
-    
     # 输出控制
     return.type = "plot",    # "plot": 返回图形；"all": 返回列表(包含pca结果和图形)
     verbose = TRUE           # 是否打印解释方差信息
