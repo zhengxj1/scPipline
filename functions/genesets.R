@@ -1,4 +1,35 @@
 geneSets <- list()
+
+#肿瘤趋化####
+geneSets$T_NK_Recruitment <- c(
+  "CXCL9", "CXCL10", "CXCL11", "CCL3", "CCL4", "CCL5", "XCL1", "XCL2"
+)
+
+geneSets$Macrophage_Recruitment <- c(
+  "CCL2", "CCL7", "CCL8", "CCL13", "CCL15", "CSF1", "SPP1"
+)
+
+geneSets$Treg_Recruitment <- c(
+  "CCL17", "CCL22", "CCL1", "CCL28"
+)
+geneSets$Neutrophil_MDSC_Recruitment <- c(
+  "CXCL1", "CXCL2", "CXCL3", "CXCL5", "CXCL6", "CXCL8"
+)
+geneSets$DC_Recruitment <- c(
+  "CCL20", "CCL19", "CCL21", "FLT3LG"
+)
+geneSets$Stroma <- c(
+  "CXCL12", "CALCA", "ADM", "VEGFA", "TGFB1","MMP2", "MMP9", "COL1A1", "FN1", "LDHA", "SLC2A1", "HIF1A"
+)
+geneSets$Checkpoint_Inhibition <- c(
+  "CD274", "PDCD1LG2", "FGL1", "VSIR", "VTCN1", "CD47", "PVRL2", "PVR"
+)
+geneSets$markergene=c('ASCL1','NEUROD1',
+                      'POU2F3','ASCL2',
+                      'YAP1','HNF4A')
+
+
+
 ####Steam genes####
 genes_to_check= c('ASCL1','TFF3','SOX4','KLF6',
                   'NEUROD1','NEUROD4',
@@ -100,17 +131,16 @@ geneSets$resistant_genes <- c("RUNX3", "NR4A1", "CD69", "CXCR6", "NR4A3")
 geneSets$costimulatory_genes <- c("ICOS", "CD226", "TNFRSF14", "TNFRSF25", "TNFRSF9", "CD28")
 
 
-geneSets <- list(
-  classical_HLA = c("HLA-A", "HLA-B", "HLA-C"),
-  nonclassical_HLA = c("HLA-E", "HLA-F", "HLA-G"),
-  light_chain = "B2M",
-  mica_micb = c("MICA", "MICB"),
-  immunoproteasome = c("PSMB8", "PSMB9"),
-  peptide_transport = c("TAP1", "TAP2"),
-  peptide_loading = c("TAPBP", "CALR", "PDIA3"),
-  eraap = c("ERAP1", "ERAP2"),
-  transcription_regulators = c("NLRC5", "IRF1", "IRF2", "STAT1", "JAK1", "JAK2")
-)
+#MHC####
+geneSets$classical_HLA = c("HLA-A", "HLA-B", "HLA-C")
+geneSets$nonclassical_HLA = c("HLA-E", "HLA-F", "HLA-G")
+geneSets$light_chain = "B2M"
+geneSets$mica_micb = c("MICA", "MICB")
+geneSets$immunoproteasome = c("PSMB8", "PSMB9")
+geneSets$peptide_transport = c("TAP1", "TAP2")
+geneSets$peptide_loading = c("TAPBP", "CALR", "PDIA3")
+geneSets$eraap = c("ERAP1", "ERAP2")
+geneSets$transcription_regulators = c("NLRC5", "IRF1", "IRF2", "STAT1", "JAK1", "JAK2")
 
 ####GOBP_ACTIVATION_OF_IMMUNE_RESPONSE
 geneSets$Immune_Response=c("C1QA","C1QB","C1QC","HLA-DP1",'IL1B',"CCL3","CCL4","CCL5","CCL6","CSF1")
@@ -304,8 +334,7 @@ geneSets$Retaining_Cells=c(
   "D12ERTD123E", "HEPACAM2", "MSH5", "ARFGAP3", "RAPGEF4", "SLC12A6", "PLA2G5", "RGS16", "DDIT4L",
   "FGD3", "KRBA1", "PLXNC1", "ATP1B2", "DIO2", "HRNR", "SERPINB12", "ARHGEF28", "GNAL", "GM12446",
   "DIO2", "EMCN", "CYB561A3", "MYBPHL", "SORBS1", "PADI3", "GRASP", "PRKCG", "RPAP2", "ITGAX",
-  "ADAMTSL3"
-))
+  "ADAMTSL3")
 
 
 
