@@ -1,5 +1,4 @@
- "/home/jing/anaconda3/envs/SCP/lib/R/library"
-
+.libPaths(c("/home/jing/anaconda3/envs/SCP/lib/R/library"))
 
 
 
