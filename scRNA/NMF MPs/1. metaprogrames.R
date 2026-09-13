@@ -193,7 +193,7 @@ intra_min_parameter <- 35
 intra_max_parameter <- 10
 inter_min_parameter <- 10
 
-
+Genes_nmf_w_basis=w_basis_tumor
 # get top 50 genes for each NMF program 
 nmf_programs          <- lapply(Genes_nmf_w_basis, function(x) apply(x, 2, function(y) names(sort(y, decreasing = T))[1:50]))
 nmf_programs          <- lapply(nmf_programs,toupper) ## convert all genes to uppercase 
