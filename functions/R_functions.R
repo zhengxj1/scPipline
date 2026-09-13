@@ -787,6 +787,63 @@ RunPatientSurvival <- function(data,
 }
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
+run_survival_analysis_logrank <- function(clinical_data, 
+                                          time_col = "OS", 
+                                          event_col = "EVENT", 
+                                          group_col = "Ecotype",
+                                          end_time = NULL, 
+                                          risk.table = FALSE, 
+                                          conf.int = FALSE, 
+                                          palette = "Set1", 
+                                          title = "") {
+  
+  df <- clinical_data
+  
+  # 规范化生存时间截断（Right Censoring 机制，符合统计学规范）
+  if (!is.null(end_time)) {
+    message(paste0("Censoring OS at time = ", end_time, " months"))
+    df <- df %>%
+      mutate(
+        !!sym(event_col) := ifelse(!!sym(time_col) > end_time, 0, !!sym(event_col)),
+        !!sym(time_col)  := pmin(!!sym(time_col), end_time)
+      )
+    x_limit <- c(0, end_time)
+  } else {
+    message("Using all available follow-up events")
+    x_limit <- NULL
+  }
+  
+  # 构建公式与拟合生存曲线
+  surv_formula <- as.formula(paste0("Surv(", time_col, ", ", event_col, ") ~ ", group_col))
+  surv_fit <- survfit(surv_formula, data = df)
+  
+  # 绘制符合论文排版规格的高清图
+  surv_plot <- ggsurvplot(
+    surv_fit, 
+    data = df,  
+    title = title, 
+    font.title = c(16, "bold", "navy"), 
+    pval = TRUE, 
+    conf.int = conf.int,
+    legend = "top", 
+    risk.table = risk.table,
+    pval.size = 5.5,
+    legend.title = group_col,
+    legend.labs = sort(unique(as.character(df[[group_col]]))),
+    font.legend = c(12, "bold"),
+    font.x = c(13, "bold"),
+    font.y = c(13, "bold"),
+    font.tickslab = c(11),
+    size = 1.1,
+    palette = palette,
+    ggtheme = theme_bw() + theme(panel.grid = element_blank()),
+    xlab = "Overall Survival (Months)", 
+    xlim = x_limit,
+    break.x.by = 60
+  )
+  
+  return(surv_plot)
+}
 
 quickFindMarkers <- function(srt,
                                      group.by = NULL,
@@ -2605,6 +2662,3 @@ pca_analysis_plot <- function(
     }
   }
 }
-
-
-
