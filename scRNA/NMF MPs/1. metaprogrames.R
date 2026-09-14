@@ -75,10 +75,8 @@ valid_samples <- names(sample_counts[sample_counts >= min_cells])
 cpm_list <- lapply(valid_samples, function(s) {
   cell_ids <- rownames(meta[meta$orig.ident == s, ])
   sub_counts <- counts_all[, cell_ids]
-  
   # 1. 过滤掉在当前样本内表达全为 0 的基因
   sub_counts <- sub_counts[rowSums(sub_counts) > 0, ]
-  
   # 2. 计算文库总数 (Library size)
   lib_size <- colSums(sub_counts)
   
@@ -188,7 +186,7 @@ saveRDS(h_coef_tumor,  file.path(out_dir, "nmf_h_coef_tumor.RDS"))
 library(future.apply)
 library(parallel)
 avail_cores <- parallel::detectCores()
-workers_to_use <- max(1, avail_cores - 2)
+workers_to_use <- 5
 plan(multisession, workers = workers_to_use)
 
 process_sample_nmf <- function(s_name, mat, ranks_to_test) {
@@ -260,9 +258,9 @@ saveRDS(h_coef_tumor,  file.path(out_dir, "nmf_h_coef_tumor_filter.RDS"))
 # 2) Selected NMFs are then clustered iteratively, as described in Figure S1. At the end of the process, each cluster generates a list of the 50 genes (i.e. the MP) that represent the NMF programs that contributed to the cluster. Notably, not all initially selected NMFs end up participating in a cluster  
 
 ## Parameters 
-intra_min_parameter <- 20
-intra_max_parameter <- 15
-inter_min_parameter <- 6
+intra_min_parameter <- 35
+intra_max_parameter <- 10
+inter_min_parameter <- 10
 
 Genes_nmf_w_basis=w_basis_tumor
 # get top 50 genes for each NMF program 
@@ -286,7 +284,9 @@ nmf_intersect        <- nmf_intersect[order.dendrogram(nmf_intersect_hc), order.
 
 # 
 # Cluster selected NMF programs to generate MPs
-
+Min_intersect_initial <- 10   # the minimal intersection cutoff for defining the first NMF program in a cluster
+Min_intersect_cluster <- 10    # the minimal intersection cutoff for adding a new NMF to the forming cluster 
+Min_group_size        <- 5    # the minimal group size to consider for defining the first NMF program in a cluster 
 ### Parameters for clustering
 common_progs  <- intersect(colnames(nmf_intersect), colnames(nmf_programs))
 nmf_programs  <- nmf_programs[, common_progs, drop = FALSE]
@@ -305,28 +305,21 @@ while (length(Sorted_intersection) > 0 && Sorted_intersection[1] > Min_group_siz
   
   seed_prog    <- names(Sorted_intersection[1])
   Curr_cluster <- c(Curr_cluster, seed_prog)
-  
   ### intersection between all remaining NMFs and Genes in MP 
   Genes_MP     <- nmf_programs[, seed_prog]
-  
   # 按名字安全剔除
   nmf_programs <- nmf_programs[, colnames(nmf_programs) != seed_prog, drop = FALSE] 
-  
   if (ncol(nmf_programs) > 0) {
     Intersection_with_Genes_MP <- sort(apply(nmf_programs, 2, function(x) length(intersect(Genes_MP, x))), decreasing = TRUE)
   } else {
     Intersection_with_Genes_MP <- numeric(0)
   }
   NMF_history  <- Genes_MP 
-  
   while (length(Intersection_with_Genes_MP) > 0 && Intersection_with_Genes_MP[1] >= Min_intersect_cluster) {  
-    
     add_prog     <- names(Intersection_with_Genes_MP)[1]
     Curr_cluster <- c(Curr_cluster, add_prog)
-    
     Genes_MP_temp   <- sort(table(c(NMF_history, nmf_programs[, add_prog])), decreasing = TRUE)
     Genes_at_border <- Genes_MP_temp[which(Genes_MP_temp == Genes_MP_temp[50])]
-    
     if (length(Genes_at_border) > 1) {
       Genes_curr_NMF_score <- c()
       for (i in Curr_cluster) {
@@ -336,7 +329,6 @@ while (length(Sorted_intersection) > 0 && Sorted_intersection[1] > Min_group_siz
           w_mat <- Genes_nmf_w_basis[[curr_study]]
           match_g <- match(names(Genes_at_border), toupper(rownames(w_mat)))
           valid_idx <- !is.na(match_g)
-          
           if (any(valid_idx) && i %in% colnames(w_mat)) {
             Q <- w_mat[match_g[valid_idx], i]
             names(Q) <- names(Genes_at_border)[valid_idx]
@@ -407,8 +399,92 @@ ggplot(data = nmf_intersect_meltI_NEW, aes(x=Var1, y=Var2, fill=100*value/(100-v
 
 
 MP_list <-  do.call(cbind, MP_list)
+MP_list
 
+inds_sorted <- unlist(lapply(Cluster_list, function(x) match(x, colnames(nmf_intersect_original))))
+inds_sorted <- inds_sorted[!is.na(inds_sorted)]
+unclustered_inds <- setdiff(1:ncol(nmf_intersect_original), inds_sorted)
+inds_new <- c(inds_sorted, unclustered_inds)
 
+# 2. 转换为数值坐标矩阵 (避免字符离散轴对齐偏差)
+sim_mat <- nmf_intersect_original[inds_new, inds_new]
+jaccard_mat <- 100 * sim_mat / (100 - sim_mat)
+
+df_melt <- reshape2::melt(jaccard_mat)
+df_melt$x_idx <- as.numeric(df_melt$Var1)
+df_melt$y_idx <- as.numeric(df_melt$Var2)
+
+# 3. 计算每个 Cluster 在图上的边界框与中心点
+cluster_sizes <- sapply(Cluster_list, length)
+cluster_ends   <- cumsum(cluster_sizes)
+cluster_starts <- c(1, cluster_ends[-length(cluster_ends)] + 1)
+
+df_boxes <- data.frame(
+  MP_name = paste0("MP_", seq_along(Cluster_list)),
+  xmin    = cluster_starts - 0.5,
+  xmax    = cluster_ends + 0.5,
+  ymin    = cluster_starts - 0.5,
+  ymax    = cluster_ends + 0.5,
+  x_mid   = (cluster_starts + cluster_ends) / 2,
+  y_mid   = (cluster_starts + cluster_ends) / 2
+)
+
+# 4. 绘图：热图 + 对角线方框 + MP 标签
+p_mp_heatmap <- ggplot() +
+  # 基础 Jaccard 热图瓦片
+  geom_tile(data = df_melt, aes(x = x_idx, y = y_idx, fill = value)) +
+  scale_fill_gradient2(
+    limits = c(2, 25),
+    low = custom_magma[1:111],
+    mid = custom_magma[112:222],
+    high = custom_magma[223:333],
+    midpoint = 13.5,
+    oob = squish,
+    name = "Similarity\n(Jaccard index)"
+  ) +
+  # 沿对角线绘制每个 MP 聚类簇的矩形框
+  geom_rect(
+    data = df_boxes,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    color = "black",
+    fill = NA,
+    linewidth = 0.6
+  ) +
+  # 在每个方框中心或右上方标注 MP 名称
+  geom_text(
+    data = df_boxes,
+    aes(x = x_mid, y = y_mid, label = MP_name),
+    color = "white",
+    fontface = "bold",
+    size = 3.8
+  ) +
+  # 在坐标轴外侧 (上方) 增加清晰的 MP 标尺
+  annotate(
+    "text",
+    x = df_boxes$x_mid,
+    y = max(df_melt$y_idx) + (0.03 * max(df_melt$y_idx)),
+    label = df_boxes$MP_name,
+    size = 3.2,
+    fontface = "bold",
+    angle = 45,
+    hjust = 0
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_classic() +
+  theme(
+    axis.ticks = element_blank(),
+    axis.line = element_blank(),
+    axis.title = element_blank(),
+    axis.text = element_blank(),
+    panel.background = element_blank(),
+    plot.margin = margin(t = 25, r = 10, b = 10, l = 10),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    legend.justification = "bottom"
+  ) +
+  guides(fill = guide_colourbar(barheight = 5, barwidth = 1.2))
+
+print(p_mp_heatmap)
 
 # Program for depicting the MP distribution of a given cell types across and within samples 
 # ------------------------------------------------------------------------------------------- 
@@ -435,7 +511,7 @@ library(scalop)  # see https://rdrr.io/github/jlaffy/scalop/man/sigScores.html
 library(gridExtra)
 library(ggpubr)
 
-
+My_study=cpm_list
 
 ### Define the following:
 # My_study  =
