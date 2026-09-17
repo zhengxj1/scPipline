@@ -7,6 +7,10 @@ library(viridis)
 # Custom color palette
 library(RColorBrewer)
 library(viridis)
+library(Rtsne)
+library(dbscan)
+
+
 custom_magma <- c(colorRampPalette(c("white", rev(magma(323, begin = 0.15))[1]))(10), rev(magma(323, begin = 0.18)))
 # -------------------------------------------------------------------------------------------
 # Function for selecting robust nonnegative matrix factorization (NMF) programs
@@ -63,6 +67,113 @@ nmf_programs <- function(cpm, is.log=F, rank, method="snmf/r", seed=1) {
   
   return(nmf_programs_scores)
 }
+
+
+dbscan_programs <- function(cpm, initial_dims=50, perplexity = 35, max_iter=7000, eps = 1.8, minpts=10, min_size= -Inf, max_size = Inf, seed=1) {
+  
+  # Processing cpm data
+  CP100K_log <- log2((cpm/10) + 1)
+  CP100K_log <- CP100K_log[apply(CP100K_log, 1, function(x) length(which(x > 3.5)) > ncol(CP100K_log)*0.02),]
+  CP100K_log <- CP100K_log - rowMeans(CP100K_log)
+    
+  if(3*perplexity >= ncol(CP100K_log) - 1) {
+    perplexity <- (ncol(CP100K_log) - 2)/3
+    warning(paste("perplexity is too large - using ", (ncol(CP100K_log) - 2)/3, sep = ""))
+  } 
+  
+  # Performing tSNE                                       
+  set.seed(seed = seed)
+  tsne <-  Rtsne(t(CP100K_log), dims = 2, pca = T, max_iter = max_iter, perplexity = perplexity, initial_dims = initial_dims)$Y
+  rm(.Random.seed, envir=.GlobalEnv)
+  
+  # Perfoming density-based clustering 
+  ds <-  dbscan(tsne, eps = eps, minPts = minpts)$cluster
+  
+  # Filtering clusters based on size 
+  clusters <- split(colnames(CP100K_log), as.character(ds))
+  clusters <- clusters[names(clusters)!="0"]
+  
+  if(length(clusters) == 0) return(NA) 
+  
+  clusters_final <- clusters[sapply(clusters, function(x) length(x) > ncol(CP100K_log)*min_size & length(x) < ncol(CP100K_log)*max_size )] 
+  
+  if(length(clusters_final) == 1) return(NA) 
+  
+  # Getting differentially expressed genes in each cluster 
+  clusters_sig <- list()
+  
+  for(i in names(clusters_final)) {
+    a <- clusters_final[[i]] # gets cells in the cluster
+    if(length(a) > (ncol(CP100K_log)-2)) {
+      clusters_sig[[i]] <- NA
+    } else {
+      fc <- rowMeans(CP100K_log[,is.element(colnames(CP100K_log), a)]) - rowMeans(CP100K_log[,!is.element(colnames(CP100K_log), a)])
+      p <- apply(CP100K_log, 1, function(x) t.test(x[is.element(colnames(CP100K_log), a)], x[!is.element(colnames(CP100K_log), a)])$p.value)
+      clusters_sig[[i]] <- data.frame("log2(FC)" = fc, "ttest_p" =p)
+    }
+  }
+  
+  return(list("clusters_cells" = clusters_final, "clusters_sig" = clusters_sig))
+}
+
+
+dbscan_tsne_plot <- function(cpm, initial_dims=50, perplexity = 35, max_iter=7000, eps = 1.8, minpts=10, min_size= -Inf, max_size = Inf, seed=1, save.plot=FALSE, dir=NULL, plot.title=NULL)
+ {
+  
+  ## Processing cpm data
+  CP100K_log <- log2((cpm/10) + 1)
+  CP100K_log <- CP100K_log[apply(CP100K_log, 1, function(x) length(which(x > 3.5)) > ncol(CP100K_log)*0.02),]
+  CP100K_log <- CP100K_log - rowMeans(CP100K_log)
+    
+  if(3*perplexity >= ncol(CP100K_log) - 1) {
+    perplexity <- (ncol(CP100K_log) - 2)/3
+    warning(paste("perplexity is too large - using ", (ncol(CP100K_log) - 2)/3, sep = ""))
+  } 
+  
+  # Performing tSNE                               
+  set.seed(seed = seed)
+  tsne <-  Rtsne(t(CP100K_log), dims = 2, pca = T, max_iter = max_iter, perplexity = perplexity, initial_dims = initial_dims)$Y
+  rm(.Random.seed, envir=.GlobalEnv)
+  
+  # Perfoming density-based clustering 
+  ds <-  dbscan(tsne, eps = eps, minPts = minpts)$cluster
+  ds <- as.character(ds)
+  ds[ds=="0"] <- NA
+  
+  # Filtering clusters based on size 
+  size <- table(ds)
+  ds[is.element(ds, names(size)[size > max_size*ncol(CP100K_log) | size < min_size*ncol(CP100K_log)])] <- NA
+  
+  # Plotting clusters
+  tsne_plot <- data.frame("tSNE1"= tsne[,1], "tSNE2"=tsne[,2], "clusters"=ds)
+  
+  p1 <- ggplot(tsne_plot, aes(x = tSNE1, y = tSNE2, colour = clusters)) + 
+    geom_point(alpha = 0.9, size=2.2) + 
+    theme(panel.background = element_blank(), panel.border=element_rect(fill=F), axis.line = element_blank(),  axis.text = element_text(size=11), axis.title = element_text(size=12),  plot.title = element_text(size = 13), legend.key=element_blank()) +
+    scale_color_brewer(palette = "Set2", name="Discrete\nClusters", na.value = "gray80", breaks=unique(na.omit(tsne_plot$clusters))) +
+    labs(x="tSNE 1", y="tSNE 2", title=plot.title) 
+
+  if(save.plot == TRUE) {  
+    if(is.null(dir))  {
+      pdf(paste0(plot.title, "tsne_clusters.pdf"), width = 3.8, height = 3.2)
+      print(p1)
+      dev.off()   
+    } else {
+        pdf(paste0(dir, "/", plot.title, "tsne_clusters.pdf"), width = 3.8, height = 3.2)
+        print(p1)
+        dev.off()   
+    }
+  }
+  
+  return(p1)
+}
+
+
+
+
+
+
+                                 
 #数据准备CPM####
 library(Seurat)
 library(Matrix)
@@ -96,10 +207,6 @@ saveRDS(cpm_list, "Data_ready/tumors_scRNAseq_CPM.RDS")
 # 1. 基础环境与自定义脚本加载
 library(NMF)
 library(parallel)
-# 请确保你的当前工作目录包含作者的 3 个自定义 R 脚本
-source("dbscan_programs.R")
-source("dbscan_tsne_plot.R")
-source("nmf_programs.R")
 # 2. 创建输出目录结构
 out_dir <- "Output/module1"
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
