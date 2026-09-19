@@ -1,1 +1,153 @@
+import os
+import argparse
+from pathlib import Path
+from typing import Optional, Union
 
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+import scanpy as sc
+import seaborn as sns
+import matplotlib.pyplot as plt
+
+import spatialdata as sd
+from spatialdata_io import xenium
+
+
+def process_xenium_sample(
+    xenium_path: Union[str, Path],
+    sample_id: str,
+    output_plot_dir: Union[str, Path],
+    output_h5ad_dir: Union[str, Path],
+    save_spatial_coords: bool = True,
+    dpi: int = 300,
+) -> sc.AnnData:
+    """
+    处理单个 10x Xenium 样本的质控与标准化导出
+    """
+    xenium_path = Path(xenium_path)
+    output_plot_dir = Path(output_plot_dir)
+    output_h5ad_dir = Path(output_h5ad_dir)
+    
+    output_plot_dir.mkdir(parents=True, exist_ok=True)
+    output_h5ad_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[{sample_id}] 加载 Xenium SpatialData: {xenium_path}")
+    sdata = xenium(str(xenium_path))
+    
+    # 提取表达表与元数据
+    adata = sdata.tables["table"].copy()
+    adata.obs["sample"] = str(sample_id)
+    adata.obs_names = [f"{sample_id}_{bc}" for bc in adata.obs_names]
+
+    # 确保 spatial 物理坐标存在于 obsm 中（方便后续 scanpy/squidpy 直接绘图与计算生态位）
+    if save_spatial_coords and "spatial" not in adata.obsm:
+        # Xenium 默认在 obs 中记录 cell 中心坐标
+        coord_cols = [("x_centroid", "y_centroid"), ("cell_centroid_x", "cell_centroid_y")]
+        for x_col, y_col in coord_cols:
+            if x_col in adata.obs and y_col in adata.obs:
+                adata.obsm["spatial"] = adata.obs[[x_col, y_col]].to_numpy()
+                break
+
+    # 1. 稳健的 QC 指标计算
+    if "n_genes_by_counts" not in adata.obs:
+        sc.pp.calculate_qc_metrics(adata, percent_top=None, log1p=False, inplace=True)
+
+    # 兼容 transcript_counts 与 total_counts
+    if "transcript_counts" not in adata.obs:
+        if "total_counts" in adata.obs:
+            adata.obs["transcript_counts"] = adata.obs["total_counts"]
+        else:
+            adata.obs["transcript_counts"] = np.asarray(adata.X.sum(axis=1)).ravel()
+
+    # 2. 绘制多面板 QC 分布图
+    fig, axs = plt.subplots(1, 4, figsize=(16, 4))
+    
+    sns.histplot(adata.obs["transcript_counts"], kde=False, ax=axs[0], color="#2b5c8f")
+    axs[0].set_title(f"Total transcripts ({sample_id})")
+    axs[0].set_xlabel("Transcripts per cell")
+
+    sns.histplot(adata.obs["n_genes_by_counts"], kde=False, ax=axs[1], color="#4682b4")
+    axs[1].set_title(f"Unique genes ({sample_id})")
+    axs[1].set_xlabel("Genes per cell")
+
+    if "cell_area" in adata.obs:
+        sns.histplot(adata.obs["cell_area"], kde=False, ax=axs[2], color="#20b2aa")
+        axs[2].set_title(f"Cell Area ({sample_id})")
+        axs[2].set_xlabel("Area (pixels / µm²)")
+    else:
+        axs[2].text(0.5, 0.5, "cell_area not found", ha="center", va="center")
+
+    if "nucleus_area" in adata.obs and "cell_area" in adata.obs:
+        # 防止除零异常
+        nuc_ratio = adata.obs["nucleus_area"] / (adata.obs["cell_area"] + 1e-6)
+        adata.obs["nucleus_ratio"] = nuc_ratio
+        sns.histplot(nuc_ratio, kde=False, ax=axs[3], color="#e76f51")
+        axs[3].set_title(f"Nucleus ratio ({sample_id})")
+        axs[3].set_xlabel("Nucleus / Cell Area")
+    else:
+        axs[3].text(0.5, 0.5, "nucleus_area not found", ha="center", va="center")
+
+    plt.tight_layout()
+    plot_path = output_plot_dir / f"QC_metrics_{sample_id}.png"
+    fig.savefig(plot_path, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[{sample_id}] QC 图表已保存至: {plot_path}")
+
+    # 3. 导出 AnnData
+    h5ad_path = output_h5ad_dir / f"Xenium_{sample_id}_raw.h5ad"
+    adata.write_h5ad(h5ad_path)
+    print(f"[{sample_id}] AnnData 已成功导出至: {h5ad_path} | 细胞数: {adata.n_obs}, 基因数: {adata.n_vars}\n")
+
+    return adata
+
+
+def batch_process(
+    sample_dict: dict,
+    base_out_dir: Union[str, Path],
+    dpi: int = 300,
+):
+    """
+    批量处理多个样本
+    sample_dict 格式示例:
+    {
+        "Sample_1": "/path/to/xenium_out_1",
+        "Sample_2": "/path/to/xenium_out_2"
+    }
+    """
+    base_out_dir = Path(base_out_dir)
+    plot_dir = base_out_dir / "export_plots"
+    h5ad_dir = base_out_dir / "adata_objects"
+
+    adatas = {}
+    for s_id, s_path in sample_dict.items():
+        try:
+            adatas[s_id] = process_xenium_sample(
+                xenium_path=s_path,
+                sample_id=s_id,
+                output_plot_dir=plot_dir,
+                output_h5ad_dir=h5ad_dir,
+                dpi=dpi,
+            )
+        except Exception as e:
+            print(f"[Error] 处理样本 {s_id} 失败: {str(e)}")
+            
+    return adatas
+
+
+if __name__ == "__main__":
+    # 使用示例：
+    # 既可以配置字典做批量，也可以单个运行
+    CONFIG = {
+        "output_base_dir": "/home/bcd/Xenium_Rawdata",
+        "samples": {
+            "Xenium1": "/home/bcd/Xenium_Rawdata/sample1_output",
+            # "Xenium2": "/home/bcd/Xenium_Rawdata/sample2_output",
+        }
+    }
+
+    batch_process(
+        sample_dict=CONFIG["samples"],
+        base_out_dir=CONFIG["output_base_dir"],
+        dpi=300
+    )
