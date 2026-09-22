@@ -56,6 +56,82 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
   }
 }
 
+calculate_sc_subtypes_ucell <- function(scdata, gene_list, top = NULL, assay = "RNA", layer = "data", 
+                                        min_delta = 0.02, # UCell 得分通常在0-1之间，分差阈值建议设小一点
+                                        add_meta = TRUE, column_name = "SCSubtypeCall", ncores = 1) {
+  
+  # 1. 安全检查
+  if (!is.list(gene_list) || is.data.frame(gene_list)) {
+    stop("错误: gene_list 必须是列表 (named list) 格式！如果当前是数据框，请先使用 split(df$gene, df$cluster) 转换。")
+  }
+  if (!requireNamespace("UCell", quietly = TRUE)) {
+    stop("请先安装 UCell 包: BiocManager::install('UCell')")
+  }
+  
+  # 2. 如果设置了 top，使用 lapply 快速截取每个亚型的前 N 个基因
+  if (!is.null(top) && is.numeric(top) && top > 0) {
+    gene_list <- lapply(gene_list, head, top)
+  }
+  
+  # 3. 运行 UCell 核心打分 (UCell 直接作用于 Seurat 对象)
+  message("正在运行 UCell 打分 (会自动计算细胞内基因排名，请稍候)...")
+  score_suffix <- "_UCell"
+  
+  scdata <- UCell::AddModuleScore_UCell(
+    obj = scdata,
+    features = gene_list,
+    assay = assay,
+    layer  = layer ,        # UCell 强烈推荐使用 "data" (对数标准化)，不能用 "scale.data"
+    name = score_suffix,
+    ncores = ncores     # 支持多线程加速，比如设为 4
+  )
+  
+  # 4. 提取得分矩阵
+  message("正在判定最终亚型身份...")
+  subtypes <- names(gene_list)
+  score_columns <- paste0(subtypes, score_suffix)
+  ucell_scores <- scdata@meta.data[, score_columns, drop = FALSE]
+  
+  # 5. 判定 Highest Call 并计算置信度
+  cell_indices <- seq_len(nrow(ucell_scores))
+  max_idx <- max.col(ucell_scores, ties.method = "first")
+  calls <- subtypes[max_idx] # 直接映射回原始名称
+  max_scores <- ucell_scores[cbind(cell_indices, max_idx)]
+  
+  if (ncol(ucell_scores) > 1) {
+    # 屏蔽最高分以寻找第二高分
+    temp_scores <- ucell_scores
+    temp_scores[cbind(cell_indices, max_idx)] <- -Inf
+    second_max_idx <- max.col(temp_scores, ties.method = "first")
+    second_max_scores <- temp_scores[cbind(cell_indices, second_max_idx)]
+    
+    delta_scores <- max_scores - second_max_scores
+  } else {
+    delta_scores <- rep(Inf, nrow(ucell_scores))
+  }
+  
+  # 6. 施加科学过滤逻辑
+  # UCell 算法下，如果得分为 0，说明该细胞中完全没有测到这组 Marker 的有效表达
+  calls[max_scores == 0] <- "Unknown"
+  # 排除 Unknown 后，如果最高分和第二高分非常接近，标记为模棱两可 (Doublets 或过渡态)
+  if (min_delta > 0) {
+    calls[calls != "Unknown" & delta_scores < min_delta] <- "Ambiguous"
+  }
+  # 7. 返回结果
+  if (add_meta) {
+    scdata@meta.data[[column_name]] <- calls
+    message(sprintf("完成！共标记: %d 个 Unknown, %d 个 Ambiguous.", 
+                    sum(calls == "Unknown"), sum(calls == "Ambiguous")))
+    return(scdata)
+  } else {
+    # 如果不写回 scdata，则返回一个包含具体得分和分类结果的 dataframe
+    res_df <- ucell_scores
+    colnames(res_df) <- paste0("Score_", subtypes) # 稍微清理一下列名
+    res_df[[column_name]] <- calls
+    return(res_df)
+  }
+}
+
 scdata<- calculate_sc_subtypes(scdata, robust_signatures)
 
 fun_GetSampleSummary <- function(scdata, 
