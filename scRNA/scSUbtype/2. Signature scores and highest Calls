@@ -56,7 +56,7 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
   }
 }
 
-calculate_sc_subtypes_ucell <- function(scdata, gene_list, top = NULL, assay = "RNA", layer = "data", 
+calculate_sc_subtypes_ucell <- function(scdata, gene_list, top = NULL, assay = "RNA", slot = "data", 
                                         min_delta = 0.02, # UCell 得分通常在0-1之间，分差阈值建议设小一点
                                         add_meta = TRUE, column_name = "SCSubtypeCall", ncores = 1) {
   
@@ -81,7 +81,7 @@ calculate_sc_subtypes_ucell <- function(scdata, gene_list, top = NULL, assay = "
     obj = scdata,
     features = gene_list,
     assay = assay,
-    layer  = layer ,        # UCell 强烈推荐使用 "data" (对数标准化)，不能用 "scale.data"
+    slot = slot,        # UCell 强烈推荐使用 "data" (对数标准化)，不能用 "scale.data"
     name = score_suffix,
     ncores = ncores     # 支持多线程加速，比如设为 4
   )
@@ -113,10 +113,12 @@ calculate_sc_subtypes_ucell <- function(scdata, gene_list, top = NULL, assay = "
   # 6. 施加科学过滤逻辑
   # UCell 算法下，如果得分为 0，说明该细胞中完全没有测到这组 Marker 的有效表达
   calls[max_scores == 0] <- "Unknown"
+  
   # 排除 Unknown 后，如果最高分和第二高分非常接近，标记为模棱两可 (Doublets 或过渡态)
   if (min_delta > 0) {
     calls[calls != "Unknown" & delta_scores < min_delta] <- "Ambiguous"
   }
+  
   # 7. 返回结果
   if (add_meta) {
     scdata@meta.data[[column_name]] <- calls
