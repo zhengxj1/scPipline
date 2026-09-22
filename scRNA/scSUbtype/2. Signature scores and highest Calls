@@ -1,12 +1,12 @@
 scdata=ScaleData(scdata)
-calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", layer= "data", 
+calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", layers= "data", 
                                   add_meta = TRUE, column_name = "SCSubtypeCall") {
   
   # 1. 检查并提取标准化后的数据 (兼容较新版本的 Seurat)
-  if (layer == "scale.data") {
-    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer = "scale.data")
+  if (layers == "scale.data") {
+    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layers = "scale.data")
   } else {
-    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer= "data")
+    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layers= "data")
   }
   
   if (nrow(tocalc) == 0) {
