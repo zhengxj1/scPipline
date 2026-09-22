@@ -3,7 +3,7 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
                                   add_meta = TRUE, column_name = "SCSubtypeCall") {
   
   # 1. 检查并提取标准化后的数据 (兼容较新版本的 Seurat)
-  if (slot == "scale.data") {
+  if (layer == "scale.data") {
     tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer = "scale.data")
   } else {
     tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer= "data")
