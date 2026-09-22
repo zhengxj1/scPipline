@@ -1,20 +1,14 @@
 scdata=ScaleData(scdata)
-calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", layers= "data", 
+calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", layer= "data", 
                                   add_meta = TRUE, column_name = "SCSubtypeCall") {
   
   # 1. 检查并提取标准化后的数据 (兼容较新版本的 Seurat)
-  if (layers == "scale.data") {
-    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layers = "scale.data")
+  if (layer == "scale.data") {
+    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer = "scale.data")
   } else {
-    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layers= "data")
+    tocalc <- Seurat::GetAssayData(scdata, assay = assay, layer= "data")
   }
-  
-  if (nrow(tocalc) == 0) {
-    stop(paste(slot, "为空，请确认数据是否已进行标准化或缩放处理！"))
-  }
-  
   subtypes <- names(gene_list)
-  
   # 2. 初始化得分矩阵
   outdat <- matrix(0,
                    nrow = length(subtypes),
@@ -25,14 +19,11 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
   message("正在计算亚型原始得分...")
   for(subtype in subtypes) {
     genes_in_set <- unique(as.character(gene_list[[subtype]]))
-    
     # 核心新增：如果设置了 top 参数，则截取前 N 个基因
     if (!is.null(top) && is.numeric(top) && top > 0) {
       genes_in_set <- head(genes_in_set, top)
     }
-    
     present_genes <- intersect(rownames(tocalc), genes_in_set)
-    
     if (length(present_genes) > 0) {
       temp_score <- Matrix::colMeans(tocalc[present_genes, , drop = FALSE], na.rm = TRUE)
       outdat[subtype, ] <- as.numeric(temp_score)
@@ -40,15 +31,12 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
       warning(paste("亚型", subtype, "中没有基因在", slot, "中被找到！"))
     }
   }
-  
   # 4. 过滤并保留有得分的行，四舍五入
   final <- outdat[rowSums(outdat, na.rm = TRUE) != 0, , drop = FALSE]
   final <- round(final, 4)
-  
   # 5 & 6. 转置并中心化 (使用 base R 的 scale 替代缓慢的 apply，极大提升大矩阵运算速度)
   final_df <- as.data.frame(t(final)) 
   final_swept <- as.data.frame(scale(final_df, center = TRUE, scale = FALSE))
-  
   # 7. 判定最终亚型身份
   message("正在判定最终亚型身份...")
   if(ncol(final_swept) > 1){
@@ -56,7 +44,6 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
   } else {
     calls <- colnames(final_swept)
   }
-  
   if (add_meta) {
     colnames(final_swept) <- paste0("Score_", colnames(final_swept))
     scdata <- Seurat::AddMetaData(scdata, metadata = final_swept)
