@@ -28,7 +28,7 @@ calculate_sc_subtypes <- function(scdata, gene_list, top = NULL, assay = "RNA", 
       temp_score <- Matrix::colMeans(tocalc[present_genes, , drop = FALSE], na.rm = TRUE)
       outdat[subtype, ] <- as.numeric(temp_score)
     } else {
-      warning(paste("亚型", subtype, "中没有基因在", slot, "中被找到！"))
+      warning(paste("亚型", subtype, "中没有基因在", layer, "中被找到！"))
     }
   }
   # 4. 过滤并保留有得分的行，四舍五入
