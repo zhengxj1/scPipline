@@ -62,23 +62,21 @@ torch.set_float32_matmul_precision("high")
 # ------------------------------------------------------------
 
 # snRNA 中已有的 cell type annotation
+# snRNA 的 cell type 注释列
 CELLTYPE_KEY = "celltype"
 
-# 每个 Xenium cell 寻找多少个最近的 snRNA cells
-N_NEIGHBORS = 10
-# 第一次 KNN：
-# 只给距离 reference 最近的前 10% Xenium cell seed label
-SEED_DISTANCE_PERCENTILE = 10
-# 要求 10 个最近邻中至少多少比例属于同一种 cell type
-# 原代码没有这个条件，我建议增加
-SEED_MIN_VOTE_FRACTION = 0.6
-# scANVI 后：
-# 去掉/标记与 snRNA reference 距离最远的 5%
-FINAL_DISTANCE_PERCENTILE = 95
-# scANVI prediction probability threshold
-# 小于这个值的细胞可以认为 prediction 不够确定
-MIN_SCANVI_CONFIDENCE = 0.5
+# Xenium 的 sample 列
+XENIUM_SAMPLE_KEY = "sample"
 
+# snRNA 的 sample / donor 列
+SNRNA_SAMPLE_KEY = "sample"
+
+# KNN 参数
+N_NEIGHBORS = 10
+SEED_DISTANCE_PERCENTILE = 10
+SEED_MIN_VOTE_FRACTION = 0.6
+FINAL_DISTANCE_PERCENTILE = 95
+MIN_SCANVI_CONFIDENCE = 0.5
 
 # ------------------------------------------------------------
 # 3. Copy data
@@ -124,7 +122,6 @@ if "counts" not in sn.layers:
   print("snRNA 没有 counts layer，使用 X 作为 counts。")
 sn.layers["counts"] = sn.X.copy()
 
-
 # ------------------------------------------------------------
 # 8. Define technology
 # ------------------------------------------------------------
@@ -150,50 +147,43 @@ sn.obs["needs_mapping"] = "No"
 # orig_ident
 # donor
 # patient
+if XENIUM_SAMPLE_KEY not in xenium.obs.columns:
+    raise ValueError(
+        f"Xenium sample 列 '{XENIUM_SAMPLE_KEY}' 不存在。\n"
+        f"xenium.obs 中现有列：\n{xenium.obs.columns.tolist()}"
+    )
+
+if SNRNA_SAMPLE_KEY not in sn.obs.columns:
+    raise ValueError(
+        f"snRNA sample 列 '{SNRNA_SAMPLE_KEY}' 不存在。\n"
+        f"sn.obs 中现有列：\n{sn.obs.columns.tolist()}"
+    )
 
 
-def find_sample_key(adata):
-  candidate_keys = [
-    "sample",
-    "orig_ident",
-    "donor",
-    "patient",
-    "sample_id"
-  ]
-
-for key in candidate_keys:
-  if key in adata.obs.columns:
-  return key
-
-return None
-
-
-xenium_sample_key = find_sample_key(xenium)
-sn_sample_key = find_sample_key(sn)
-# 给两个数据统一创建 sample_id
-if xenium_sample_key is not None:
-  xenium.obs["sample_id"] = xenium.obs[xenium_sample_key].astype(str)
-else:
-  xenium.obs["sample_id"] = "Xenium_sample"
-
-
-if sn_sample_key is not None:
-  sn.obs["sample_id"] = sn.obs[sn_sample_key].astype(str)
-else:
-  sn.obs["sample_id"] = "snRNA_sample"
-
-
-# 为避免两个技术平台 sample 名称刚好相同
+# 统一创建 sample_id
 xenium.obs["sample_id"] = (
-  "XENIUM_" + xenium.obs["sample_id"].astype(str)
+    xenium.obs[XENIUM_SAMPLE_KEY]
+    .astype(str)
 )
 
 sn.obs["sample_id"] = (
-  "SNRNA_" + sn.obs["sample_id"].astype(str)
+    sn.obs[SNRNA_SAMPLE_KEY]
+    .astype(str)
 )
-print("\nXenium sample:")
+
+xenium.obs["sample_id"] = (
+    "XENIUM_" + xenium.obs["sample_id"]
+)
+
+sn.obs["sample_id"] = (
+    "SNRNA_" + sn.obs["sample_id"]
+)
+
+
+print("\nXenium samples:")
 print(xenium.obs["sample_id"].value_counts())
-print("\nsnRNA sample:")
+
+print("\nsnRNA samples:")
 print(sn.obs["sample_id"].value_counts())
 # ------------------------------------------------------------
 # 11. Use common genes
@@ -274,6 +264,7 @@ scvi.model.SCVI.setup_anndata(
   batch_key="tech",
   categorical_covariate_keys=["sample_id"]
 )
+
 # ------------------------------------------------------------
 # 15. Build scVI
 # ------------------------------------------------------------
