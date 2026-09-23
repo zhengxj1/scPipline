@@ -1,0 +1,917 @@
+# ============================================================
+# snRNA-seq -> Xenium cell type label transfer
+#
+# workflow:
+# Xenium + snRNA
+#      ↓
+# common genes
+#      ↓
+# scVI integration
+#      ↓
+# KNN seed labeling (optional but follows original workflow)
+#      ↓
+# scANVI semi-supervised learning
+#      ↓
+# cell type prediction
+#      ↓
+# prediction confidence + distance QC
+#
+# Input:
+#   xeniumdata : AnnData
+#   sndata     : AnnData
+#
+# Output:
+#   xenium_mapped : Xenium AnnData with transferred cell types
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 0. Import packages
+# ------------------------------------------------------------
+
+import os
+import gc
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import anndata as ad
+import scvi
+import torch
+
+from sklearn.neighbors import NearestNeighbors
+
+
+# ------------------------------------------------------------
+# 1. Basic settings
+# ------------------------------------------------------------
+
+# 设置随机种子，保证尽可能可重复
+SEED = 10
+
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+scvi.settings.seed = SEED
+
+# 如果有 GPU
+# os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+# 新版 NVIDIA GPU 可以提高矩阵运算效率
+torch.set_float32_matmul_precision("high")
+
+# ------------------------------------------------------------
+# 2. Parameters
+# ------------------------------------------------------------
+
+# snRNA 中已有的 cell type annotation
+CELLTYPE_KEY = "celltype"
+
+# 每个 Xenium cell 寻找多少个最近的 snRNA cells
+N_NEIGHBORS = 10
+# 第一次 KNN：
+# 只给距离 reference 最近的前 10% Xenium cell seed label
+SEED_DISTANCE_PERCENTILE = 10
+# 要求 10 个最近邻中至少多少比例属于同一种 cell type
+# 原代码没有这个条件，我建议增加
+SEED_MIN_VOTE_FRACTION = 0.6
+# scANVI 后：
+# 去掉/标记与 snRNA reference 距离最远的 5%
+FINAL_DISTANCE_PERCENTILE = 95
+# scANVI prediction probability threshold
+# 小于这个值的细胞可以认为 prediction 不够确定
+MIN_SCANVI_CONFIDENCE = 0.5
+
+
+# ------------------------------------------------------------
+# 3. Copy data
+# ------------------------------------------------------------
+
+xenium = xeniumdata.copy()
+sn = sndata.copy()
+print("Xenium:")
+print(xenium)
+print("\nsnRNA:")
+print(sn)
+# ------------------------------------------------------------
+# 4. Check annotation
+# ------------------------------------------------------------
+if CELLTYPE_KEY not in sn.obs.columns:
+  raise ValueError(
+    f"{CELLTYPE_KEY} 不存在于 sndata.obs 中。"
+    f"\n目前 sndata.obs columns:\n{sn.obs.columns.tolist()}"
+  )
+print("\nsnRNA cell types:")
+print(sn.obs[CELLTYPE_KEY].value_counts())
+# ------------------------------------------------------------
+# 5. Make gene names unique
+# ------------------------------------------------------------
+xenium.var_names_make_unique()
+sn.var_names_make_unique()
+# ------------------------------------------------------------
+# 6. Make cell IDs unique
+# ------------------------------------------------------------
+# 这一点非常重要：
+# snRNA 和 Xenium 的 cell barcode 不能重复
+xenium.obs_names = "XENIUM_" + xenium.obs_names.astype(str)
+sn.obs_names = "SNRNA_" + sn.obs_names.astype(str)
+# ------------------------------------------------------------
+# 7. Make sure raw counts exist
+# ------------------------------------------------------------
+# scVI 应该使用 raw counts，而不是 log-normalized expression
+if "counts" not in xenium.layers:
+  print("Xenium 没有 counts layer，使用 X 作为 counts。")
+xenium.layers["counts"] = xenium.X.copy()
+
+if "counts" not in sn.layers:
+  print("snRNA 没有 counts layer，使用 X 作为 counts。")
+sn.layers["counts"] = sn.X.copy()
+
+
+# ------------------------------------------------------------
+# 8. Define technology
+# ------------------------------------------------------------
+xenium.obs["tech"] = "Xenium"
+sn.obs["tech"] = "SN_SEQ"
+# ------------------------------------------------------------
+# 9. Define labels
+# ------------------------------------------------------------
+# Xenium 全部未知
+xenium.obs["transfer_label"] = "Unknown"
+# snRNA 使用已知 annotation
+sn.obs["transfer_label"] = sn.obs[CELLTYPE_KEY].astype(str)
+# 是否需要 mapping
+xenium.obs["needs_mapping"] = "Yes"
+sn.obs["needs_mapping"] = "No"
+# ------------------------------------------------------------
+# 10. Sample information
+# ------------------------------------------------------------
+# scVI 很适合把 sample/donor 当 categorical covariate
+#
+# 优先寻找这些常见列：
+# sample
+# orig_ident
+# donor
+# patient
+
+
+def find_sample_key(adata):
+  candidate_keys = [
+    "sample",
+    "orig_ident",
+    "donor",
+    "patient",
+    "sample_id"
+  ]
+
+for key in candidate_keys:
+  if key in adata.obs.columns:
+  return key
+
+return None
+
+
+xenium_sample_key = find_sample_key(xenium)
+sn_sample_key = find_sample_key(sn)
+# 给两个数据统一创建 sample_id
+if xenium_sample_key is not None:
+  xenium.obs["sample_id"] = xenium.obs[xenium_sample_key].astype(str)
+else:
+  xenium.obs["sample_id"] = "Xenium_sample"
+
+
+if sn_sample_key is not None:
+  sn.obs["sample_id"] = sn.obs[sn_sample_key].astype(str)
+else:
+  sn.obs["sample_id"] = "snRNA_sample"
+
+
+# 为避免两个技术平台 sample 名称刚好相同
+xenium.obs["sample_id"] = (
+  "XENIUM_" + xenium.obs["sample_id"].astype(str)
+)
+
+sn.obs["sample_id"] = (
+  "SNRNA_" + sn.obs["sample_id"].astype(str)
+)
+print("\nXenium sample:")
+print(xenium.obs["sample_id"].value_counts())
+print("\nsnRNA sample:")
+print(sn.obs["sample_id"].value_counts())
+# ------------------------------------------------------------
+# 11. Use common genes
+# ------------------------------------------------------------
+# 非常重要：
+#
+# snRNA 有两三万个基因
+# Xenium 可能只有几百个基因
+#
+# integration 必须基于二者共同存在的 genes
+common_genes = xenium.var_names.intersection(sn.var_names)
+print("\nNumber of common genes:", len(common_genes))
+if len(common_genes) < 50:
+  raise ValueError(
+    "Xenium 和 snRNA 的共同基因太少。"
+    "请检查 gene symbol / Ensembl ID 是否一致。"
+  )
+
+# 保持 Xenium gene 顺序
+common_genes = [
+  gene
+  for gene in xenium.var_names
+  if gene in common_genes
+]
+
+xenium = xenium[:, common_genes].copy()
+sn = sn[:, common_genes].copy()
+print("Xenium after common genes:", xenium.shape)
+print("snRNA after common genes:", sn.shape)
+# ------------------------------------------------------------
+# 12. Combine Xenium + snRNA
+# ------------------------------------------------------------
+adata = ad.concat(
+  [xenium, sn],
+  join="inner",
+  index_unique=None,
+  merge="same"
+)
+print("\nCombined AnnData:")
+print(adata)
+print("\nTechnology:")
+print(adata.obs["tech"].value_counts())
+print("\nLabels before mapping:")
+print(adata.obs["transfer_label"].value_counts())
+# ------------------------------------------------------------
+# 13. Make sure label is categorical/string
+# ------------------------------------------------------------
+adata.obs["transfer_label"] = (
+  adata.obs["transfer_label"]
+  .astype(str)
+  .astype("category")
+)
+adata.obs["tech"] = adata.obs["tech"].astype("category")
+adata.obs["sample_id"] = (
+  adata.obs["sample_id"]
+  .astype(str)
+  .astype("category")
+)
+# ============================================================
+# PART A
+# scVI integration
+# ============================================================
+# ------------------------------------------------------------
+# 14. Setup scVI
+# ------------------------------------------------------------
+# counts:
+#     原始 count
+#
+# batch_key="tech":
+#     显式告诉 scVI Xenium 和 snRNA 是两个不同技术平台
+#
+# sample_id:
+#     donor/sample level batch information
+
+scvi.model.SCVI.setup_anndata(
+  adata,
+  layer="counts",
+  batch_key="tech",
+  categorical_covariate_keys=["sample_id"]
+)
+# ------------------------------------------------------------
+# 15. Build scVI
+# ------------------------------------------------------------
+vae = scvi.model.SCVI(
+  adata,
+  n_layers=4,
+  n_latent=30,
+  gene_likelihood="nb",
+  dropout_rate=0.1
+)
+print(vae)
+# ------------------------------------------------------------
+# 16. Train scVI
+# ------------------------------------------------------------
+vae.train(
+  max_epochs=500,
+  batch_size=2048,
+  early_stopping=True,
+  early_stopping_patience=30,
+  plan_kwargs={
+    "lr": 0.001
+  }
+)
+# ------------------------------------------------------------
+# 17. Obtain scVI latent representation
+# ------------------------------------------------------------
+
+adata.obsm["X_scVI"] = vae.get_latent_representation()
+print(
+  "X_scVI shape:",
+  adata.obsm["X_scVI"].shape
+)
+
+
+# ------------------------------------------------------------
+# 18. UMAP based on scVI
+# ------------------------------------------------------------
+sc.pp.neighbors(
+  adata,
+  use_rep="X_scVI"
+)
+
+sc.tl.umap(adata)
+# 看技术平台是否能够合理 mixing
+sc.pl.umap(
+  adata,
+  color=[
+    "tech",
+    "transfer_label",
+    "sample_id"
+  ],
+  ncols=1
+)
+# ============================================================
+# PART B
+# KNN seed labeling
+# ============================================================
+#
+# 这一部分严格对应你之前代码中的逻辑：
+#
+# Xenium cell
+#       ↓
+# 在 scVI latent space
+#       ↓
+# 找最近 10 个 snRNA
+#       ↓
+# 选择距离非常近的一部分 Xenium
+#       ↓
+# majority voting
+#       ↓
+# seed label
+#
+# 注意：
+# 这个步骤并不是 scANVI 必需的。
+# 但因为你希望按照原文思路，这里保留。
+# ============================================================
+# ------------------------------------------------------------
+# 19. Define query/reference masks
+# ------------------------------------------------------------
+xenium_mask = (
+  adata.obs["tech"] == "Xenium"
+).to_numpy()
+
+sn_mask = (
+  adata.obs["tech"] == "SN_SEQ"
+).to_numpy()
+
+X_xenium = adata.obsm["X_scVI"][xenium_mask]
+X_sn = adata.obsm["X_scVI"][sn_mask]
+print("Xenium latent:", X_xenium.shape)
+print("snRNA latent:", X_sn.shape)
+# ------------------------------------------------------------
+# 20. Fit KNN using only snRNA reference
+# ------------------------------------------------------------
+
+nn_scvi = NearestNeighbors(
+  n_neighbors=N_NEIGHBORS,
+  metric="euclidean",
+  n_jobs=-1
+)
+nn_scvi.fit(X_sn)
+# 每个 Xenium cell 找最近的 snRNA cells
+distances_scvi, indices_scvi = nn_scvi.kneighbors(
+  X_xenium
+)
+print("Distance matrix:", distances_scvi.shape)
+print("Index matrix:", indices_scvi.shape)
+# ------------------------------------------------------------
+# 21. Mean distance to 10 nearest snRNA cells
+# ------------------------------------------------------------
+mean_distance_scvi = distances_scvi.mean(axis=1)
+xenium_ids = adata.obs_names[xenium_mask]
+# 写回 adata.obs
+adata.obs["mean_distance_scvi"] = np.nan
+adata.obs.loc[
+  xenium_ids,
+  "mean_distance_scvi"
+] = mean_distance_scvi
+# ------------------------------------------------------------
+# 22. Get snRNA labels
+# ------------------------------------------------------------
+sn_labels = (
+  adata.obs.loc[
+    adata.obs_names[sn_mask],
+    "transfer_label"
+  ]
+  .astype(str)
+  .to_numpy()
+)
+# ------------------------------------------------------------
+# 23. Calculate majority-vote label
+# ------------------------------------------------------------
+seed_labels = []
+vote_fractions = []
+
+for i in range(len(xenium_ids)):
+  
+  # 对第 i 个 Xenium cell
+  # 找最近的 snRNA cell indices
+  neighbor_idx = indices_scvi[i]
+
+# 找这些 snRNA cells 的 celltype
+neighbor_labels = sn_labels[neighbor_idx]
+
+# 统计各 celltype 的数量
+unique_labels, counts = np.unique(
+  neighbor_labels,
+  return_counts=True
+)
+
+# 找数量最多的 celltype
+winner_index = np.argmax(counts)
+winner_label = unique_labels[winner_index]
+winner_count = counts[winner_index]
+# 最近邻中这个 celltype 的比例
+vote_fraction = winner_count / N_NEIGHBORS
+seed_labels.append(winner_label)
+vote_fractions.append(vote_fraction)
+seed_labels = np.array(seed_labels)
+vote_fractions = np.array(vote_fractions)
+adata.obs["knn_seed_label"] = np.nan
+adata.obs["knn_vote_fraction"] = np.nan
+
+adata.obs.loc[
+  xenium_ids,
+  "knn_seed_label"
+] = seed_labels
+
+
+adata.obs.loc[
+  xenium_ids,
+  "knn_vote_fraction"
+] = vote_fractions
+
+# ------------------------------------------------------------
+# 24. Define high-confidence seed cells
+# ------------------------------------------------------------
+# 原代码使用：
+#
+# mean distance < 10th percentile
+#
+# 即最接近 snRNA reference 的约 10% Xenium cells
+
+distance_threshold_seed = np.percentile(
+  mean_distance_scvi,
+  SEED_DISTANCE_PERCENTILE
+)
+
+print(
+  "Seed distance threshold:",
+  distance_threshold_seed
+)
+
+high_conf_seed = (
+  (mean_distance_scvi < distance_threshold_seed)
+  &
+    (vote_fractions >= SEED_MIN_VOTE_FRACTION)
+)
+
+print(
+  "Number of high-confidence Xenium seeds:",
+  high_conf_seed.sum()
+)
+
+print(
+  "Fraction:",
+  high_conf_seed.mean()
+)
+
+# ------------------------------------------------------------
+# 25. Assign seed labels
+# ------------------------------------------------------------
+# 首先确保所有 Xenium 都是 Unknown
+adata.obs.loc[
+  adata.obs["tech"] == "Xenium",
+  "transfer_label"
+] = "Unknown"
+
+# 找高可信 Xenium cell IDs
+high_conf_seed_ids = xenium_ids[high_conf_seed]
+# 给 seed cells annotation
+adata.obs.loc[
+  high_conf_seed_ids,
+  "transfer_label"
+] = seed_labels[high_conf_seed]
+
+# 重新转成 category
+adata.obs["transfer_label"] = (
+  adata.obs["transfer_label"]
+  .astype(str)
+  .astype("category")
+)
+
+print("\nLabels after KNN seed labeling:")
+print(
+  adata.obs["transfer_label"]
+  .value_counts()
+)
+
+# ============================================================
+# PART C
+# scANVI semi-supervised annotation
+# ============================================================
+# ------------------------------------------------------------
+# 26. Initialize scANVI from trained scVI
+# ------------------------------------------------------------
+scanvi_model = scvi.model.SCANVI.from_scvi_model(
+  vae,
+  labels_key="transfer_label",
+  unlabeled_category="Unknown"
+)
+
+# ------------------------------------------------------------
+# 27. Train scANVI
+# ------------------------------------------------------------
+scanvi_model.train(
+  max_epochs=100,
+  n_samples_per_label=200,
+  batch_size=1024,
+  early_stopping=True,
+  early_stopping_patience=20,
+  plan_kwargs={
+    "lr": 0.001
+  }
+)
+
+# ------------------------------------------------------------
+# 28. Get scANVI latent representation
+# ------------------------------------------------------------
+adata.obsm["X_scANVI"] = (
+  scanvi_model.get_latent_representation()
+)
+
+# ------------------------------------------------------------
+# 29. Predict cell type
+# ------------------------------------------------------------
+adata.obs["scanvi_prediction"] = (
+  scanvi_model.predict(adata)
+)
+
+print("\nscANVI predictions:")
+print(
+  adata.obs.loc[
+    adata.obs["tech"] == "Xenium",
+    "scanvi_prediction"
+  ].value_counts()
+)
+
+# ------------------------------------------------------------
+# 30. Obtain prediction probabilities
+# ------------------------------------------------------------
+# soft=True 返回每个 cell 对每种 cell type 的概率
+prediction_prob = scanvi_model.predict(
+  adata,
+  soft=True
+)
+
+# 通常返回 pandas DataFrame
+print(prediction_prob.head())
+
+# 最大 probability
+adata.obs["scanvi_confidence"] = (
+  prediction_prob.max(axis=1).to_numpy()
+)
+
+# 第二高 probability
+sorted_prob = np.sort(
+  prediction_prob.to_numpy(),
+  axis=1
+)
+
+adata.obs["scanvi_second_probability"] = (
+  sorted_prob[:, -2]
+)
+
+# top1 - top2
+# margin 越大，说明 classification 越明确
+adata.obs["scanvi_margin"] = (
+  adata.obs["scanvi_confidence"]
+  -
+    adata.obs["scanvi_second_probability"]
+)
+
+# ============================================================
+# PART D
+# scANVI latent-space distance QC
+# ============================================================
+# ------------------------------------------------------------
+# 31. Recalculate KNN in X_scANVI
+# ------------------------------------------------------------
+xenium_mask = (
+  adata.obs["tech"] == "Xenium"
+).to_numpy()
+
+sn_mask = (
+  adata.obs["tech"] == "SN_SEQ"
+).to_numpy()
+
+X_xenium_scanvi = (
+  adata.obsm["X_scANVI"][xenium_mask]
+)
+
+X_sn_scanvi = (
+  adata.obsm["X_scANVI"][sn_mask]
+)
+
+nn_scanvi = NearestNeighbors(
+  n_neighbors=N_NEIGHBORS,
+  metric="euclidean",
+  n_jobs=-1
+)
+
+nn_scanvi.fit(
+  X_sn_scanvi
+)
+
+distances_scanvi, indices_scanvi = (
+  nn_scanvi.kneighbors(
+    X_xenium_scanvi
+  )
+)
+
+# ------------------------------------------------------------
+# 32. Calculate final mean distance
+# ------------------------------------------------------------
+mean_distance_scanvi = (
+  distances_scanvi.mean(axis=1)
+)
+
+xenium_ids = (
+  adata.obs_names[xenium_mask]
+)
+
+adata.obs["mean_distance_scanvi"] = np.nan
+
+adata.obs.loc[
+  xenium_ids,
+  "mean_distance_scanvi"
+] = mean_distance_scanvi
+
+# ------------------------------------------------------------
+# 33. Distance threshold
+# ------------------------------------------------------------
+# 和原代码相同思路：
+#
+# 去掉距离 snRNA reference 最远的约 5%
+
+final_distance_threshold = np.percentile(
+  mean_distance_scanvi,
+  FINAL_DISTANCE_PERCENTILE
+)
+
+print(
+  "Final distance threshold:",
+  final_distance_threshold
+)
+
+# ------------------------------------------------------------
+# 34. Define mapping QC
+# ------------------------------------------------------------
+xenium_confidence = (
+  adata.obs.loc[
+    xenium_ids,
+    "scanvi_confidence"
+  ].to_numpy()
+)
+
+mapping_pass = (
+  (mean_distance_scanvi < final_distance_threshold)
+  &
+    (xenium_confidence >= MIN_SCANVI_CONFIDENCE)
+)
+
+adata.obs["mapping_pass"] = False
+
+adata.obs.loc[
+  xenium_ids,
+  "mapping_pass"
+] = mapping_pass
+
+print("\nMapping QC:")
+print(
+  adata.obs.loc[
+    xenium_ids,
+    "mapping_pass"
+  ].value_counts()
+)
+
+# ============================================================
+# PART E
+# Create final annotation
+# ============================================================
+# ------------------------------------------------------------
+# 35. Final transferred cell type
+# ------------------------------------------------------------
+adata.obs["celltype_transfer"] = (
+  adata.obs["scanvi_prediction"].astype(str)
+)
+
+# 对 QC 没通过的 Xenium cell
+# 不强行赋予 cell type
+adata.obs.loc[
+  (
+    (adata.obs["tech"] == "Xenium")
+    &
+      (~adata.obs["mapping_pass"])
+  ),
+  "celltype_transfer"
+] = "Unknown"
+
+
+# snRNA 保留原始 annotation
+adata.obs.loc[
+  adata.obs["tech"] == "SN_SEQ",
+  "celltype_transfer"
+] = (
+  adata.obs.loc[
+    adata.obs["tech"] == "SN_SEQ",
+    "transfer_label"
+  ].astype(str)
+)
+
+
+adata.obs["celltype_transfer"] = (
+  adata.obs["celltype_transfer"]
+  .astype("category")
+)
+
+# ------------------------------------------------------------
+# 36. UMAP using scANVI
+# ------------------------------------------------------------
+sc.pp.neighbors(
+  adata,
+  use_rep="X_scANVI"
+)
+sc.tl.umap(adata)
+
+# ------------------------------------------------------------
+# 37. Plot integration
+# ------------------------------------------------------------
+
+sc.pl.umap(
+  adata,
+  color=[
+    "tech",
+    "celltype_transfer",
+    "scanvi_confidence",
+    "mean_distance_scanvi"
+  ],
+  ncols=1
+)
+
+# ------------------------------------------------------------
+# 38. Look only at Xenium
+# ------------------------------------------------------------
+
+xenium_mapped = (
+  adata[
+    adata.obs["tech"] == "Xenium"
+  ]
+  .copy()
+)
+
+print("\nFinal Xenium annotation:")
+print(
+  xenium_mapped.obs[
+    "celltype_transfer"
+  ].value_counts()
+)
+
+# ------------------------------------------------------------
+# 39. Save useful KNN information
+# ------------------------------------------------------------
+
+# 最近的 10 个 snRNA labels
+sn_labels_final = (
+  adata.obs.loc[
+    adata.obs["tech"] == "SN_SEQ",
+    "celltype_transfer"
+  ]
+  .astype(str)
+  .to_numpy()
+)
+
+# 最近邻 majority vote，用来和 scANVI prediction 比较
+final_knn_labels = []
+final_knn_fraction = []
+
+for i in range(len(xenium_ids)):
+  
+  neighbor_labels = (
+    sn_labels_final[
+      indices_scanvi[i]
+    ]
+  )
+
+labels, counts = np.unique(
+  neighbor_labels,
+  return_counts=True
+)
+
+winner = np.argmax(counts)
+
+final_knn_labels.append(
+  labels[winner]
+)
+
+final_knn_fraction.append(
+  counts[winner] / N_NEIGHBORS
+)
+
+
+xenium_mapped.obs["knn_celltype"] = (
+  final_knn_labels
+)
+
+xenium_mapped.obs["knn_vote_fraction"] = (
+  final_knn_fraction
+)
+
+# ------------------------------------------------------------
+# 40. Compare scANVI vs KNN
+# ------------------------------------------------------------
+xenium_mapped.obs["scanvi_knn_agree"] = (
+  xenium_mapped.obs[
+    "scanvi_prediction"
+  ].astype(str)
+  ==
+    xenium_mapped.obs[
+      "knn_celltype"
+    ].astype(str)
+)
+
+print("\nscANVI vs KNN agreement:")
+
+print(
+  xenium_mapped.obs[
+    "scanvi_knn_agree"
+  ].value_counts(normalize=True)
+)
+
+# confusion matrix
+comparison_table = pd.crosstab(
+  xenium_mapped.obs["scanvi_prediction"],
+  xenium_mapped.obs["knn_celltype"],
+  normalize="index"
+)
+
+print(comparison_table)
+# ------------------------------------------------------------
+# 41. Final results
+# ------------------------------------------------------------
+print(
+  xenium_mapped.obs[
+    [
+      "scanvi_prediction",
+      "scanvi_confidence",
+      "scanvi_margin",
+      "knn_celltype",
+      "knn_vote_fraction",
+      "mean_distance_scanvi",
+      "mapping_pass",
+      "celltype_transfer"
+    ]
+  ].head(20)
+)
+
+# ------------------------------------------------------------
+# 42. Optional save
+# ------------------------------------------------------------
+# xenium_mapped.write_h5ad(
+#     "xenium_snRNA_scanvi_mapped.h5ad"
+# )
+
+# adata.write_h5ad(
+#     "snRNA_xenium_scvi_scanvi_integrated.h5ad"
+# )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
