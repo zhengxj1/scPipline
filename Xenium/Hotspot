@@ -1,0 +1,71 @@
+# ============================================================
+# Step 11: Hotspot Spatially Autocorrelated Gene Modules
+# Reference: COVET_Script3_Hotspot.py & Script4_Hotspot_Visualization.py
+# ============================================================
+import hotspot
+import matplotlib.pyplot as plt
+
+print(">>> Step 11: Computing spatially autocorrelated gene modules with Hotspot...")
+
+# 1. 选取代表性切片运行 Hotspot (通常逐个切片计算空间热点)
+sample_id = integrated_adata.obs["sample"].unique()[0]
+sub_ad = integrated_adata[integrated_adata.obs["sample"] == sample_id].copy()
+
+# 2. 构建 Hotspot 分析对象
+# 采用负二项分布 (danb) 或泊松模型拟合
+hs = hotspot.Hotspot(
+    sub_ad,
+    model="danb",
+    latent_obsm_key=None,
+    layer_key="counts"
+)
+
+# 3. 构建基于物理欧几里得距离的空间权重图
+hs.create_knn_graph(
+    weighted_graph=True, 
+    n_neighbors=30, 
+    neighborhood_factor=3
+)
+
+# 4. 计算各个基因的空间自相关得分 (Local Autocorrelation: Moran's I 类似指标)
+hs_genes = hs.compute_autocorrelations(jobs=4)
+
+# 筛选出显著在空间物理上聚集的非随机基因 (FDR < 0.05)
+sig_genes = hs_genes[hs_genes["fdr"] < 0.05].index.tolist()
+print(f"Number of spatially autocorrelated genes in sample {sample_id}: {len(sig_genes)}")
+
+# 5. 计算空间共表达，并将基因归纳成空间功能模块 (Gene Modules)
+# 这一步计算空间层面的相关性矩阵（即使在同一单细胞内表达不高，但如果在同一组织区域相伴出现也会被关联）
+hs.compute_local_correlations(sig_genes, jobs=4)
+modules = hs.create_modules(
+    min_gene_threshold=5,
+    core_only=False,
+    fdr_threshold=0.05
+)
+
+print("\nIdentified Spatial Gene Modules:")
+print(modules.value_counts())
+
+# 6. 计算每个细胞对各个空间模块的综合激活打分 (Module Scores)
+module_scores = hs.calculate_module_scores()
+
+# 将模块分数存入 AnnData 并空间投影
+for mod_id in module_scores.columns:
+    sub_ad.obs[f"Hotspot_Module_{mod_id}"] = module_scores[mod_id]
+
+# 可视化第 1 号空间基因模块的物理组织热区
+fig, ax = plt.subplots(figsize=(7, 6))
+coords = sub_ad.obsm["spatial"]
+sc_plot = ax.scatter(
+    coords[:, 0], coords[:, 1],
+    c=sub_ad.obs["Hotspot_Module_1"],
+    cmap="inferno", s=2, alpha=0.8
+)
+ax.set_title(f"Spatial Hotspot Module 1 - Sample: {sample_id}")
+ax.axis("off")
+fig.colorbar(sc_plot, ax=ax, label="Module Expression Score")
+plt.tight_layout()
+plt.savefig("hotspot_module_1_spatial.png", dpi=300)
+plt.close()
+
+print(">>> Hotspot spatial module identification complete.")
