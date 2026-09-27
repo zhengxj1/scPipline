@@ -379,9 +379,6 @@ sn_labels = (
 # ------------------------------------------------------------
 # 23. Calculate majority-vote label
 # ------------------------------------------------------------
-seed_labels = []
-vote_fractions = []
-
 def knn_majority_vote(indices, ref_labels):
     predictions = np.empty(indices.shape[0], dtype=object)
     fractions = np.empty(indices.shape[0], dtype=float)
@@ -391,37 +388,60 @@ def knn_majority_vote(indices, ref_labels):
             ref_labels[neighbor_idx],
             return_counts=True,
         )
+
         max_count = counts.max()
         winners = labels[counts == max_count]
 
-        # 不让 np.argmax 在平票时按字典序静默决定
-        predictions[i] = winners[0] if len(winners) == 1 else "Unknown"
+        # 平票时不按字母顺序静默决定
+        predictions[i] = (
+            winners[0]
+            if len(winners) == 1
+            else "Unknown"
+        )
         fractions[i] = max_count / len(neighbor_idx)
 
     return predictions, fractions
 
 
 seed_labels, vote_fractions = knn_majority_vote(
-    indices_scvi, sn_labels
+    indices_scvi,
+    sn_labels,
 )
 
-final_knn_labels, final_knn_fraction = knn_majority_vote(
-    indices_scanvi, sn_labels_final
+# 初始化为合适的数据类型
+adata.obs["knn_seed_label"] = pd.Series(
+    pd.NA,
+    index=adata.obs_names,
+    dtype="string",
 )
 
-# 统计各 celltype 的数量
-unique_labels, counts = np.unique(
-  neighbor_labels,
-  return_counts=True
+adata.obs["knn_vote_fraction"] = np.nan
+
+adata.obs.loc[
+    xenium_ids,
+    "knn_seed_label",
+] = seed_labels
+
+adata.obs.loc[
+    xenium_ids,
+    "knn_vote_fraction",
+] = vote_fractions
+
+print("\nKNN seed labels:")
+print(
+    adata.obs.loc[
+        xenium_ids,
+        "knn_seed_label",
+    ].value_counts(dropna=False)
 )
 
-# 找数量最多的 celltype
-winner_index = np.argmax(counts)
-winner_label = unique_labels[winner_index]
-winner_count = counts[winner_index]
-# 最近邻中这个 celltype 的比例
-vote_fraction = winner_count / N_NEIGHBORS
-seed_labels.append(winner_label)
+print("\nKNN vote fractions:")
+print(
+    adata.obs.loc[
+        xenium_ids,
+        "knn_vote_fraction",
+    ].describe()
+)
 vote_fractions.append(vote_fraction)
 seed_labels = np.array(seed_labels)
 vote_fractions = np.array(vote_fractions)
@@ -816,13 +836,17 @@ final_knn_fraction.append(
   counts[winner] / N_NEIGHBORS
 )
 
+final_knn_labels, final_knn_fraction = knn_majority_vote(
+    indices_scanvi,
+    sn_labels_final,
+)
 
-xenium_mapped.obs["knn_celltype"] = (
-  final_knn_labels
+xenium_mapped.obs["knn_celltype"] = pd.Categorical(
+    final_knn_labels
 )
 
 xenium_mapped.obs["knn_vote_fraction"] = (
-  final_knn_fraction
+    final_knn_fraction
 )
 
 # ------------------------------------------------------------
