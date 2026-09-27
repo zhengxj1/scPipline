@@ -1,0 +1,73 @@
+# ============================================================
+# Step 6: Niche Abundance vs. Clinical Metrics (e.g., GFR)
+# ============================================================
+import numpy as np
+import pandas as pd
+import scipy.stats as stats
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+print(">>> Step 6: Calculating sample-level niche abundance and clinical correlation...")
+
+# 1. 计算每个切片/样本中各个生态位的细胞频数与占比
+sample_niche_counts = pd.crosstab(
+    integrated_adata.obs["sample"], 
+    integrated_adata.obs["niche_annotated"], 
+    normalize="index"  # 按行归一化为各样本内部的比例 (0~1)
+)
+
+print("\nSample Niche Fractions (First 5 samples):")
+print(sample_niche_counts.head())
+
+# 2. 模拟/读取临床指标数据表
+# 实际分析中替换为：clinical_df = pd.read_csv("clinical_metadata.csv", index_col="sample")
+# 临床指标通常包含：GFR（肾小球滤过率）、Fibrosis_score（间质纤维化评分）等
+mock_clinical_data = {
+    "sample": sample_niche_counts.index,
+    # 模拟指标：数值越低代表肾功能越差
+    "eGFR": np.random.uniform(15, 90, size=len(sample_niche_counts)),
+    "Fibrosis_Score": np.random.uniform(0, 3, size=len(sample_niche_counts))
+}
+clinical_df = pd.DataFrame(mock_clinical_data).set_index("sample")
+
+# 3. 合并微环境比例与临床数据
+merged_data = pd.concat([sample_niche_counts, clinical_df], axis=1, join="inner")
+
+# 4. 计算 Spearman 相关系数与显著性检验 (P-value)
+niches = sample_niche_counts.columns.tolist()
+correlations = []
+p_values = []
+
+for niche in niches:
+    # 考察与 eGFR 的相关性
+    r, p = stats.spearmanr(merged_data[niche], merged_data["eGFR"])
+    correlations.append(r)
+    p_values.append(p)
+
+corr_results = pd.DataFrame({
+    "Niche": niches,
+    "Spearman_rho": correlations,
+    "p_value": p_values
+}).sort_values(by="Spearman_rho")
+
+print("\nCorrelation Results with eGFR:")
+print(corr_results)
+
+# 5. 可视化：具有显著相关性的 Niche 散点回归图
+# 找出负相关最强（通常是纤维化/损伤微环境）或正相关最强（健康微环境）的 Niche
+top_niche = corr_results.iloc[0]["Niche"]
+
+plt.figure(figsize=(6, 5))
+sns.regplot(
+    data=merged_data, 
+    x="eGFR", 
+    y=top_niche,
+    scatter_kws={"color": "#1f77b4", "s": 50},
+    line_kws={"color": "#d62728"}
+)
+plt.title(f"Clinical Correlation: {top_niche}\nSpearman r = {corr_results.iloc[0]['Spearman_rho']:.2f}, p = {corr_results.iloc[0]['p_value']:.4f}")
+plt.xlabel("eGFR (ml/min/1.73m²)")
+plt.ylabel(f"Fraction of {top_niche}")
+plt.tight_layout()
+plt.savefig("clinical_correlation_top_niche.png", dpi=300)
+plt.close()
