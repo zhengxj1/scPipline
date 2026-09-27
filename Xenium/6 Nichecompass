@@ -1,0 +1,63 @@
+# ============================================================
+# Step 10: NicheCompass Graph Neural Network Modeling
+# Reference: Nichecompass_Script1_setup.py ~ Script3_annotation_gp.py
+# ============================================================
+import os
+import scanpy as sc
+import nichecompass as nc
+import torch
+
+print(">>> Step 10: Initializing and running NicheCompass...")
+
+# 1. 确保物理坐标和批次信息就绪
+# NicheCompass 要求空间坐标保存在 adata.obsm['spatial']
+# 检查 counts 是否为整数原始计数
+adata_nc = integrated_adata.copy()
+adata_nc.layers["counts"] = adata_nc.layers["counts"].astype(int)
+
+# 2. 为每个样本独立构建空间近邻图 (按切片阻断物理边)
+# NicheCompass 会在 obsm['spatial_connectivities'] 中存储邻接图
+nc.data.add_spatial_neighbors(
+    adata=adata_nc,
+    spatial_key="spatial",
+    batch_key="sample",
+    n_neighbors=15
+)
+
+# 3. 加载预构建的先验配体-受体及通路程序 (Prior Knowledge Gene Programs)
+# 这一步下载并对齐目标物种的配受体数据库 (如 Omnipath / NicheNet)
+gp_dict = nc.data.extract_gp_dict_from_omnipath(
+    species="human",
+    min_genes_per_gp=3,
+    max_genes_per_gp=100
+)
+
+# 将 Gene Programs 过滤并映射到我们数据中包含的基因集上
+adata_nc = nc.data.filter_and_combine_gp_dict_gps(
+    gp_dict=gp_dict,
+    adata=adata_nc
+)
+
+# 4. 初始化模型
+nc_model = nc.models.NicheCompass(
+    adata=adata_nc,
+    latent_key="X_nichecompass",  # 潜空间保存位置
+    spatial_knns_key="spatial_connectivities",
+    active_gp_ratio_flag=True
+)
+
+# 5. 模型训练
+nc_model.train(
+    n_epochs=100,
+    lr=0.001,
+    batch_size=2048,
+    use_gpu=torch.cuda.is_available()
+)
+
+# 6. 提取具解释性的潜空间表征与 Gene Program 通路活性
+adata_nc.obsm["X_nichecompass"] = nc_model.get_latent_representation()
+
+# 导出各通路程序（GP）在潜变量维度的权重与重要性，直接揭示微环境主导机制
+gp_summary_df = nc_model.get_gp_summary()
+print("\nTop 10 Active Spatial Gene Programs (NicheCompass):")
+print(gp_summary_df.head(10))
