@@ -40,7 +40,31 @@ import torch
 
 from sklearn.neighbors import NearestNeighbors
 
+xenium=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_hvg_2026-09-16.h5ad')
+adata=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
+adata.write('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
+adata=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
+sndata = sc.read_h5ad("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/sndataraw.h5ad")
+# 3. 载入之前在 R 里做好的元数据 (这一步最关键，保留你的样本分组信息)
+meta= pd.read_csv("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/metadata.csv", index_col=0)
+print("sndata cells:", sndata.n_obs)
+print("meta cells:", meta.shape[0])
+common_cells = sndata.obs_names.intersection(meta.index)
+print("matched cells:", len(common_cells))
+print("match fraction:", len(common_cells) / sndata.n_obs)
+meta_aligned = meta.reindex(sndata.obs_names)
+# 把 meta 中所有列加入 sndata.obs
+for col in meta_aligned.columns:
+    sndata.obs[col] = meta_aligned[col]
 
+sndata.obs.head()
+sndata = sndata[sndata.obs["level5"].notna()].copy()
+sndata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldata_20260923.h5ad')
+sndata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldata_20260923.h5ad')
+sndata=exclude_celltypes(sndata,'level6',['Ambiguous'])
+sndata=exclude_celltypes(sndata,'level6',['Unknown'])
+sndata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldatareference_20260923.h5ad')
+sndata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldatareference_20260923.h5ad')
 # ------------------------------------------------------------
 # 1. Basic settings
 # ------------------------------------------------------------
@@ -72,10 +96,10 @@ torch.set_float32_matmul_precision("high")
 
 # snRNA 中已有的 cell type annotation
 # snRNA 的 cell type 注释列
-CELLTYPE_KEY = "celltype"
+CELLTYPE_KEY = "level5"
 
 # Xenium 的 sample 列
-XENIUM_SAMPLE_KEY = "sample"
+XENIUM_SAMPLE_KEY = "tma_core"
 
 # snRNA 的 sample / donor 列
 SNRNA_SAMPLE_KEY = "sample"
@@ -271,6 +295,9 @@ adata.obs["sample_id"] = (
   .astype(str)
   .astype("category")
 )
+
+adata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
+adata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
 # ============================================================
 # PART A
 # scVI integration
@@ -308,6 +335,35 @@ print(vae)
 # ------------------------------------------------------------
 # 16. Train scVI
 # ------------------------------------------------------------
+import sys
+import subprocess
+from importlib.metadata import version, PackageNotFoundError
+
+packages = ["torch==2.11.0+cu126"]
+
+for spec in (
+    "torchvision==0.26.0+cu126",
+    "torchaudio==2.11.0+cu126",
+):
+    name = spec.split("==")[0]
+    try:
+        version(name)
+    except PackageNotFoundError:
+        continue
+    packages.append(spec)
+
+print("安装到：", sys.executable)
+
+subprocess.check_call([
+    sys.executable, "-m", "pip", "install",
+    *packages,
+    "--index-url", "https://download.pytorch.org/whl/cu126",
+])
+
+subprocess.check_call([
+    sys.executable, "-m", "pip", "check",
+])
+
 vae.train(
     max_epochs=500,
     accelerator="gpu",
@@ -915,27 +971,3 @@ print(
 # adata.write_h5ad(
 #     "snRNA_xenium_scvi_scanvi_integrated.h5ad"
 # )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
