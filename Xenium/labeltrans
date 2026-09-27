@@ -318,7 +318,8 @@ scvi.model.SCVI.setup_anndata(
   adata,
   layer="counts",
   batch_key="tech",
-  categorical_covariate_keys=["sample_id"]
+  categorical_covariate_keys=["sample_id"],
+  continuous_covariate_keys=["nCount_RNA", "percent_mt"]]
 )
 
 # ------------------------------------------------------------
@@ -964,10 +965,5 @@ print(
 # ------------------------------------------------------------
 # 42. Optional save
 # ------------------------------------------------------------
-# xenium_mapped.write_h5ad(
-#     "xenium_snRNA_scanvi_mapped.h5ad"
-# )
-
-# adata.write_h5ad(
-#     "snRNA_xenium_scvi_scanvi_integrated.h5ad"
-# )
+xenium_mapped.write_h5ad( "xenium_snRNA_scanvi_mapped.h5ad")
+adata.write_h5ad("snRNA_xenium_scvi_scanvi_integrated.h5ad")
