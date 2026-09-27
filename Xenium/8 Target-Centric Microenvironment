@@ -1,0 +1,173 @@
+# ============================================================
+# Universal Target-Centric Microenvironment Pipeline
+# Reference: Injured_Tubular_Microenvironments Script 1 - 6
+#
+# Applicable to:
+# - Injured cells (Tubular damage, infarcted tissue)
+# - Tumor cells (TME local infiltration)
+# - Immune hot spots / Fibrotic foci
+# ============================================================
+
+import os
+import numpy as np
+import pandas as pd
+import scanpy as sc
+from scipy.spatial import cKDTree
+from sklearn.cluster import KMeans
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# ------------------------------------------------------------
+# 1. 通用参数配置
+# ------------------------------------------------------------
+SAMPLE_KEY = "sample"             # 切片/样本标识
+CELLTYPE_KEY = "celltype"         # 细胞类型列名
+SPATIAL_KEY = "spatial"           # 空间坐标 obsm key
+TARGET_CELLTYPES = ["PT_injured"] # 核心靶细胞类型列表（可填多个，如 ['Tumor_A', 'Tumor_B']）
+RADIUS_PHYSICAL = 20.0            # 微环境物理半径（微米，需确认坐标单位一致）
+MIN_NEIGHBORS = 2                 # 过滤孤立核心细胞的阈值
+N_ME_CLUSTERS = 4                 # 核心细胞微环境亚型的预期数量
+RANDOM_STATE = 42
+
+print(f">>> Target cell types: {TARGET_CELLTYPES}")
+print(f">>> Local search radius: {RADIUS_PHYSICAL} um")
+
+# ------------------------------------------------------------
+# 2. 逐样本提取核心靶细胞的 20 µm 物理微环境浸润谱
+# ------------------------------------------------------------
+print(">>> Step 1: Extracting 20 um neighborhoods per sample...")
+
+sample_list = integrated_adata.obs[SAMPLE_KEY].unique()
+all_celltypes = np.sort(integrated_adata.obs[CELLTYPE_KEY].unique())
+cat_to_idx = {ct: i for i, ct in enumerate(all_celltypes)}
+
+target_obs_names = []
+composition_list = []
+neighbor_pairs = []  # 记录 [target_cell_id, neighbor_cell_id]，用于后续局部配受体通讯
+
+for sample_id in sample_list:
+    adata_sub = integrated_adata[integrated_adata.obs[SAMPLE_KEY] == sample_id]
+    coords = adata_sub.obsm[SPATIAL_KEY]
+    celltypes = adata_sub.obs[CELLTYPE_KEY].values
+    barcodes = adata_sub.obs_names.values
+
+    # 构建当前切片的物理空间 KDTree（快速检索物理半径）
+    tree = cKDTree(coords)
+
+    # 找到所有当前样本中的核心靶细胞索引
+    is_target = np.isin(celltypes, TARGET_CELLTYPES)
+    target_indices = np.where(is_target)[0]
+
+    if len(target_indices) == 0:
+        continue
+
+    # 查询半径内的所有邻近细胞（包含靶细胞自身）
+    neighbors_within_radius = tree.query_ball_point(coords[target_indices], r=RADIUS_PHYSICAL)
+
+    for idx_in_sub, nbr_indices in zip(target_indices, neighbors_within_radius):
+        target_bc = barcodes[idx_in_sub]
+        # 排除自身后的邻居
+        nbr_indices = [idx for idx in nbr_indices if idx != idx_in_sub]
+
+        if len(nbr_indices) < MIN_NEIGHBORS:
+            continue
+
+        target_obs_names.append(target_bc)
+
+        # 统计周围细胞类型的频数与构成比
+        nbr_cts = [cat_to_idx[celltypes[i]] for i in nbr_indices]
+        counts = np.bincount(nbr_cts, minlength=len(all_celltypes))
+        fractions = counts / len(nbr_indices)
+        composition_list.append(fractions)
+
+        # 记录相互接触的细胞对 (用于 Part 4 的通讯分析)
+        for nbr_idx in nbr_indices:
+            neighbor_pairs.append({
+                "target_cell": target_bc,
+                "target_type": celltypes[idx_in_sub],
+                "neighbor_cell": barcodes[nbr_idx],
+                "neighbor_type": celltypes[nbr_idx],
+                "sample": sample_id
+            })
+
+target_composition_df = pd.DataFrame(
+    composition_list,
+    index=target_obs_names,
+    columns=all_celltypes
+)
+
+print(f"Extracted {len(target_composition_df)} target cells with valid local microenvironments.")
+
+# ------------------------------------------------------------
+# 3. 核心靶细胞微环境亚型聚类 (KMeans Clustering)
+# ------------------------------------------------------------
+print(f">>> Step 2: Subtyping local microenvironments into {N_ME_CLUSTERS} clusters...")
+
+kmeans = KMeans(n_clusters=N_ME_CLUSTERS, random_state=RANDOM_STATE, n_init=10)
+me_clusters = kmeans.fit_predict(target_composition_df.values)
+target_composition_df["ME_Subtype"] = [f"ME_Type_{c}" for c in me_clusters]
+
+# 将微环境分型写回主 AnnData（非靶细胞或孤立细胞记为 'None'）
+integrated_adata.obs["target_ME_subtype"] = "None"
+integrated_adata.obs.loc[target_composition_df.index, "target_ME_subtype"] = target_composition_df["ME_Subtype"]
+integrated_adata.obs["target_ME_subtype"] = integrated_adata.obs["target_ME_subtype"].astype("category")
+
+# 计算各微环境亚型的平均成分构成
+me_profile = target_composition_df.groupby("ME_Subtype", observed=True).mean()
+
+# 绘制微环境成分热图
+plt.figure(figsize=(10, max(3, N_ME_CLUSTERS * 0.7)))
+sns.heatmap(me_profile, cmap="coolwarm", linewidths=0.5, annot=False)
+plt.title(f"Target Cells Local Microenvironment Profiles ({RADIUS_PHYSICAL} um)")
+plt.xlabel("Surrounding Cell Type")
+plt.ylabel("Microenvironment Subtype")
+plt.tight_layout()
+plt.savefig("target_microenvironment_heatmap.png", dpi=300)
+plt.close()
+
+# ------------------------------------------------------------
+# 4. 样本级别微环境比例统计与临床/表型关联 (通用模板)
+# ------------------------------------------------------------
+print(">>> Step 3: Sample-level target microenvironment fraction...")
+
+# 仅在目标靶细胞子集中计算各样本中不同微环境亚型的比例
+target_cells_adata = integrated_adata[integrated_adata.obs["target_ME_subtype"] != "None"]
+
+sample_me_dist = pd.crosstab(
+    target_cells_adata.obs[SAMPLE_KEY],
+    target_cells_adata.obs["target_ME_subtype"],
+    normalize="index"
+)
+
+print("\nSample ME Subtype Distributions:")
+print(sample_me_dist.head())
+
+# 可直接用来与任何连续变量（如炎症评分、GFR、肿瘤分期、生存期）做回归检验
+# stats.spearmanr(sample_me_dist["ME_Type_0"], clinical_metadata["disease_score"])
+
+# ------------------------------------------------------------
+# 5. 局部物理接触受限的配体-受体（L-R）通讯配对提取
+# ------------------------------------------------------------
+print(">>> Step 4: Extracting spatially-restricted L-R interaction pairs...")
+
+pairs_df = pd.DataFrame(neighbor_pairs)
+print(f"Total direct contact pairs within {RADIUS_PHYSICAL} um: {len(pairs_df)}")
+
+# 统计目标核心细胞与周围哪类细胞的物理接触频率最高
+contact_summary = (
+    pairs_df.groupby(["target_type", "neighbor_type"])
+    .size()
+    .reset_index(name="contact_frequency")
+    .sort_values(by="contact_frequency", ascending=False)
+)
+
+print("\nTop 10 Most Frequent Contact Partners in Microenvironment:")
+print(contact_summary.head(10))
+
+# 提取物理接触细胞对子集并导出为通讯分析输入文件
+contact_cells = np.unique(np.concatenate([pairs_df["target_cell"], pairs_df["neighbor_cell"]]))
+sub_comm_adata = integrated_adata[contact_cells].copy()
+
+# 将其打上通讯分组标签 (例如: Target_in_ME vs Stroma_in_ME)
+sub_comm_adata.obs["comm_group"] = sub_comm_adata.obs[CELLTYPE_KEY].astype(str)
+# 可以导出该子集给 CellPhoneDB 或 LIANA 做更精确的局部短程通讯分析
