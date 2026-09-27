@@ -1,0 +1,187 @@
+# ============================================================
+# Multi-sample Spatial Niche (Microenvironment) Analysis
+# Reference: Niche_Analysis Script 1 - 4
+#
+# Workflow:
+# 1. Split by sample to avoid cross-slide spatial neighbor search
+# 2. Extract local spatial neighbors (KNN or Radius graph)
+# 3. Construct cell-type composition matrix per cell
+# 4. Concatenate multi-sample composition matrices
+# 5. Global K-Means clustering to define conserved spatial niches
+# 6. Niche annotation & spatial mapping back to AnnData
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import anndata as ad
+from sklearn.neighbors import NearestNeighbors
+from sklearn.cluster import MiniBatchKMeans, KMeans
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# ------------------------------------------------------------
+# 1. Configuration & Parameters
+# ------------------------------------------------------------
+SAMPLE_KEY = "sample"           # obs 中区分切片/样本的列名
+CELLTYPE_KEY = "celltype"       # obs 中已注释好的细胞类型列名
+SPATIAL_KEY = "spatial"         # obsm 中的物理坐标键名 (x, y)
+
+# 邻域定义参数 (推荐选择其一)
+NEIGHBOR_MODE = "knn"           # "knn" 或 "radius"
+N_NEIGHBORS = 30                # 局部微环境纳入的最近细胞数 (KNN 模式)
+RADIUS_MICRONS = 50.0           # 局部微环境的物理搜索半径 (Radius 模式，单位与坐标一致)
+
+# 生态位聚类参数
+N_NICHES = 8                    # 预期的生态位聚类簇数 (依据生物学先验或 Elbow 方法设定)
+RANDOM_STATE = 42
+
+# 假设输入数据为 integrated_adata (已完成多样本整合与注释的 AnnData)
+# integrated_adata = sc.read_h5ad("spatial_annotated_multisample.h5ad")
+
+# ------------------------------------------------------------
+# 2. Per-Sample Spatial Neighbor Extraction & Composition Matrix
+# ------------------------------------------------------------
+print(">>> Step 1 & 2: Extracting spatial neighbors and cell-type composition per sample...")
+
+sample_list = integrated_adata.obs[SAMPLE_KEY].unique()
+all_celltypes = np.sort(integrated_adata.obs[CELLTYPE_KEY].unique())
+
+composition_df_list = []
+
+for sample_id in sample_list:
+    # 提取单个样本的子集 (避免不同物理切片之间的细胞相互连接)
+    adata_sub = integrated_adata[integrated_adata.obs[SAMPLE_KEY] == sample_id]
+    coords = adata_sub.obsm[SPATIAL_KEY]
+    sub_celltypes = adata_sub.obs[CELLTYPE_KEY].values
+    cell_barcodes = adata_sub.obs_names
+
+    n_cells_sub = len(adata_sub)
+    
+    if NEIGHBOR_MODE == "knn":
+        k = min(N_NEIGHBORS, n_cells_sub)
+        nn = NearestNeighbors(n_neighbors=k, metric="euclidean", n_jobs=-1)
+        nn.fit(coords)
+        # indices 维度: (n_cells_sub, k)
+        neighbor_indices = nn.kneighbors(coords, return_distance=False)
+        
+    elif NEIGHBOR_MODE == "radius":
+        nn = NearestNeighbors(radius=RADIUS_MICRONS, metric="euclidean", n_jobs=-1)
+        nn.fit(coords)
+        # radius_neighbors 返回变长数组
+        neighbor_indices = nn.radius_neighbors(coords, return_distance=False)
+    else:
+        raise ValueError("NEIGHBOR_MODE must be 'knn' or 'radius'")
+
+    # 构建当前样本细胞的局部细胞类型频率表
+    # 将 sub_celltypes 转换为分类编码以便快速 bincount
+    cat_mapping = {ct: i for i, ct in enumerate(all_celltypes)}
+    encoded_celltypes = np.array([cat_mapping[ct] for ct in sub_celltypes])
+    
+    comp_matrix = np.zeros((n_cells_sub, len(all_celltypes)), dtype=np.float32)
+
+    for i in range(n_cells_sub):
+        nbr_idx = neighbor_indices[i]
+        if len(nbr_idx) > 0:
+            counts = np.bincount(encoded_celltypes[nbr_idx], minlength=len(all_celltypes))
+            comp_matrix[i] = counts / len(nbr_idx)  # 计算比例 (频数归一化为 1)
+        else:
+            # 半径过小时可能存在孤立细胞，默认赋予自身细胞类型比例为 1
+            comp_matrix[i, encoded_celltypes[i]] = 1.0
+
+    sub_comp_df = pd.DataFrame(
+        comp_matrix, 
+        index=cell_barcodes, 
+        columns=[f"niche_comp_{ct}" for ct in all_celltypes]
+    )
+    composition_df_list.append(sub_comp_df)
+    print(f"  - Sample '{sample_id}' processed: {n_cells_sub} cells.")
+
+# ------------------------------------------------------------
+# 3. Combine Composition Matrices Across All Samples
+# ------------------------------------------------------------
+print(">>> Step 3: Concatenating composition profiles across all samples...")
+global_composition_df = pd.concat(composition_df_list, axis=0)
+
+# 对齐索引写回总 AnnData 的 obsm
+global_composition_df = global_composition_df.loc[integrated_adata.obs_names]
+integrated_adata.obsm["niche_composition"] = global_composition_df.to_numpy()
+
+# ------------------------------------------------------------
+# 4. Multi-Sample Joint Niche Clustering (K-Means)
+# ------------------------------------------------------------
+print(f">>> Step 4: Clustering niches with K-Means (K={N_NICHES})...")
+
+from sklearn.cluster import KMeans
+
+kmeans = KMeans(n_clusters=8, random_state=42, n_init=10)
+niche_labels = kmeans.fit_predict(global_composition_df.values)
+
+# 将聚类结果存回 obs
+integrated_adata.obs["niche_cluster"] = [f"Niche_{cluster_id}" for cluster_id in niche_labels]
+integrated_adata.obs["niche_cluster"] = integrated_adata.obs["niche_cluster"].astype("category")
+
+# ------------------------------------------------------------
+# 5. Niche Cell-Type Enrichment & Characterization
+# ------------------------------------------------------------
+print(">>> Step 5: Characterizing niche composition...")
+
+# 计算各生态位的平均细胞类型丰度 (Niche 表达谱)
+niche_profile = global_composition_df.copy()
+niche_profile["niche_cluster"] = integrated_adata.obs["niche_cluster"]
+niche_mean_composition = niche_profile.groupby("niche_cluster", observed=True).mean()
+niche_mean_composition.columns = all_celltypes
+
+# 绘制生态位特征热图
+plt.figure(figsize=(10, max(4, N_NICHES * 0.6)))
+sns.heatmap(niche_mean_composition, cmap="viridis", annot=False, linewidths=0.5)
+plt.title("Niche Cell Type Composition (Global Across Samples)")
+plt.xlabel("Cell Type")
+plt.ylabel("Niche Cluster")
+plt.tight_layout()
+plt.savefig("niche_celltype_heatmap.png", dpi=300)
+plt.close()
+
+# ------------------------------------------------------------
+# 6. Automatic Niche Annotation (Naming by Top Cell Types)
+# ------------------------------------------------------------
+print(">>> Step 6: Assigning descriptive biological names to niches...")
+
+niche_names = {}
+for niche_id in niche_mean_composition.index:
+    # 提取当前生态位中丰度前 2 名的细胞类型进行联合命名
+    top2_cts = niche_mean_composition.loc[niche_id].nlargest(2).index.tolist()
+    niche_names[niche_id] = f"{niche_id}_{top2_cts[0]}_{top2_cts[1]}"
+
+integrated_adata.obs["niche_annotated"] = integrated_adata.obs["niche_cluster"].map(niche_names).astype("category")
+print("\nGenerated Niche Annotations:")
+for k, v in niche_names.items():
+    print(f"  {k} -> {v}")
+
+# ------------------------------------------------------------
+# 7. Multi-sample Spatial Visualization
+# ------------------------------------------------------------
+print(">>> Step 7: Saving spatial niche distribution plot for each sample...")
+
+# 分别保存每个样本在切片空间中的生态位分布图
+for sample_id in sample_list[:3]:  # 示例展示前 3 个样本
+    sub_ad = integrated_adata[integrated_adata.obs[SAMPLE_KEY] == sample_id]
+    
+    fig, ax = plt.subplots(figsize=(8, 8))
+    coords = sub_ad.obsm[SPATIAL_KEY]
+    categories = sub_ad.obs["niche_annotated"].cat.categories
+    palette = sns.color_palette("tab20", len(categories))
+    color_map = dict(zip(categories, palette))
+    
+    for cat in sub_ad.obs["niche_annotated"].unique():
+        mask = sub_ad.obs["niche_annotated"] == cat
+        ax.scatter(coords[mask, 0], coords[mask, 1], s=1, label=cat, color=color_map[cat], alpha=0.8)
+        
+    ax.set_title(f"Spatial Niches - Sample: {sample_id}")
+    ax.axis("off")
+    ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left", markerscale=5, frameon=False)
+    plt.tight_layout()
+    plt.savefig(f"spatial_niches_{sample_id}.png", dpi=300)
+    plt.close()
+
+print(">>> Done. Results saved to AnnData.obs['niche_cluster'] and AnnData.obs['niche_annotated'].")
