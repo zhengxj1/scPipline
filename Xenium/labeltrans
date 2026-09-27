@@ -442,23 +442,6 @@ print(
         "knn_vote_fraction",
     ].describe()
 )
-vote_fractions.append(vote_fraction)
-seed_labels = np.array(seed_labels)
-vote_fractions = np.array(vote_fractions)
-adata.obs["knn_seed_label"] = np.nan
-adata.obs["knn_vote_fraction"] = np.nan
-
-adata.obs.loc[
-  xenium_ids,
-  "knn_seed_label"
-] = seed_labels
-
-
-adata.obs.loc[
-  xenium_ids,
-  "knn_vote_fraction"
-] = vote_fractions
-
 # ------------------------------------------------------------
 # 24. Define high-confidence seed cells
 # ------------------------------------------------------------
