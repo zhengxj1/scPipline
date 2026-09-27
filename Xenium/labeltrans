@@ -55,6 +55,15 @@ scvi.settings.seed = SEED
 # 如果有 GPU
 # os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 # 新版 NVIDIA GPU 可以提高矩阵运算效率
+if not torch.cuda.is_available():
+    raise RuntimeError(
+        "当前 Python 环境无法使用 CUDA。"
+        "请检查 NVIDIA 驱动及 PyTorch 是否为 CUDA 版本。"
+    )
+
+print("GPU:", torch.cuda.get_device_name(0))
+
+# 你已有这一行，保留即可
 torch.set_float32_matmul_precision("high")
 
 # ------------------------------------------------------------
@@ -98,6 +107,21 @@ if CELLTYPE_KEY not in sn.obs.columns:
   )
 print("\nsnRNA cell types:")
 print(sn.obs[CELLTYPE_KEY].value_counts())
+
+if sn.obs[CELLTYPE_KEY].isna().any():
+    raise ValueError("snRNA celltype 包含缺失值")
+
+celltype_string = sn.obs[CELLTYPE_KEY].astype(str).str.strip()
+
+if celltype_string.eq("").any():
+    raise ValueError("snRNA celltype 包含空字符串")
+
+if celltype_string.eq("Unknown").any():
+    raise ValueError(
+        "'Unknown' 被保留为未标注类别，不能用于参考标签"
+    )
+
+sn.obs[CELLTYPE_KEY] = celltype_string
 # ------------------------------------------------------------
 # 5. Make gene names unique
 # ------------------------------------------------------------
@@ -262,14 +286,16 @@ print(vae)
 # 16. Train scVI
 # ------------------------------------------------------------
 vae.train(
-  max_epochs=500,
-  batch_size=2048,
-  early_stopping=True,
-  early_stopping_patience=30,
-  plan_kwargs={
-    "lr": 0.001
-  }
+    max_epochs=500,
+    accelerator="gpu",
+    devices=[0],
+    batch_size=2048,
+    early_stopping=True,
+    early_stopping_patience=30,
+    plan_kwargs={"lr": 0.001},
 )
+
+print("scVI device:", vae.device)
 # ------------------------------------------------------------
 # 17. Obtain scVI latent representation
 # ------------------------------------------------------------
@@ -524,15 +550,17 @@ scanvi_model = scvi.model.SCANVI.from_scvi_model(
 # 27. Train scANVI
 # ------------------------------------------------------------
 scanvi_model.train(
-  max_epochs=100,
-  n_samples_per_label=200,
-  batch_size=1024,
-  early_stopping=True,
-  early_stopping_patience=20,
-  plan_kwargs={
-    "lr": 0.001
-  }
+    max_epochs=100,
+    accelerator="gpu",
+    devices=[0],
+    n_samples_per_label=200,
+    batch_size=1024,
+    early_stopping=True,
+    early_stopping_patience=20,
+    plan_kwargs={"lr": 0.001},
 )
+
+print("scANVI device:", scanvi_model.device)
 
 # ------------------------------------------------------------
 # 28. Get scANVI latent representation
@@ -793,31 +821,6 @@ sn_labels_final = (
 )
 
 # 最近邻 majority vote，用来和 scANVI prediction 比较
-final_knn_labels = []
-final_knn_fraction = []
-
-for i in range(len(xenium_ids)):
-  
-  neighbor_labels = (
-    sn_labels_final[
-      indices_scanvi[i]
-    ]
-  )
-
-labels, counts = np.unique(
-  neighbor_labels,
-  return_counts=True
-)
-
-winner = np.argmax(counts)
-
-final_knn_labels.append(
-  labels[winner]
-)
-
-final_knn_fraction.append(
-  counts[winner] / N_NEIGHBORS
-)
 
 final_knn_labels, final_knn_fraction = knn_majority_vote(
     indices_scanvi,
