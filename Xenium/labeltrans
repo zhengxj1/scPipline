@@ -194,6 +194,8 @@ print(sn.obs["sample_id"].value_counts())
 # Xenium 可能只有几百个基因
 #
 # integration 必须基于二者共同存在的 genes
+is_gene = ~xenium.var_names.str.startswith(("BLANK_", "NegControlProbe_", "NegControlCodeword_", "antisense_"))
+xenium = xenium[:, is_gene].copy()
 common_genes = xenium.var_names.intersection(sn.var_names)
 print("\nNumber of common genes:", len(common_genes))
 if len(common_genes) < 50:
