@@ -376,6 +376,8 @@ vae.train(
 )
 
 print("scVI device:", vae.device)
+# 建议先保存一下训好的 scVI 模型，防止后续意外崩溃需要重训 500 个 epoch
+vae.save("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/scvi_model_backup", overwrite=True)
 # ------------------------------------------------------------
 # 17. Obtain scVI latent representation
 # ------------------------------------------------------------
