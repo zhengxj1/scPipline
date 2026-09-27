@@ -141,25 +141,6 @@ sn.obs["needs_mapping"] = "No"
 # 10. Sample information
 # ------------------------------------------------------------
 # scVI 很适合把 sample/donor 当 categorical covariate
-#
-# 优先寻找这些常见列：
-# sample
-# orig_ident
-# donor
-# patient
-if XENIUM_SAMPLE_KEY not in xenium.obs.columns:
-    raise ValueError(
-        f"Xenium sample 列 '{XENIUM_SAMPLE_KEY}' 不存在。\n"
-        f"xenium.obs 中现有列：\n{xenium.obs.columns.tolist()}"
-    )
-
-if SNRNA_SAMPLE_KEY not in sn.obs.columns:
-    raise ValueError(
-        f"snRNA sample 列 '{SNRNA_SAMPLE_KEY}' 不存在。\n"
-        f"sn.obs 中现有列：\n{sn.obs.columns.tolist()}"
-    )
-
-
 # 统一创建 sample_id
 xenium.obs["sample_id"] = (
     xenium.obs[XENIUM_SAMPLE_KEY]
@@ -182,7 +163,6 @@ sn.obs["sample_id"] = (
 
 print("\nXenium samples:")
 print(xenium.obs["sample_id"].value_counts())
-
 print("\nsnRNA samples:")
 print(sn.obs["sample_id"].value_counts())
 # ------------------------------------------------------------
@@ -402,14 +382,32 @@ sn_labels = (
 seed_labels = []
 vote_fractions = []
 
-for i in range(len(xenium_ids)):
-  
-  # 对第 i 个 Xenium cell
-  # 找最近的 snRNA cell indices
-  neighbor_idx = indices_scvi[i]
+def knn_majority_vote(indices, ref_labels):
+    predictions = np.empty(indices.shape[0], dtype=object)
+    fractions = np.empty(indices.shape[0], dtype=float)
 
-# 找这些 snRNA cells 的 celltype
-neighbor_labels = sn_labels[neighbor_idx]
+    for i, neighbor_idx in enumerate(indices):
+        labels, counts = np.unique(
+            ref_labels[neighbor_idx],
+            return_counts=True,
+        )
+        max_count = counts.max()
+        winners = labels[counts == max_count]
+
+        # 不让 np.argmax 在平票时按字典序静默决定
+        predictions[i] = winners[0] if len(winners) == 1 else "Unknown"
+        fractions[i] = max_count / len(neighbor_idx)
+
+    return predictions, fractions
+
+
+seed_labels, vote_fractions = knn_majority_vote(
+    indices_scvi, sn_labels
+)
+
+final_knn_labels, final_knn_fraction = knn_majority_vote(
+    indices_scanvi, sn_labels_final
+)
 
 # 统计各 celltype 的数量
 unique_labels, counts = np.unique(
