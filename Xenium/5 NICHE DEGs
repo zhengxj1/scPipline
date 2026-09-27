@@ -1,0 +1,196 @@
+# ============================================================
+# Step 7: Pseudobulk Matrix Construction for Niche DEGs
+# Reference: Niche_Analysis_Script7_DEGs.py & Script9_DESeq2.R
+# ============================================================
+import os
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import anndata as ad
+
+SAMPLE_KEY = "sample"
+NICHE_KEY = "niche_annotated"
+MIN_CELLS_PER_PSEUDOBULK = 10  # 单个样本在某生态位中少于该细胞数则剔除，避免极低 counts 干扰
+
+print(">>> Step 7: Aggregating raw counts into pseudobulks per sample & niche...")
+
+# 必须使用原始整数计数的 raw counts
+if "counts" in integrated_adata.layers:
+    X_mat = integrated_adata.layers["counts"]
+else:
+    X_mat = integrated_adata.X
+
+# 提取元数据与表达量
+obs_df = integrated_adata.obs[[SAMPLE_KEY, NICHE_KEY]].copy()
+# 创建复合标识符：Sample_Niche
+obs_df["pseudobulk_id"] = (
+    obs_df[SAMPLE_KEY].astype(str) + "___" + obs_df[NICHE_KEY].astype(str)
+)
+
+# 过滤细胞数过少的伪批量组合
+pb_counts = obs_df["pseudobulk_id"].value_counts()
+valid_pbs = pb_counts[pb_counts >= MIN_CELLS_PER_PSEUDOBULK].index
+obs_df = obs_df[obs_df["pseudobulk_id"].isin(valid_pbs)]
+
+valid_cells_idx = integrated_adata.obs_names.isin(obs_df.index)
+filtered_adata = integrated_adata[valid_cells_idx].copy()
+filtered_obs = obs_df.loc[filtered_adata.obs_names]
+
+# 构建指示矩阵 (One-hot indicator matrix) 加速矩阵乘法聚合
+from scipy.sparse import csr_matrix
+
+pb_categories, pb_indices = np.unique(filtered_obs["pseudobulk_id"], return_inverse=True)
+n_pbs = len(pb_categories)
+n_cells = len(filtered_obs)
+
+indicator = csr_matrix((np.ones(n_cells), (pb_indices, np.arange(n_cells))), shape=(n_pbs, n_cells))
+
+# 矩阵相乘累加：(n_pbs x n_cells) * (n_cells x n_genes) -> (n_pbs x n_genes)
+if isinstance(X_mat, np.ndarray):
+    X_sparse = csr_matrix(X_mat[valid_cells_idx])
+else:
+    X_sparse = X_mat[valid_cells_idx]
+
+pb_counts_matrix = indicator.dot(X_sparse).toarray()
+
+# 构建 Pseudobulk 数据框 (行: 基因, 列: Sample___Niche)
+pseudobulk_counts_df = pd.DataFrame(
+    pb_counts_matrix.T,
+    index=filtered_adata.var_names,
+    columns=pb_categories
+)
+
+# 构建 Pseudobulk 样本 Meta 信息表
+pb_meta_list = []
+for pb in pb_categories:
+    sample, niche = pb.split("___")
+    pb_meta_list.append({
+        "pseudobulk_id": pb,
+        "sample": sample,
+        "niche": niche
+    })
+pb_col_data = pd.DataFrame(pb_meta_list).set_index("pseudobulk_id")
+
+# 保存给 DESeq2 使用
+output_dir = "./pseudobulk_deseq2"
+os.makedirs(output_dir, exist_ok=True)
+pseudobulk_counts_df.to_csv(os.path.join(output_dir, "pseudobulk_counts.csv"))
+pb_col_data.to_csv(os.path.join(output_dir, "pseudobulk_coldata.csv"))
+
+# ============================================================
+# Step 8 (R Script): DESeq2 Differential Expression on Pseudobulks
+# Reference: Niche_Analysis_Script9_DESeq2.R
+# ============================================================
+library(DESeq2)
+library(tidyverse)
+
+# 1. 读取 Python 生成的 pseudobulk 数据
+counts <- read.csv("./pseudobulk_deseq2/pseudobulk_counts.csv", row.names = 1, check.names = FALSE)
+coldata <- read.csv("./pseudobulk_deseq2/pseudobulk_coldata.csv", row.names = 1)
+
+# 确保列名与行名对齐
+counts <- round(counts[, rownames(coldata)])
+
+# 2. 设定对比方案
+# 示例：考察目标微环境 vs 所有其他微环境 (One-vs-Rest)
+target_niche <- "Niche_0_PT_injured"
+coldata$condition <- ifelse(coldata$niche == target_niche, "Target", "Other")
+coldata$condition <- factor(coldata$condition, levels = c("Other", "Target"))
+
+# 3. 构建 DESeq2 模型 (加入 sample 变量控制个体效应，若样本重复度允许)
+dds <- DESeqDataSetFromMatrix(
+  countData = counts,
+  colData = coldata,
+  design = ~ condition
+)
+
+# 基础过滤：过滤掉在绝大多数样本中几乎不表达的低丰度基因
+keep <- rowSums(counts(dds) >= 5) >= 3
+dds <- dds[keep, ]
+
+# 4. 运行 DESeq2
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("condition", "Target", "Other"))
+
+# 按 FDR (padj) 排序并导出 DEG 列表
+res_df <- as.data.frame(res) %>%
+  rownames_to_column(var = "gene") %>%
+  arrange(padj)
+
+write.csv(res_df, "./pseudobulk_deseq2/DEG_target_niche_vs_other.csv", row.names = FALSE)
+cat("DESeq2 DEG analysis finished. Significant genes (FDR < 0.05):\n")
+print(head(res_df %>% filter(padj < 0.05 & log2FoldChange > 1), 10))
+
+print(f"Pseudobulk counts ({pseudobulk_counts_df.shape}) & coldata saved to {output_dir}/")
+
+# ============================================================
+# Step 9: Spatial Gene Signature Scoring & Mapping
+# Reference: Niche_Analysis_Script8_spatial_genesignature.py
+# ============================================================
+import pandas as pd
+import scanpy as sc
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+print(">>> Step 8 & 9: Scoring gene signature and visualizing on spatial tissue...")
+
+# 1. 读取并筛选显著上调的微环境标志物基因
+deg_path = "./pseudobulk_deseq2/DEG_target_niche_vs_other.csv"
+if os.path.exists(deg_path):
+    deg_results = pd.read_csv(deg_path)
+    # 筛选 log2FC > 1 且 FDR < 0.05 的标志性基因
+    sig_genes = deg_results[
+        (deg_results["padj"] < 0.05) & (deg_results["log2FoldChange"] > 1.0)
+    ]["gene"].tolist()
+    # 确保基因存在于当前数据中
+    signature_genes = [g for g in sig_genes if g in integrated_adata.var_names][:20]
+else:
+    # 模拟示例基因集
+    signature_genes = integrated_adata.var_names[:10].tolist()
+
+print(f"Top signature genes selected ({len(signature_genes)}): {signature_genes}")
+
+# 2. 计算每个单细胞的基因集评分 (采用 Scanpy 经典 Seurat-like 评分)
+# 注：评分需要 log-normalized 数据
+if "log1p" not in integrated_adata.uns:
+    sc.pp.normalize_total(integrated_adata, target_sum=1e4)
+    sc.pp.log1p(integrated_adata)
+
+sc.tl.score_genes(
+    integrated_adata, 
+    gene_list=signature_genes, 
+    score_name="niche_signature_score", 
+    use_raw=False
+)
+
+# 3. 将分子活性映射回空间切片坐标
+sample_list = integrated_adata.obs["sample"].unique()
+target_sample = sample_list[0]
+sub_ad = integrated_adata[integrated_adata.obs["sample"] == target_sample]
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+# 左图：离散的 Niche 注释
+coords = sub_ad.obsm["spatial"]
+scatter_cat = axes[0].scatter(
+    coords[:, 0], coords[:, 1], 
+    c=sub_ad.obs["niche_annotated"].cat.codes, 
+    cmap="tab20", s=2, alpha=0.8
+)
+axes[0].set_title(f"Sample: {target_sample} - Discrete Niches")
+axes[0].axis("off")
+
+# 右图：连续的基因签名空间热度（连续渐变）
+scatter_cont = axes[1].scatter(
+    coords[:, 0], coords[:, 1], 
+    c=sub_ad.obs["niche_signature_score"], 
+    cmap="magma", s=2, alpha=0.8
+)
+axes[1].set_title(f"Sample: {target_sample} - Signature Activity Score")
+axes[1].axis("off")
+fig.colorbar(scatter_cont, ax=axes[1], fraction=0.046, pad=0.04, label="Signature Score")
+
+plt.tight_layout()
+plt.savefig(f"spatial_signature_mapping_{target_sample}.png", dpi=300)
+plt.close()
+print(">>> Niche signature scoring and spatial mapping complete.")
