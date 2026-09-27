@@ -101,27 +101,50 @@ print(sn)
 # 4. Check annotation
 # ------------------------------------------------------------
 if CELLTYPE_KEY not in sn.obs.columns:
-  raise ValueError(
-    f"{CELLTYPE_KEY} 不存在于 sndata.obs 中。"
-    f"\n目前 sndata.obs columns:\n{sn.obs.columns.tolist()}"
-  )
-print("\nsnRNA cell types:")
-print(sn.obs[CELLTYPE_KEY].value_counts())
-
-if sn.obs[CELLTYPE_KEY].isna().any():
-    raise ValueError("snRNA celltype 包含缺失值")
-
-celltype_string = sn.obs[CELLTYPE_KEY].astype(str).str.strip()
-
-if celltype_string.eq("").any():
-    raise ValueError("snRNA celltype 包含空字符串")
-
-if celltype_string.eq("Unknown").any():
     raise ValueError(
-        "'Unknown' 被保留为未标注类别，不能用于参考标签"
+        f"snRNA 缺少注释列：{CELLTYPE_KEY}"
     )
 
-sn.obs[CELLTYPE_KEY] = celltype_string
+# 保留缺失值语义，同时去掉标签两侧空格
+labels = sn.obs[CELLTYPE_KEY].astype("string").str.strip()
+
+# 检查真正的缺失值和空字符串
+missing_label = labels.isna() | labels.fillna("").eq("")
+
+n_total = sn.n_obs
+n_missing = int(missing_label.sum())
+
+if n_total == 0:
+    raise ValueError("snRNA 数据为空")
+
+print(
+    f"未注释 snRNA 细胞：{n_missing}/{n_total} "
+    f"({n_missing / n_total:.2%})"
+)
+
+# 排除未注释细胞，并按相同顺序写回清理后的标签
+keep = ~missing_label.to_numpy()
+clean_labels = labels[keep].astype(str).to_numpy()
+
+sn = sn[keep].copy()
+sn.obs[CELLTYPE_KEY] = clean_labels
+
+if sn.n_obs < N_NEIGHBORS:
+    raise ValueError(
+        f"过滤后只有 {sn.n_obs} 个参考细胞，"
+        f"不足以使用 {N_NEIGHBORS} 个邻居"
+    )
+
+if sn.obs[CELLTYPE_KEY].eq("Unknown").any():
+    raise ValueError(
+        "参考标签中还有 'Unknown'，请核实并排除未注释细胞"
+    )
+
+if sn.obs[CELLTYPE_KEY].nunique() < 2:
+    raise ValueError("过滤后参考细胞类型少于两种")
+
+print("\n过滤后的 snRNA cell types:")
+print(sn.obs[CELLTYPE_KEY].value_counts())
 # ------------------------------------------------------------
 # 5. Make gene names unique
 # ------------------------------------------------------------
