@@ -1,0 +1,52 @@
+# ============================================================
+# Step 5: Niche-Constrained Cell-Cell Communication (CellPhoneDB)
+# ============================================================
+import os
+import pandas as pd
+import scanpy as sc
+
+# 1. 筛选目标微环境
+# 假设我们重点研究富集小管损伤的某个特定生态位
+TARGET_NICHE = "Niche_0_PT_injured"
+print(f">>> Preparing CellPhoneDB inputs for: {TARGET_NICHE}")
+
+# 提取目标生态位内的细胞
+adata_niche = integrated_adata[integrated_adata.obs["niche_annotated"] == TARGET_NICHE].copy()
+
+# 过滤掉在该生态位中细胞数过少的罕见细胞类型（避免极少数细胞引入噪音）
+MIN_CELLS_PER_TYPE = 20
+celltype_counts = adata_niche.obs["celltype"].value_counts()
+valid_celltypes = celltype_counts[celltype_counts >= MIN_CELLS_PER_TYPE].index.tolist()
+adata_niche = adata_niche[adata_niche.obs["celltype"].isin(valid_celltypes)].copy()
+
+print(f"Retained cell types in this niche: {valid_celltypes}")
+
+# 2. 准备 CellPhoneDB 所需的 Meta 文件
+# 格式：两列，Cell（Barcode）和 cell_type
+meta_df = pd.DataFrame({
+    "Cell": adata_niche.obs_names,
+    "cell_type": adata_niche.obs["celltype"].astype(str)
+})
+
+output_dir = f"./cpdb_input_{TARGET_NICHE}"
+os.makedirs(output_dir, exist_ok=True)
+
+meta_df.to_csv(os.path.join(output_dir, "meta.tsv"), sep="\t", index=False)
+
+# 3. 准备 CellPhoneDB 所需的 Counts 表达矩阵
+# 注意：CellPhoneDB 需要 normalized counts (通常是 counts per 10k 或 log1p)，且基因名为 Gene Symbol / Ensembl
+if "counts" in adata_niche.layers:
+    counts_adata = adata_niche.copy()
+    counts_adata.X = counts_adata.layers["counts"].copy()
+    sc.pp.normalize_total(counts_adata, target_sum=1e4)
+    sc.pp.log1p(counts_adata)
+    count_matrix = counts_adata.to_df().T  # 转置为: 基因 x 细胞
+else:
+    count_matrix = adata_niche.to_df().T
+
+# 保存表达矩阵
+count_matrix.to_csv(os.path.join(output_dir, "counts.tsv"), sep="\t")
+print(f"CellPhoneDB files successfully exported to {output_dir}/")
+
+# 4. 后续可在命令行中运行官方 CellPhoneDB（或在 Python 中调用 cpdb 接口）：
+# cellphonedb method statistical_analysis ./cpdb_input_Niche_0/meta.tsv ./cpdb_input_Niche_0/counts.tsv --output-path ./cpdb_out_Niche_0
