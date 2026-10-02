@@ -87,53 +87,9 @@ sndata.obs['level4'].value_counts()
 sndata.obs['level5'].value_counts()
 # ------------------------------------------------------------
 
-# ============================================================
-# snRNA-seq -> Xenium cell type label transfer
-#
-# workflow:
-# Xenium + snRNA
-#      ↓
-# common genes
-#      ↓
-# scVI integration
-#      ↓
-# KNN seed labeling (optional but follows original workflow)
-#      ↓
-# scANVI semi-supervised learning
-#      ↓
-# cell type prediction
-#      ↓
-# prediction confidence + distance QC
-#
-# Input:
-#   xeniumdata : AnnData
-#   sndata     : AnnData
-#
-# Output:
-#   xenium_mapped : Xenium AnnData with transferred cell types
-# ============================================================
-
-
-# ------------------------------------------------------------
-# 0. Import packages
-# ------------------------------------------------------------
-
-import os
-import gc
-import numpy as np
-import pandas as pd
-import scanpy as sc
-import anndata as ad
-import scvi
-import torch
-
-from sklearn.neighbors import NearestNeighbors
-
-
 # ------------------------------------------------------------
 # 1. Basic settings
 # ------------------------------------------------------------
-
 # 设置随机种子，保证尽可能可重复
 SEED = 10
 
@@ -749,7 +705,7 @@ scanvi_model = scvi.model.SCANVI.from_scvi_model(
 # 27. Train scANVI
 # ------------------------------------------------------------
 scanvi_model.train(
-    max_epochs=90,
+    max_epochs=50,
     accelerator="gpu",
     devices=[0],
     n_samples_per_label=200,
@@ -760,12 +716,11 @@ scanvi_model.train(
 )
 
 print("scANVI device:", scanvi_model.device)
-scanvi_model.save(str(save_dir / "scanvi_model_backup"), overwrite=False,save_anndata=True)
+scanvi_model.save(str(save_dir / "scanvi_model_backup"), overwrite=True,save_anndata=True)
 scanvi_model = scvi.model.SCANVI.load(
     str(save_dir / "scanvi_model_backup"),
     adata=adata,
-    accelerator="gpu",
-    device=0,
+    accelerator="gpu"
 )
 # ------------------------------------------------------------
 # 28. Get scANVI latent representation
