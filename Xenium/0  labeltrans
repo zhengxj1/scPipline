@@ -43,7 +43,7 @@ from sklearn.neighbors import NearestNeighbors
 xenium=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_hvg_2026-09-16.h5ad')
 adata=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
 adata.write('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
-adata=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
+xeniumdata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
 sndata = sc.read_h5ad("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/sndataraw.h5ad")
 # 3. 载入之前在 R 里做好的元数据 (这一步最关键，保留你的样本分组信息)
 meta= pd.read_csv("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/metadata.csv", index_col=0)
@@ -59,12 +59,77 @@ for col in meta_aligned.columns:
 
 sndata.obs.head()
 sndata = sndata[sndata.obs["level5"].notna()].copy()
+sndata.obs["level3"] = sndata.obs["level3"].astype(str)
+sndata.obs["level4"] = sndata.obs["level4"].astype(str)
+
+# 2. 找到 level5 中为 Pericyte 的细胞索引
+if "Fibro" not in sndata.obs["level4"].cat.categories:
+    sndata.obs["level4"] = sndata.obs["level4"].cat.add_categories(["Fibro"])
+
+# 2. 如果存在待合并的旧分类，直接修改分类字典重命名
+# 比如将 Pericyte 映射到 Fibro
+if "Pericyte" in sndata.obs["level4"].cat.categories:
+    sndata.obs["level4"] = sndata.obs["level4"].cat.rename_categories({"Pericyte": "Fibro"})
+
+# 3. 清理掉没有细胞的空类别（至关重要）
+sndata.obs["level4"] = sndata.obs["level4"].cat.remove_unused_categories()
+
+
+
 sndata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldata_20260923.h5ad')
 sndata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldata_20260923.h5ad')
 sndata=exclude_celltypes(sndata,'level6',['Ambiguous'])
 sndata=exclude_celltypes(sndata,'level6',['Unknown'])
 sndata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldatareference_20260923.h5ad')
-sndata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldatareference_20260923.h5ad')
+sndata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/alldatareference_20260923.h5ad')
+sndata.obs['level3'].value_counts()
+sndata.obs['level4'].value_counts()
+sndata.obs['level5'].value_counts()
+# ------------------------------------------------------------
+
+# ============================================================
+# snRNA-seq -> Xenium cell type label transfer
+#
+# workflow:
+# Xenium + snRNA
+#      ↓
+# common genes
+#      ↓
+# scVI integration
+#      ↓
+# KNN seed labeling (optional but follows original workflow)
+#      ↓
+# scANVI semi-supervised learning
+#      ↓
+# cell type prediction
+#      ↓
+# prediction confidence + distance QC
+#
+# Input:
+#   xeniumdata : AnnData
+#   sndata     : AnnData
+#
+# Output:
+#   xenium_mapped : Xenium AnnData with transferred cell types
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 0. Import packages
+# ------------------------------------------------------------
+
+import os
+import gc
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import anndata as ad
+import scvi
+import torch
+
+from sklearn.neighbors import NearestNeighbors
+
+
 # ------------------------------------------------------------
 # 1. Basic settings
 # ------------------------------------------------------------
@@ -96,13 +161,13 @@ torch.set_float32_matmul_precision("high")
 
 # snRNA 中已有的 cell type annotation
 # snRNA 的 cell type 注释列
-CELLTYPE_KEY = "level5"
+CELLTYPE_KEY = "level4"
 
 # Xenium 的 sample 列
 XENIUM_SAMPLE_KEY = "tma_core"
 
 # snRNA 的 sample / donor 列
-SNRNA_SAMPLE_KEY = "sample"
+SNRNA_SAMPLE_KEY = "orig.ident"
 
 # KNN 参数
 N_NEIGHBORS = 10
@@ -296,8 +361,8 @@ adata.obs["sample_id"] = (
   .astype("category")
 )
 
-adata.write('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
-adata=sc.read('/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
+adata.write('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
+adata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
 # ============================================================
 # PART A
 # scVI integration
@@ -318,8 +383,7 @@ scvi.model.SCVI.setup_anndata(
   adata,
   layer="counts",
   batch_key="tech",
-  categorical_covariate_keys=["sample_id"],
-  continuous_covariate_keys=["nCount_RNA", "percent_mt"]]
+  categorical_covariate_keys=["sample_id"]
 )
 
 # ------------------------------------------------------------
@@ -332,6 +396,7 @@ vae = scvi.model.SCVI(
   gene_likelihood="nb",
   dropout_rate=0.1
 )
+
 print(vae)
 # ------------------------------------------------------------
 # 16. Train scVI
@@ -377,7 +442,8 @@ vae.train(
 
 print("scVI device:", vae.device)
 # 建议先保存一下训好的 scVI 模型，防止后续意外崩溃需要重训 500 个 epoch
-vae.save("/home/jing/Desktop/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/scvi_model_backup", overwrite=True)
+vae.save("//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC2. snRNA/2.0 数据/epithelial/labeltrans/scvi_model_backup", overwrite=True)
+vae = scvi.model.SCVI.load("//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/scvi_model_backup", adata=adata)
 # ------------------------------------------------------------
 # 17. Obtain scVI latent representation
 # ------------------------------------------------------------
@@ -408,6 +474,8 @@ sc.pl.umap(
   ],
   ncols=1
 )
+
+
 # ============================================================
 # PART B
 # KNN seed labeling
@@ -446,6 +514,8 @@ X_xenium = adata.obsm["X_scVI"][xenium_mask]
 X_sn = adata.obsm["X_scVI"][sn_mask]
 print("Xenium latent:", X_xenium.shape)
 print("snRNA latent:", X_sn.shape)
+adata.write('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
+adata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans/combinedreference.h5ad')
 # ------------------------------------------------------------
 # 20. Fit KNN using only snRNA reference
 # ------------------------------------------------------------
@@ -615,6 +685,53 @@ print(
   .value_counts()
 )
 
+from pathlib import Path
+
+save_dir = Path(
+    "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/"
+    "ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans"
+)
+save_dir.mkdir(parents=True, exist_ok=True)
+adata.write_h5ad(save_dir / "01_after_scvi.h5ad")
+model_dir = save_dir / "scvi_model_checkpoint"
+if not model_dir.exists():
+    vae.save(str(model_dir))
+
+xen_labels = adata.obs.loc[
+    adata.obs["tech"].eq("Xenium"),
+    "transfer_label"
+].copy()
+
+# 检查索引唯一性，避免错误匹配
+assert xen_labels.index.is_unique, "adata 中 Xenium cell ID 重复"
+assert xen_obs.index.is_unique, "xen_obs 中 cell ID 重复"
+
+matched = xen_obs.index.isin(xen_labels.index)
+print(f"匹配到的 Xenium 细胞：{matched.sum()} / {len(xen_obs)}")
+
+# 按 cell ID 对齐，不按行顺序赋值
+xen_obs["transfer_label"] = xen_labels.astype("string").reindex(
+    xen_obs.index
+)
+
+print(xen_obs["transfer_label"].value_counts(dropna=False))
+xen_obs.to_csv(save_dir / "xenium_metadata_with_fine_lineage.csv")
+
+adata = sc.read_h5ad(save_dir / "01_after_scvi.h5ad")
+
+vae = scvi.model.SCVI.load(
+    str(save_dir / "scvi_model_checkpoint"),
+    adata=adata,
+)
+
+xen_obs = pd.read_csv(
+    save_dir / "xenium_metadata_with_fine_lineage.csv",
+    index_col=0,
+)
+
+plot_data = sc.read_h5ad(
+    save_dir / "xenium_fine_lineage_umap.h5ad"
+)
 # ============================================================
 # PART C
 # scANVI semi-supervised annotation
@@ -632,7 +749,7 @@ scanvi_model = scvi.model.SCANVI.from_scvi_model(
 # 27. Train scANVI
 # ------------------------------------------------------------
 scanvi_model.train(
-    max_epochs=100,
+    max_epochs=90,
     accelerator="gpu",
     devices=[0],
     n_samples_per_label=200,
@@ -643,7 +760,13 @@ scanvi_model.train(
 )
 
 print("scANVI device:", scanvi_model.device)
-
+scanvi_model.save(str(save_dir / "scanvi_model_backup"), overwrite=False,save_anndata=True)
+scanvi_model = scvi.model.SCANVI.load(
+    str(save_dir / "scanvi_model_backup"),
+    adata=adata,
+    accelerator="gpu",
+    device=0,
+)
 # ------------------------------------------------------------
 # 28. Get scANVI latent representation
 # ------------------------------------------------------------
@@ -727,7 +850,7 @@ X_sn_scanvi = (
 nn_scanvi = NearestNeighbors(
   n_neighbors=N_NEIGHBORS,
   metric="euclidean",
-  n_jobs=-1
+  n_jobs=1
 )
 
 nn_scanvi.fit(
@@ -870,6 +993,10 @@ sc.pl.umap(
   ncols=1
 )
 
+model_dir = save_dir / (
+    "scanvi_model_backup")
+
+adata.write_h5ad(model_dir / "adata_scanvi.h5ad")
 # ------------------------------------------------------------
 # 38. Look only at Xenium
 # ------------------------------------------------------------
