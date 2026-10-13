@@ -37,8 +37,14 @@ import scanpy as sc
 import anndata as ad
 import scvi
 import torch
-
+import rapids_singlecell as rsc
 from sklearn.neighbors import NearestNeighbors
+from pathlib import Path
+
+save_dir = Path(
+    "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/"
+    "ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans"
+)
 
 xenium=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_hvg_2026-09-16.h5ad')
 adata=sc.read('/home/jing/Desktop/project/GNEC/6. Xenium/results/adata_xenium_filter.h5ad')
@@ -107,24 +113,18 @@ if not torch.cuda.is_available():
     )
 
 print("GPU:", torch.cuda.get_device_name(0))
-
 # 你已有这一行，保留即可
 torch.set_float32_matmul_precision("high")
-
 # ------------------------------------------------------------
 # 2. Parameters
 # ------------------------------------------------------------
-
 # snRNA 中已有的 cell type annotation
 # snRNA 的 cell type 注释列
 CELLTYPE_KEY = "level4"
-
 # Xenium 的 sample 列
 XENIUM_SAMPLE_KEY = "tma_core"
-
 # snRNA 的 sample / donor 列
 SNRNA_SAMPLE_KEY = "orig.ident"
-
 # KNN 参数
 N_NEIGHBORS = 10
 SEED_DISTANCE_PERCENTILE = 10
@@ -135,7 +135,6 @@ MIN_SCANVI_CONFIDENCE = 0.5
 # ------------------------------------------------------------
 # 3. Copy data
 # ------------------------------------------------------------
-
 xenium = xeniumdata.copy()
 sn = sndata.copy()
 print("Xenium:")
@@ -152,13 +151,10 @@ if CELLTYPE_KEY not in sn.obs.columns:
 
 # 保留缺失值语义，同时去掉标签两侧空格
 labels = sn.obs[CELLTYPE_KEY].astype("string").str.strip()
-
 # 检查真正的缺失值和空字符串
 missing_label = labels.isna() | labels.fillna("").eq("")
-
 n_total = sn.n_obs
 n_missing = int(missing_label.sum())
-
 if n_total == 0:
     raise ValueError("snRNA 数据为空")
 
@@ -170,7 +166,6 @@ print(
 # 排除未注释细胞，并按相同顺序写回清理后的标签
 keep = ~missing_label.to_numpy()
 clean_labels = labels[keep].astype(str).to_numpy()
-
 sn = sn[keep].copy()
 sn.obs[CELLTYPE_KEY] = clean_labels
 
@@ -213,7 +208,6 @@ xenium.layers["counts"] = xenium.X.copy()
 if "counts" not in sn.layers:
   print("snRNA 没有 counts layer，使用 X 作为 counts。")
 sn.layers["counts"] = sn.X.copy()
-
 # ------------------------------------------------------------
 # 8. Define technology
 # ------------------------------------------------------------
@@ -360,7 +354,6 @@ print(vae)
 import sys
 import subprocess
 from importlib.metadata import version, PackageNotFoundError
-
 packages = ["torch==2.11.0+cu126"]
 
 for spec in (
@@ -403,13 +396,11 @@ vae = scvi.model.SCVI.load("//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/ho
 # ------------------------------------------------------------
 # 17. Obtain scVI latent representation
 # ------------------------------------------------------------
-
 adata.obsm["X_scVI"] = vae.get_latent_representation()
 print(
   "X_scVI shape:",
   adata.obsm["X_scVI"].shape
 )
-
 
 # ------------------------------------------------------------
 # 18. UMAP based on scVI
@@ -431,14 +422,11 @@ sc.pl.umap(
   ncols=1
 )
 
-
 # ============================================================
 # PART B
 # KNN seed labeling
 # ============================================================
-#
 # 这一部分严格对应你之前代码中的逻辑：
-#
 # Xenium cell
 #       ↓
 # 在 scVI latent space
@@ -450,7 +438,6 @@ sc.pl.umap(
 # majority voting
 #       ↓
 # seed label
-#
 # 注意：
 # 这个步骤并不是 scANVI 必需的。
 # 但因为你希望按照原文思路，这里保留。
@@ -475,7 +462,6 @@ adata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL d
 # ------------------------------------------------------------
 # 20. Fit KNN using only snRNA reference
 # ------------------------------------------------------------
-
 nn_scvi = NearestNeighbors(
   n_neighbors=N_NEIGHBORS,
   metric="euclidean",
@@ -551,15 +537,8 @@ adata.obs["knn_seed_label"] = pd.Series(
 
 adata.obs["knn_vote_fraction"] = np.nan
 
-adata.obs.loc[
-    xenium_ids,
-    "knn_seed_label",
-] = seed_labels
-
-adata.obs.loc[
-    xenium_ids,
-    "knn_vote_fraction",
-] = vote_fractions
+adata.obs.loc[xenium_ids,"knn_seed_label",] = seed_labels
+adata.obs.loc[xenium_ids,"knn_vote_fraction",] = vote_fractions
 
 print("\nKNN seed labels:")
 print(
@@ -580,20 +559,14 @@ print(
 # 24. Define high-confidence seed cells
 # ------------------------------------------------------------
 # 原代码使用：
-#
 # mean distance < 10th percentile
-#
 # 即最接近 snRNA reference 的约 10% Xenium cells
-
 distance_threshold_seed = np.percentile(
   mean_distance_scvi,
   SEED_DISTANCE_PERCENTILE
 )
 
-print(
-  "Seed distance threshold:",
-  distance_threshold_seed
-)
+print("Seed distance threshold:",distance_threshold_seed)
 
 high_conf_seed = (
   (mean_distance_scvi < distance_threshold_seed)
@@ -641,12 +614,7 @@ print(
   .value_counts()
 )
 
-from pathlib import Path
 
-save_dir = Path(
-    "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/"
-    "ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans"
-)
 save_dir.mkdir(parents=True, exist_ok=True)
 adata.write_h5ad(save_dir / "01_after_scvi.h5ad")
 model_dir = save_dir / "scvi_model_checkpoint"
@@ -672,7 +640,7 @@ xen_obs["transfer_label"] = xen_labels.astype("string").reindex(
 
 print(xen_obs["transfer_label"].value_counts(dropna=False))
 xen_obs.to_csv(save_dir / "xenium_metadata_with_fine_lineage.csv")
-
+adata.write(save_dir / "01_after_scvi.h5ad")
 adata = sc.read_h5ad(save_dir / "01_after_scvi.h5ad")
 
 vae = scvi.model.SCVI.load(
@@ -708,8 +676,8 @@ scanvi_model.train(
     max_epochs=50,
     accelerator="gpu",
     devices=[0],
-    n_samples_per_label=200,
-    batch_size=1024,
+    n_samples_per_label=100,
+    batch_size=512,
     early_stopping=True,
     early_stopping_patience=20,
     plan_kwargs={"lr": 0.001},
@@ -717,68 +685,32 @@ scanvi_model.train(
 
 print("scANVI device:", scanvi_model.device)
 scanvi_model.save(str(save_dir / "scanvi_model_backup"), overwrite=True,save_anndata=True)
-scanvi_model = scvi.model.SCANVI.load(
-    str(save_dir / "scanvi_model_backup"),
-    adata=adata,
-    accelerator="gpu"
-)
+scanvi_model = scvi.model.SCANVI.load(str(save_dir / "scanvi_model_backup"),adata=adata,accelerator="gpu")
 # ------------------------------------------------------------
 # 28. Get scANVI latent representation
 # ------------------------------------------------------------
-adata.obsm["X_scANVI"] = (
-  scanvi_model.get_latent_representation()
-)
-
+adata.obsm["X_scANVI"] = (scanvi_model.get_latent_representation())
 # ------------------------------------------------------------
 # 29. Predict cell type
 # ------------------------------------------------------------
-adata.obs["scanvi_prediction"] = (
-  scanvi_model.predict(adata)
-)
-
+adata.obs["scanvi_prediction"] = (scanvi_model.predict(adata))
 print("\nscANVI predictions:")
-print(
-  adata.obs.loc[
-    adata.obs["tech"] == "Xenium",
-    "scanvi_prediction"
-  ].value_counts()
-)
-
+print(adata.obs.loc[adata.obs["tech"] == "Xenium","scanvi_prediction"].value_counts())
 # ------------------------------------------------------------
 # 30. Obtain prediction probabilities
 # ------------------------------------------------------------
 # soft=True 返回每个 cell 对每种 cell type 的概率
-prediction_prob = scanvi_model.predict(
-  adata,
-  soft=True
-)
-
+prediction_prob = scanvi_model.predict(adata,soft=True)
 # 通常返回 pandas DataFrame
 print(prediction_prob.head())
-
 # 最大 probability
-adata.obs["scanvi_confidence"] = (
-  prediction_prob.max(axis=1).to_numpy()
-)
-
+adata.obs["scanvi_confidence"] = (prediction_prob.max(axis=1).to_numpy())
 # 第二高 probability
-sorted_prob = np.sort(
-  prediction_prob.to_numpy(),
-  axis=1
-)
-
-adata.obs["scanvi_second_probability"] = (
-  sorted_prob[:, -2]
-)
-
+sorted_prob = np.sort(prediction_prob.to_numpy(),axis=1)
+adata.obs["scanvi_second_probability"] = (sorted_prob[:, -2])
 # top1 - top2
 # margin 越大，说明 classification 越明确
-adata.obs["scanvi_margin"] = (
-  adata.obs["scanvi_confidence"]
-  -
-    adata.obs["scanvi_second_probability"]
-)
-
+adata.obs["scanvi_margin"] = (adata.obs["scanvi_confidence"]-adata.obs["scanvi_second_probability"])
 # ============================================================
 # PART D
 # scANVI latent-space distance QC
@@ -786,55 +718,22 @@ adata.obs["scanvi_margin"] = (
 # ------------------------------------------------------------
 # 31. Recalculate KNN in X_scANVI
 # ------------------------------------------------------------
-xenium_mask = (
-  adata.obs["tech"] == "Xenium"
-).to_numpy()
+xenium_mask = (adata.obs["tech"] == "Xenium").to_numpy()
+sn_mask = (adata.obs["tech"] == "SN_SEQ").to_numpy()
+X_xenium_scanvi = (adata.obsm["X_scANVI"][xenium_mask])
+X_sn_scanvi = (adata.obsm["X_scANVI"][sn_mask])
 
-sn_mask = (
-  adata.obs["tech"] == "SN_SEQ"
-).to_numpy()
-
-X_xenium_scanvi = (
-  adata.obsm["X_scANVI"][xenium_mask]
-)
-
-X_sn_scanvi = (
-  adata.obsm["X_scANVI"][sn_mask]
-)
-
-nn_scanvi = NearestNeighbors(
-  n_neighbors=N_NEIGHBORS,
-  metric="euclidean",
-  n_jobs=1
-)
-
-nn_scanvi.fit(
-  X_sn_scanvi
-)
-
-distances_scanvi, indices_scanvi = (
-  nn_scanvi.kneighbors(
-    X_xenium_scanvi
-  )
-)
+nn_scanvi = NearestNeighbors(n_neighbors=N_NEIGHBORS,metric="euclidean")
+nn_scanvi.fit(X_sn_scanvi)
+distances_scanvi, indices_scanvi = (nn_scanvi.kneighbors(X_xenium_scanvi))
 
 # ------------------------------------------------------------
 # 32. Calculate final mean distance
 # ------------------------------------------------------------
-mean_distance_scanvi = (
-  distances_scanvi.mean(axis=1)
-)
-
-xenium_ids = (
-  adata.obs_names[xenium_mask]
-)
-
+mean_distance_scanvi = (distances_scanvi.mean(axis=1))
+xenium_ids = (adata.obs_names[xenium_mask])
 adata.obs["mean_distance_scanvi"] = np.nan
-
-adata.obs.loc[
-  xenium_ids,
-  "mean_distance_scanvi"
-] = mean_distance_scanvi
+adata.obs.loc[xenium_ids,"mean_distance_scanvi"] = mean_distance_scanvi
 
 # ------------------------------------------------------------
 # 33. Distance threshold
@@ -848,11 +747,7 @@ final_distance_threshold = np.percentile(
   FINAL_DISTANCE_PERCENTILE
 )
 
-print(
-  "Final distance threshold:",
-  final_distance_threshold
-)
-
+print("Final distance threshold:",final_distance_threshold)
 # ------------------------------------------------------------
 # 34. Define mapping QC
 # ------------------------------------------------------------
@@ -891,10 +786,7 @@ print(
 # ------------------------------------------------------------
 # 35. Final transferred cell type
 # ------------------------------------------------------------
-adata.obs["celltype_transfer"] = (
-  adata.obs["scanvi_prediction"].astype(str)
-)
-
+adata.obs["celltype_transfer"] = (adata.obs["scanvi_prediction"].astype(str))
 # 对 QC 没通过的 Xenium cell
 # 不强行赋予 cell type
 adata.obs.loc[
@@ -919,21 +811,21 @@ adata.obs.loc[
 )
 
 
-adata.obs["celltype_transfer"] = (
-  adata.obs["celltype_transfer"]
-  .astype("category")
-)
+adata.obs["celltype_transfer"] = (adata.obs["celltype_transfer"].astype("category"))
 
 # ------------------------------------------------------------
 # 36. UMAP using scANVI
 # ------------------------------------------------------------
-sc.pp.neighbors(
-  adata,
-  use_rep="X_scANVI"
-)
+sc.pp.neighbors(adata,use_rep="X_scANVI")
 sc.tl.umap(adata)
+# 将 AnnData 搬移至 GPU 显存
+rsc.get.anndata_to_GPU(adata)
+# GPU 加速构建邻域图、UMAP 和 Leiden 聚类
+rsc.pp.neighbors(adata, use_rep="X_scANVI")
+rsc.tl.umap(adata)
+rsc.tl.leiden(adata, resolution=0.6, key_added="leiden")
 
-# ------------------------------------------------------------
+# -----------------------------------------------------------
 # 37. Plot integration
 # ------------------------------------------------------------
 
@@ -948,9 +840,7 @@ sc.pl.umap(
   ncols=1
 )
 
-model_dir = save_dir / (
-    "scanvi_model_backup")
-
+model_dir = save_dir / ("scanvi_model_backup")
 adata.write_h5ad(model_dir / "adata_scanvi.h5ad")
 # ------------------------------------------------------------
 # 38. Look only at Xenium
@@ -1050,4 +940,8 @@ print(
 # 42. Optional save
 # ------------------------------------------------------------
 xenium_mapped.write_h5ad( "xenium_snRNA_scanvi_mapped.h5ad")
+xenium.write_h5ad( "xenium_mapped.h5ad")
 adata.write_h5ad("snRNA_xenium_scvi_scanvi_integrated.h5ad")
+adata=sc.read("snRNA_xenium_scvi_scanvi_integrated.h5ad")
+xenium=sc.read( "xenium_mapped.h5ad")
+adata.write_h5ad("xenium_mapped.h5ad")
