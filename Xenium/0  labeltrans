@@ -40,6 +40,7 @@ import torch
 import rapids_singlecell as rsc
 from sklearn.neighbors import NearestNeighbors
 from pathlib import Path
+ad.settings.allow_write_nullable_strings = True
 
 PROJECT_DIR = Path(os.environ.get(
     "GNEC_PROJECT_DIR",
