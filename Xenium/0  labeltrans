@@ -462,18 +462,57 @@ adata=sc.read('//media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL d
 # ------------------------------------------------------------
 # 20. Fit KNN using only snRNA reference
 # ------------------------------------------------------------
+BATCH_SIZE = 128
 nn_scvi = NearestNeighbors(
-  n_neighbors=N_NEIGHBORS,
-  metric="euclidean",
-  n_jobs=1
+    n_neighbors=N_NEIGHBORS,
+    algorithm="brute",
+    metric="euclidean",
+    n_jobs=1,
 )
 nn_scvi.fit(X_sn)
-# 每个 Xenium cell 找最近的 snRNA cells
-distances_scvi, indices_scvi = nn_scvi.kneighbors(
-  X_xenium
+
+n_xenium = X_xenium.shape[0]
+
+# 提前分配结果数组
+distances_scvi = np.empty(
+    (n_xenium, N_NEIGHBORS),
+    dtype=np.float64,
 )
-print("Distance matrix:", distances_scvi.shape)
-print("Index matrix:", indices_scvi.shape)
+indices_scvi = np.empty(
+    (n_xenium, N_NEIGHBORS),
+    dtype=np.intp,
+)
+
+# 每批 Xenium 查询全部 snRNA reference
+with threadpool_limits(limits=1):
+    for batch_no, start in enumerate(
+        range(0, n_xenium, BATCH_SIZE),
+        start=1,
+    ):
+        stop = min(start + BATCH_SIZE, n_xenium)
+
+        distances_batch, indices_batch = nn_scvi.kneighbors(
+            X_xenium[start:stop]
+        )
+
+        distances_scvi[start:stop] = distances_batch
+        indices_scvi[start:stop] = indices_batch
+
+        del distances_batch, indices_batch
+
+        if (
+            batch_no == 1
+            or batch_no % 50 == 0
+            or stop == n_xenium
+        ):
+            print(
+                f"KNN: {stop:,}/{n_xenium:,} "
+                f"({100 * stop / n_xenium:.1f}%)",
+                flush=True,
+            )
+
+print("Distance matrix:", distances_scvi.shape, flush=True)
+print("Index matrix:", indices_scvi.shape, flush=True)
 # ------------------------------------------------------------
 # 21. Mean distance to 10 nearest snRNA cells
 # ------------------------------------------------------------
