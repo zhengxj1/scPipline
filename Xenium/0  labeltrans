@@ -41,6 +41,13 @@ import rapids_singlecell as rsc
 from sklearn.neighbors import NearestNeighbors
 from pathlib import Path
 
+PROJECT_DIR = Path(os.environ.get(
+    "GNEC_PROJECT_DIR",
+    "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC",
+)).expanduser()
+
+SNRNA_DIR = PROJECT_DIR / "2. snRNA" / "2.0 数据"
+XENIUM_DIR = PROJECT_DIR / "6. Xenium" / "results"
 save_dir = Path(
     "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/"
     "ALL data/project/GNEC/2. snRNA/2.0 数据/epithelial/labeltrans"
