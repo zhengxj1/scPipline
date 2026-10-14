@@ -762,9 +762,57 @@ sn_mask = (adata.obs["tech"] == "SN_SEQ").to_numpy()
 X_xenium_scanvi = (adata.obsm["X_scANVI"][xenium_mask])
 X_sn_scanvi = (adata.obsm["X_scANVI"][sn_mask])
 
-nn_scanvi = NearestNeighbors(n_neighbors=N_NEIGHBORS,metric="euclidean")
+# 仅使用 snRNA reference 拟合
+nn_scanvi = NearestNeighbors(
+    n_neighbors=N_NEIGHBORS,
+    algorithm="brute",
+    metric="euclidean",
+    n_jobs=1,
+)
 nn_scanvi.fit(X_sn_scanvi)
-distances_scanvi, indices_scanvi = (nn_scanvi.kneighbors(X_xenium_scanvi))
+
+n_xenium_scanvi = X_xenium_scanvi.shape[0]
+
+# 提前分配结果数组
+distances_scanvi = np.empty(
+    (n_xenium_scanvi, N_NEIGHBORS),
+    dtype=np.float64,
+)
+indices_scanvi = np.empty(
+    (n_xenium_scanvi, N_NEIGHBORS),
+    dtype=np.intp,
+)
+
+# 每批 Xenium 查询全部 snRNA reference
+with threadpool_limits(limits=1):
+    for batch_no, start in enumerate(
+        range(0, n_xenium_scanvi, BATCH_SIZE),
+        start=1,
+    ):
+        stop = min(start + BATCH_SIZE, n_xenium_scanvi)
+
+        distances_batch, indices_batch = nn_scanvi.kneighbors(
+            X_xenium_scanvi[start:stop]
+        )
+
+        distances_scanvi[start:stop] = distances_batch
+        indices_scanvi[start:stop] = indices_batch
+
+        del distances_batch, indices_batch
+
+        if (
+            batch_no == 1
+            or batch_no % 50 == 0
+            or stop == n_xenium_scanvi
+        ):
+            print(
+                f"scANVI KNN: {stop:,}/{n_xenium_scanvi:,} "
+                f"({100 * stop / n_xenium_scanvi:.1f}%)",
+                flush=True,
+            )
+
+print("Distance matrix:", distances_scanvi.shape, flush=True)
+print("Index matrix:", indices_scanvi.shape, flush=True)
 
 # ------------------------------------------------------------
 # 32. Calculate final mean distance
