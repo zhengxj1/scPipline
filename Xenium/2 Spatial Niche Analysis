@@ -1,187 +1,671 @@
-# ============================================================
-# Multi-sample Spatial Niche (Microenvironment) Analysis
-# Reference: Niche_Analysis Script 1 - 4
-#
-# Workflow:
-# 1. Split by sample to avoid cross-slide spatial neighbor search
-# 2. Extract local spatial neighbors (KNN or Radius graph)
-# 3. Construct cell-type composition matrix per cell
-# 4. Concatenate multi-sample composition matrices
-# 5. Global K-Means clustering to define conserved spatial niches
-# 6. Niche annotation & spatial mapping back to AnnData
-# ============================================================
-
+import os
 import numpy as np
 import pandas as pd
 import scanpy as sc
 import anndata as ad
-from sklearn.neighbors import NearestNeighbors
-from sklearn.cluster import MiniBatchKMeans, KMeans
+import squidpy as sq
+from scipy.sparse import csr_matrix
+from sklearn.cluster import MiniBatchKMeans
+from sklearn.metrics import silhouette_score
 import matplotlib.pyplot as plt
 import seaborn as sns
+from niche_multiscale import run_niche_scan, show_niche
+from scipy import sparse
+from pathlib import Path
+ad.settings.allow_write_nullable_strings = True
 
-# ------------------------------------------------------------
-# 1. Configuration & Parameters
-# ------------------------------------------------------------
-SAMPLE_KEY = "sample"           # obs 中区分切片/样本的列名
-CELLTYPE_KEY = "celltype"       # obs 中已注释好的细胞类型列名
-SPATIAL_KEY = "spatial"         # obsm 中的物理坐标键名 (x, y)
+def niche_key(celltype_key, radius, k):
+    tag = f"{float(radius):g}".replace(".", "p")
+    return f"niche_{celltype_key}_{tag}um_K{int(k)}"
 
-# 邻域定义参数 (推荐选择其一)
-NEIGHBOR_MODE = "knn"           # "knn" 或 "radius"
-N_NEIGHBORS = 30                # 局部微环境纳入的最近细胞数 (KNN 模式)
-RADIUS_MICRONS = 50.0           # 局部微环境的物理搜索半径 (Radius 模式，单位与坐标一致)
 
-# 生态位聚类参数
-N_NICHES = 8                    # 预期的生态位聚类簇数 (依据生物学先验或 Elbow 方法设定)
+def _summarize_profiles(X, labels, celltypes, type_names, k):
+    """Mean neighborhood proportions and focal-cell composition, separately."""
+    order = list(range(k))
+    names = pd.Index([f"Niche_{i}" for i in order], name="niche")
+    neighborhood = (
+        pd.DataFrame(X, columns=type_names)
+        .groupby(labels, sort=True)
+        .mean()
+        .reindex(order)
+    ) * 100
+    counts = pd.crosstab(labels, np.asarray(celltypes)).reindex(
+        index=order, columns=type_names, fill_value=0
+    )
+    sizes = counts.sum(axis=1)
+    percent = counts.div(sizes.replace(0, np.nan), axis=0) * 100
+    sizes = sizes.to_frame("n_cells")
+    for table in (neighborhood, counts, percent, sizes):
+        table.index = names.copy()
+        table.columns = table.columns.astype(str)
+        table.columns.name = None
+    return {
+        "neighborhood_percent": neighborhood,
+        "center_counts": counts,
+        "center_percent": percent,
+        "n_cells": sizes,
+    }
+
+
+def run_niche_scan(
+    adata,
+    sample_key="orig.ident",
+    celltype_key="fine_lineage",
+    spatial_key="spatial",
+    tech_key="tech",
+    tech_value="Xenium",
+    radii_um=(20.0, 40.0, 60.0, 80.0),
+    k_range=range(4, 15),
+    random_state=42,
+    min_sample_cells=30,
+    silhouette_sample_size=5000,
+    include_self=True,
+    coord_to_um=1.0,
+    overwrite=False,
+    output_dir="niche_results",
+):
+    """Fit every radius/K combination; persist labels and summary tables.
+
+    sample_key may be a column name or a list such as
+    ['orig.ident', 'tma_core'] for independently indexed coordinates.
+    coord_to_um converts input coordinate units to micrometers.
+    Only cells with accepted annotations participate in neighborhoods.
+    Existing columns/results are protected unless overwrite=True.
+    """
+    sample_keys = [sample_key] if isinstance(sample_key, str) else list(sample_key)
+    if not sample_keys:
+        raise ValueError("sample_key cannot be empty")
+    missing = [c for c in sample_keys + [celltype_key] if c not in adata.obs]
+    if missing:
+        raise KeyError(f"Missing obs columns: {missing}")
+    if spatial_key not in adata.obsm:
+        raise KeyError(f"Missing spatial coordinates: {spatial_key}")
+    if not adata.obs_names.is_unique:
+        raise ValueError("obs_names must be unique; check duplicate cell IDs")
+    if not np.isfinite(coord_to_um) or coord_to_um <= 0:
+        raise ValueError("coord_to_um must be finite and positive")
+    if min_sample_cells < 1 or silhouette_sample_size < 3:
+        raise ValueError("min_sample_cells >= 1; silhouette_sample_size >= 3")
+    if "/" in celltype_key:
+        raise ValueError("celltype_key cannot contain '/' in H5AD output keys")
+
+    radii = list(dict.fromkeys(float(r) for r in radii_um))
+    ks = list(dict.fromkeys(k_range))
+    if not radii or any(not np.isfinite(r) or r <= 0 for r in radii):
+        raise ValueError("radii_um must contain finite positive numbers")
+    if not ks or any(not isinstance(k, (int, np.integer)) or k < 2 for k in ks):
+        raise ValueError("k_range must contain integers >= 2")
+    ks = [int(k) for k in ks]
+    expected_keys = [niche_key(celltype_key, r, k) for r in radii for k in ks]
+    profiles = adata.uns.get("niche_profiles", {})
+    existing = [key for key in expected_keys if key in adata.obs or key in profiles]
+    if existing and not overwrite:
+        raise ValueError(f"Results already exist; use overwrite=True: {existing}")
+
+    # Filter once: the same cells participate at all radii and K values.
+    types = adata.obs[celltype_key].astype("string").str.strip()
+    excluded = ["", "nan", "none", "<na>", "unknown"]
+    valid = (
+        types.notna()
+        & ~types.str.lower().isin(excluded)
+        & adata.obs[sample_keys].notna().all(axis=1)
+    )
+    if tech_key is not None:
+        if tech_key in adata.obs:
+            valid &= adata.obs[tech_key].astype("string").eq(tech_value).fillna(False)
+        else:
+            print(f"No '{tech_key}' column; treating input as spatial data")
+
+    positions = np.flatnonzero(valid.fillna(False).to_numpy(dtype=bool))
+    if not len(positions):
+        raise ValueError("No valid cells after annotation/technology filtering")
+    obs = adata.obs.iloc[positions][sample_keys].copy()
+    identities = pd.MultiIndex.from_frame(obs)
+    group_codes, _ = pd.factorize(identities, sort=False)
+    sizes = np.bincount(group_codes)
+    keep = sizes[group_codes] >= min_sample_cells
+    positions, group_codes = positions[keep], group_codes[keep]
+    if len(positions) <= max(ks):
+        raise ValueError("Retained cell count must be greater than every K")
+
+    coords = np.asarray(adata.obsm[spatial_key])[positions].astype(np.float64)
+    if coords.ndim != 2 or coords.shape[1] < 2:
+        raise ValueError("Spatial coordinates must have at least two columns")
+    if not np.isfinite(coords).all():
+        raise ValueError("Retained spatial coordinates contain NaN/Inf")
+    coords *= coord_to_um
+    celltypes = types.iloc[positions].to_numpy(dtype=str)
+    type_names = np.sort(np.unique(celltypes))
+    type_codes = pd.Categorical(celltypes, categories=type_names).codes
+    n_cells, n_types = len(positions), len(type_names)
+    one_hot = sparse.csr_matrix(
+        (np.ones(n_cells, dtype=np.float32), (np.arange(n_cells), type_codes)),
+        shape=(n_cells, n_types),
+    )
+    groups = list(pd.Series(group_codes).groupby(group_codes, sort=False).indices.values())
+    rng = np.random.default_rng(random_state)
+    sample_idx = rng.choice(n_cells, min(silhouette_sample_size, n_cells), replace=False)
+
+    print(f"Cells: {n_cells:,}; spatial groups: {len(groups)}; cell types: {n_types}")
+    profile_store = adata.uns.setdefault("niche_profiles", {})
+    evaluation, neighbor_qc = [], []
+
+    for radius in radii:
+        print(f"\nRadius: {radius:g} um", flush=True)
+        X = np.zeros((n_cells, n_types), dtype=np.float32)
+        neighbors = np.zeros(n_cells, dtype=np.int64)
+        for local_idx in groups:
+            # Coordinate-only AnnData: never copy counts, X, layers, or old graphs.
+            local = ad.AnnData(X=sparse.csr_matrix((len(local_idx), 0), dtype=np.float32))
+            local.obsm[spatial_key] = coords[local_idx].copy()
+            sq.gr.spatial_neighbors(
+                local, radius=radius, coord_type="generic",
+                spatial_key=spatial_key, key_added="niche_graph",
+            )
+            adjacency = local.obsp["niche_graph_connectivities"].tocsr().astype(np.float32)
+            adjacency.sum_duplicates()
+            adjacency.setdiag(0)
+            adjacency.eliminate_zeros()
+            adjacency.data[:] = 1.0
+            neighbors[local_idx] = adjacency.getnnz(axis=1)
+            if include_self:
+                adjacency.setdiag(1.0)
+            counts = (adjacency @ one_hot[local_idx]).toarray()
+            totals = counts.sum(axis=1, keepdims=True)
+            X[local_idx] = np.divide(counts, totals, out=np.zeros_like(counts), where=totals > 0)
+            del local, adjacency, counts, totals
+
+        if not include_self and np.any(neighbors == 0):
+            raise ValueError(
+                f"Radius {radius:g}: isolated cells have undefined composition. "
+                "Use include_self=True or define a common exclusion set before scanning."
+            )
+        neighbor_qc.append({
+            "Radius_um": radius,
+            "Median_neighbors_excluding_self": float(np.median(neighbors)),
+            "Isolated_fraction": float(np.mean(neighbors == 0)),
+        })
+        print(f"Median neighbors: {np.median(neighbors):.0f}; isolated: {(neighbors == 0).mean():.2%}")
+        X_sub = X[sample_idx]
+        for k in ks:
+            model = MiniBatchKMeans(
+                n_clusters=k, random_state=random_state,
+                batch_size=4096, n_init=10, compute_labels=True,
+            )
+            labels = model.fit_predict(X)
+            sub_labels = labels[sample_idx]
+            n_labels = np.unique(sub_labels).size
+            sil = float(silhouette_score(X_sub, sub_labels)) if 2 <= n_labels < len(sub_labels) else np.nan
+            key = niche_key(celltype_key, radius, k)
+            codes = np.full(adata.n_obs, -1, dtype=np.int32)
+            codes[positions] = labels
+            adata.obs[key] = pd.Categorical.from_codes(codes, [f"Niche_{i}" for i in range(k)])
+            result = _summarize_profiles(X, labels, celltypes, type_names, k)
+            result.update({
+                "celltype_key": str(celltype_key),
+                "sample_keys": [str(c) for c in sample_keys],
+                "spatial_key": str(spatial_key),
+                "radius_um": float(radius), "k": int(k),
+                "include_self": bool(include_self),
+                "coord_to_um": float(coord_to_um),
+                "random_state": int(random_state),
+            })
+            profile_store[key] = result
+            evaluation.append({
+                "Celltype_key": celltype_key, "Radius_um": radius, "K": k,
+                "Actual_clusters": int(np.unique(labels).size),
+                "Inertia": float(model.inertia_), "Silhouette": sil, "Obs_key": key,
+            })
+            print(f"{key} | Silhouette={sil:.4f}", flush=True)
+
+    eval_df = pd.DataFrame(evaluation)
+    qc_df = pd.DataFrame(neighbor_qc)
+    adata.uns[f"niche_scan_{celltype_key}"] = {
+        "sample_keys": [str(c) for c in sample_keys],
+        "celltype_key": str(celltype_key), "spatial_key": str(spatial_key),
+        "radii_um": np.asarray(radii, dtype=float), "k_values": np.asarray(ks, dtype=int),
+        "include_self": bool(include_self), "coord_to_um": float(coord_to_um),
+        "random_state": int(random_state), "min_sample_cells": int(min_sample_cells),
+        "silhouette_sample_size": int(len(sample_idx)), "n_cells": int(n_cells),
+        "celltypes": type_names.tolist(), "evaluation": eval_df.copy(),
+        "neighbor_qc": qc_df,
+    }
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    eval_df.to_csv(out / f"niche_evaluation_{celltype_key}.csv", index=False)
+    qc_df.to_csv(out / f"niche_neighbor_qc_{celltype_key}.csv", index=False)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5), constrained_layout=True)
+    for ax, metric, title in zip(
+        axes, ["Silhouette", "Inertia"], ["Niche separation", "Inertia across scales"]
+    ):
+        sns.lineplot(data=eval_df, x="K", y=metric, hue="Radius_um", marker="o", palette="Set1", ax=ax)
+        ax.set_title(title)
+        ax.grid(True, linestyle="--", alpha=0.4)
+    fig.savefig(out / f"niche_evaluation_{celltype_key}.png", dpi=300)
+    plt.show()
+    print(f"\nAdded {len(eval_df)} obs columns; composition tables saved in uns['niche_profiles']")
+    return eval_df
+
+
+def show_niche(adata, celltype_key, radius, k):
+    """Read persisted profiles; no spatial graph or model recomputation."""
+    from IPython.display import display
+
+    key = niche_key(celltype_key, radius, k)
+    profiles = adata.uns.get("niche_profiles", {})
+    if key not in profiles:
+        raise KeyError(f"No saved profile for {key}; run the scan first")
+    result = profiles[key]
+    print(f"{key}; include_self={result['include_self']}")
+    display(result["n_cells"])
+    n_types = result["center_counts"].shape[1]
+    fig, axes = plt.subplots(
+        1, 2, figsize=(2 * max(7, n_types * 0.55), max(4, int(k) * 0.5)),
+        constrained_layout=True,
+    )
+    for ax, table_key, title in zip(
+        axes, ["neighborhood_percent", "center_percent"],
+        ["Mean neighborhood composition (%)", "Focal cell composition (%)"],
+    ):
+        ax.set_facecolor("#eeeeee")
+        sns.heatmap(
+            result[table_key], ax=ax, cmap="YlOrRd", vmin=0, vmax=100,
+            annot=True, fmt=".1f", linewidths=0.3, cbar_kws={"label": "%"},
+        )
+        ax.set_title(title)
+        ax.set_xlabel("Cell type")
+        ax.set_ylabel("Niche")
+    fig.suptitle(key)
+    plt.show()
+    return result
+
+def _prepare_niche_tables(adata, sample_key, group_key, niche_key,
+                          min_cells_per_sample=30, group_order=None):
+    sample_keys = [sample_key] if isinstance(sample_key, str) else list(sample_key)
+    if not sample_keys:
+        raise ValueError("sample_key cannot be empty")
+    if min_cells_per_sample < 1:
+        raise ValueError("min_cells_per_sample must be >= 1")
+    columns = list(dict.fromkeys(sample_keys + [group_key, niche_key]))
+    missing = [key for key in columns if key not in adata.obs]
+    if missing:
+        raise KeyError(f"Missing adata.obs columns: {missing}")
+
+    # Recover each sample's group before filtering on niche labels. A sample
+    # must have at most one known group, including cells outside the niche fit.
+    known_sample = adata.obs[sample_keys].notna().all(axis=1)
+    obs = adata.obs.loc[known_sample, columns].copy()
+    if obs.empty:
+        raise ValueError("No cells have complete sample identifiers")
+    ids, _ = pd.factorize(pd.MultiIndex.from_frame(obs[sample_keys]), sort=False)
+    id_column = "__niche_sample_code__"
+    if id_column in columns:
+        raise ValueError(f"Reserved column name: {id_column}")
+    obs[id_column] = ids
+    obs[group_key] = obs[group_key].astype("string").str.strip()
+    obs[group_key] = obs[group_key].mask(obs[group_key].eq(""))
+    grouped = obs.groupby(id_column, sort=True, observed=True)
+    group_counts = grouped[group_key].nunique(dropna=True)
+    ambiguous = group_counts[group_counts > 1].index
+    if len(ambiguous):
+        details = obs.loc[obs[id_column].isin(ambiguous), sample_keys + [group_key]].drop_duplicates()
+        raise ValueError("Some samples belong to multiple groups:\n" + details.head(30).to_string(index=False))
+
+    metadata = grouped[sample_keys].first()
+    metadata["group"] = grouped[group_key].first()
+    metadata["total_cells"] = grouped.size()
+    has_niche = obs[niche_key].notna()
+    if not has_niche.any():
+        raise ValueError(f"No nonmissing labels in {niche_key}")
+
+    raw_labels = obs[niche_key]
+    if isinstance(raw_labels.dtype, pd.CategoricalDtype):
+        niche_order = [str(x) for x in raw_labels.cat.categories]
+    else:
+        niche_order = list(pd.unique(raw_labels.loc[has_niche].astype(str)))
+    if len(set(niche_order)) != len(niche_order):
+        raise ValueError("Niche categories are not unique after conversion to strings")
+
+    counts = pd.crosstab(
+        obs.loc[has_niche, id_column],
+        obs.loc[has_niche, niche_key].astype(str),
+    ).reindex(index=metadata.index, columns=niche_order, fill_value=0)
+    metadata["niche_cells"] = counts.sum(axis=1)
+    metadata["included"] = (
+        metadata["group"].notna()
+        & (metadata["niche_cells"] >= min_cells_per_sample)
+    )
+    metadata["reason"] = "included"
+    metadata.loc[metadata["niche_cells"] < min_cells_per_sample, "reason"] = "too_few_niche_cells"
+    metadata.loc[metadata["niche_cells"] == 0, "reason"] = "no_niche_labels"
+    metadata.loc[metadata["group"].isna(), "reason"] = "missing_group"
+    # Use H5AD-safe string indices; retain real sample IDs as metadata columns.
+    names = pd.Index([f"Sample_{i}" for i in metadata.index], name="sample_id")
+    metadata.index = names
+    counts.index = names
+    counts.columns.name = None
+    metadata["group"] = metadata["group"].fillna("").astype(str)
+
+    included = metadata.loc[metadata["included"]].copy()
+    if included.empty:
+        raise ValueError("No samples pass the group/niche-cell filters")
+    counts = counts.loc[included.index]
+    percent = counts.div(included["niche_cells"], axis=0) * 100.0
+    observed_groups = list(pd.unique(included["group"]))
+    if group_order is None:
+        order = observed_groups
+    else:
+        order = [str(x) for x in group_order]
+        if len(order) != len(set(order)) or set(order) != set(observed_groups):
+            raise ValueError(f"group_order must contain each retained group exactly once: {observed_groups}")
+    if len(order) < 2:
+        raise ValueError("At least two groups with eligible samples are needed")
+    return counts, percent, included, metadata, order, int((~known_sample).sum())
+
+
+def _bh_adjust(pvalues):
+    p = np.asarray(pvalues, dtype=float)
+    if not len(p):
+        return p.copy()
+    order = np.argsort(p)
+    ranked = p[order] * len(p) / np.arange(1, len(p) + 1)
+    adjusted = np.minimum.accumulate(ranked[::-1])[::-1]
+    result = np.empty_like(p)
+    result[order] = np.clip(adjusted, 0, 1)
+    return result
+
+
+def compare_niche_groups(
+    adata,
+    sample_key,
+    group_key,
+    niche_key,
+    group_order=None,
+    contrasts=None,
+    min_cells_per_sample=30,
+    min_replicates=2,
+    alpha=0.05,
+    output_dir="niche_group_results",
+    save_to_uns=True,
+    plot=True,
+):
+    """Sample-level exploratory comparisons of niche percentages.
+
+    By default test every group pair, two-sided Mann-Whitney U with method='auto'.
+    contrasts may restrict testing, e.g. [('Control', 'Treatment')]. BH correction
+    covers all tested niche/group-pair combinations in this call, including
+    constant profiles (p=1). No inferential p-value is reported for a pair with
+    fewer than min_replicates samples in either group.
+
+    delta_mean_pp is group_B minus group_A, in percentage points. It describes
+    mean relative abundance; the U test compares distributions, not only means.
+    This is not a paired, covariate-adjusted, or joint compositional model.
+    """
+    from scipy.stats import mannwhitneyu
+
+    if min_replicates < 2:
+        raise ValueError("min_replicates must be >= 2")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie between 0 and 1")
+    counts, percent, sample_info, audit, order, missing_id_cells = _prepare_niche_tables(
+        adata, sample_key, group_key, niche_key, min_cells_per_sample, group_order
+    )
+    pairs = list(combinations(order, 2)) if contrasts is None else [(str(a), str(b)) for a, b in contrasts]
+    if not pairs:
+        raise ValueError("No group pairs were selected")
+    seen = set()
+    for a, b in pairs:
+        if a == b or a not in order or b not in order:
+            raise ValueError(f"Invalid group contrast: {(a, b)}; available groups: {order}")
+        unordered = frozenset((a, b))
+        if unordered in seen:
+            raise ValueError(f"Duplicate group contrast: {(a, b)}")
+        seen.add(unordered)
+
+    rows = []
+    for a, b in pairs:
+        in_a = sample_info["group"].eq(a)
+        in_b = sample_info["group"].eq(b)
+        for niche in percent.columns:
+            x = percent.loc[in_a, niche].to_numpy(dtype=float)
+            y = percent.loc[in_b, niche].to_numpy(dtype=float)
+            status = "tested"
+            if min(len(x), len(y)) < min_replicates:
+                pvalue = np.nan
+                status = "insufficient_replicates"
+            elif np.all(np.concatenate([x, y]) == x[0]):
+                pvalue = 1.0
+                status = "constant"
+            else:
+                pvalue = float(mannwhitneyu(x, y, alternative="two-sided", method="auto").pvalue)
+            rows.append({
+                "niche": niche, "group_A": a, "group_B": b,
+                "n_samples_A": len(x), "n_samples_B": len(y),
+                "mean_A_percent": float(x.mean()), "mean_B_percent": float(y.mean()),
+                "median_A_percent": float(np.median(x)), "median_B_percent": float(np.median(y)),
+                "delta_mean_pp": float(y.mean() - x.mean()),
+                "delta_median_pp": float(np.median(y) - np.median(x)),
+                "pvalue": pvalue, "status": status,
+            })
+    stats = pd.DataFrame(rows)
+    stats["FDR"] = np.nan
+    tested = stats["pvalue"].notna()
+    stats.loc[tested, "FDR"] = _bh_adjust(stats.loc[tested, "pvalue"])
+    stats["significant"] = stats["FDR"] < alpha
+    stats["higher_mean_group"] = np.where(
+        stats["delta_mean_pp"] > 0, stats["group_B"],
+        np.where(stats["delta_mean_pp"] < 0, stats["group_A"], "equal"),
+    )
+    stats = stats.sort_values(["FDR", "pvalue"], na_position="last").reset_index(drop=True)
+    mean_percent = percent.groupby(sample_info["group"], sort=False).mean().reindex(order)
+    median_percent = percent.groupby(sample_info["group"], sort=False).median().reindex(order)
+    long = percent.rename_axis("sample_id").reset_index().melt(
+        id_vars="sample_id", var_name="niche", value_name="percent"
+    )
+    long["group"] = long["sample_id"].map(sample_info["group"])
+    result = {
+        "sample_counts": counts, "sample_percent": percent,
+        "sample_info": sample_info, "sample_audit": audit,
+        "group_mean_percent": mean_percent, "group_median_percent": median_percent,
+        "statistics": stats, "plot_data": long,
+        "sample_keys": [sample_key] if isinstance(sample_key, str) else list(sample_key),
+        "group_key": str(group_key), "niche_key": str(niche_key),
+        "group_order": order, "alpha": float(alpha),
+        "min_cells_per_sample": int(min_cells_per_sample),
+        "min_replicates": int(min_replicates),
+        "missing_sample_id_cells": missing_id_cells,
+        "denominator": "nonmissing_niche_labels_per_sample",
+        "test": "Mann-Whitney U; independent samples; two-sided; method=auto",
+        "FDR_scope": "all tested niches and contrasts in this call; BH",
+    }
+    if save_to_uns:
+        if "/" in niche_key or "/" in group_key:
+            raise ValueError("H5AD result keys cannot contain '/'; rename the column or use save_to_uns=False")
+        adata.uns.setdefault("niche_group_comparison", {}).setdefault(niche_key, {})[group_key] = result
+    safe_niche = re.sub(r"[^\w.-]+", "_", str(niche_key))
+    safe_group = re.sub(r"[^\w.-]+", "_", str(group_key))
+    out = Path(output_dir) / f"{safe_niche}__{safe_group}"
+    out.mkdir(parents=True, exist_ok=True)
+    for key in ["sample_counts", "sample_percent", "sample_info", "sample_audit", "group_mean_percent", "group_median_percent"]:
+        result[key].to_csv(out / f"{key}.csv")
+    stats.to_csv(out / "niche_group_statistics.csv", index=False)
+    print("Retained independent samples per group:")
+    print(sample_info["group"].value_counts().reindex(order).to_string())
+    print(f"Excluded samples: {(~audit['included']).sum()}; cells without sample ID: {missing_id_cells}")
+    print(f"Results: {out}")
+
+    if plot:
+        import matplotlib.pyplot as plt
+        import seaborn as sns
+
+        ax = mean_percent.plot.bar(
+            stacked=True, figsize=(max(7, len(order) * 1.3), 5),
+            colormap="tab20", width=0.75,
+        )
+        ax.set_ylabel("Mean sample niche abundance (%)")
+        ax.set_xlabel(group_key)
+        ax.set_ylim(0, 100)
+        ax.legend(title="Niche", bbox_to_anchor=(1.02, 1), loc="upper left")
+        ax.figure.tight_layout()
+        ax.figure.savefig(out / "group_mean_composition.png", dpi=300, bbox_inches="tight")
+        plt.show()
+
+        ncol = min(4, len(percent.columns))
+        nrow = int(np.ceil(len(percent.columns) / ncol))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(4 * ncol, 3.5 * nrow), squeeze=False)
+        for ax, niche in zip(axes.flat, percent.columns):
+            part = long.loc[long["niche"] == niche]
+            sns.boxplot(data=part, x="group", y="percent", order=order,
+                        color="#d9e3ee", showfliers=False, ax=ax)
+            sns.stripplot(data=part, x="group", y="percent", order=order,
+                          color="#222222", jitter=0.15, size=4, ax=ax)
+            title = niche
+            if len(pairs) == 1:
+                row = stats.loc[stats["niche"] == niche].iloc[0]
+                title += f"\nFDR={row['FDR']:.3g}" if pd.notna(row["FDR"]) else "\ninsufficient replicates"
+            ax.set_title(title)
+            ax.set_ylabel("Niche abundance (%)")
+            ax.set_xlabel("")
+            ax.set_ylim(bottom=0)
+            ax.tick_params(axis="x", labelrotation=25)
+        for ax in axes.flat[len(percent.columns):]:
+            ax.set_visible(False)
+        fig.tight_layout()
+        fig.savefig(out / "sample_niche_abundance.png", dpi=300, bbox_inches="tight")
+        plt.show()
+    return result
+
+
+# ============================================================
+# 1. 参数与输入配置
+# ============================================================
+adata=sc.read( "xenium_mapped.h5ad")
+SAMPLE_KEY = "orig.ident"            # 切片/TMA Core 批次列名
+CELLTYPE_KEY = "leiden2_l1"  # 细胞类型注释列
+SPATIAL_KEY = "spatial"            # 物理坐标 obsm 键名
+TECH_KEY = "tech"                  # 技术平台列名
+TECH_SPATIAL_VALUE = "Xenium"      # 空间数据标签
+adata.obs[CELLTYPE_KEY].value_counts()
+
+
+RADII_UM = [20.0, 40.0, 60.0, 80.0]  # 原文对比的 4 级物理半径 (微米)
+K_EVAL_RANGE = range(4, 15)           # 候选聚类数 K 范围
 RANDOM_STATE = 42
 
-# 假设输入数据为 integrated_adata (已完成多样本整合与注释的 AnnData)
-# integrated_adata = sc.read_h5ad("spatial_annotated_multisample.h5ad")
+MIN_SAMPLE_CELLS = 30
+SILHOUETTE_SAMPLE_SIZE = 5000
+INCLUDE_SELF = True
+# 坐标已经是 μm 时为 1.0
+# 若坐标是像素，应填写真实的 μm/像素
+COORD_TO_UM = 1.0
+# 防止覆盖已有组合；确定重跑时改为 True
+OVERWRITE = True
+OUTPUT_DIR = "niche_results"
 
-# ------------------------------------------------------------
-# 2. Per-Sample Spatial Neighbor Extraction & Composition Matrix
-# ------------------------------------------------------------
-print(">>> Step 1 & 2: Extracting spatial neighbors and cell-type composition per sample...")
+# ============================================================
+# 2. 扫描所有组合、写回标签、保存组成表
+# ============================================================
+eval_df = run_niche_scan(
+    adata,
+    sample_key=SAMPLE_KEY,
+    celltype_key=CELLTYPE_KEY,
+    spatial_key=SPATIAL_KEY,
+    tech_key=TECH_KEY,
+    tech_value=TECH_SPATIAL_VALUE,
+    radii_um=RADII_UM,
+    k_range=K_EVAL_RANGE,
+    random_state=RANDOM_STATE,
+    min_sample_cells=MIN_SAMPLE_CELLS,
+    silhouette_sample_size=SILHOUETTE_SAMPLE_SIZE,
+    include_self=INCLUDE_SELF,
+    coord_to_um=COORD_TO_UM,
+    overwrite=OVERWRITE,
+    output_dir=OUTPUT_DIR,
+)
 
-sample_list = integrated_adata.obs[SAMPLE_KEY].unique()
-all_celltypes = np.sort(integrated_adata.obs[CELLTYPE_KEY].unique())
+display(eval_df)
 
-composition_df_list = []
+# ============================================================
+# 3. 查看指定组合：细胞数 + 两张组成热图
+# ============================================================
+result = show_niche(
+    adata,
+    celltype_key=CELLTYPE_KEY,
+    radius=60,
+    k=5,
+)
 
-for sample_id in sample_list:
-    # 提取单个样本的子集 (避免不同物理切片之间的细胞相互连接)
-    adata_sub = integrated_adata[integrated_adata.obs[SAMPLE_KEY] == sample_id]
-    coords = adata_sub.obsm[SPATIAL_KEY]
-    sub_celltypes = adata_sub.obs[CELLTYPE_KEY].values
-    cell_barcodes = adata_sub.obs_names
+# 平均邻域细胞组成（%）
+display(result["neighborhood_percent"].round(2))
 
-    n_cells_sub = len(adata_sub)
-    
-    if NEIGHBOR_MODE == "knn":
-        k = min(N_NEIGHBORS, n_cells_sub)
-        nn = NearestNeighbors(n_neighbors=k, metric="euclidean", n_jobs=-1)
-        nn.fit(coords)
-        # indices 维度: (n_cells_sub, k)
-        neighbor_indices = nn.kneighbors(coords, return_distance=False)
-        
-    elif NEIGHBOR_MODE == "radius":
-        nn = NearestNeighbors(radius=RADIUS_MICRONS, metric="euclidean", n_jobs=-1)
-        nn.fit(coords)
-        # radius_neighbors 返回变长数组
-        neighbor_indices = nn.radius_neighbors(coords, return_distance=False)
-    else:
-        raise ValueError("NEIGHBOR_MODE must be 'knn' or 'radius'")
+# 被分入各 niche 的中心细胞组成（%）
+display(result["center_percent"].round(2))
 
-    # 构建当前样本细胞的局部细胞类型频率表
-    # 将 sub_celltypes 转换为分类编码以便快速 bincount
-    cat_mapping = {ct: i for i, ct in enumerate(all_celltypes)}
-    encoded_celltypes = np.array([cat_mapping[ct] for ct in sub_celltypes])
-    
-    comp_matrix = np.zeros((n_cells_sub, len(all_celltypes)), dtype=np.float32)
+# 中心细胞类型数量
+display(result["center_counts"])
 
-    for i in range(n_cells_sub):
-        nbr_idx = neighbor_indices[i]
-        if len(nbr_idx) > 0:
-            counts = np.bincount(encoded_celltypes[nbr_idx], minlength=len(all_celltypes))
-            comp_matrix[i] = counts / len(nbr_idx)  # 计算比例 (频数归一化为 1)
-        else:
-            # 半径过小时可能存在孤立细胞，默认赋予自身细胞类型比例为 1
-            comp_matrix[i, encoded_celltypes[i]] = 1.0
+# ============================================================
+# 4. 查看其他组合，无需重新计算
+# ============================================================
+show_niche(adata, CELLTYPE_KEY, radius=80, k=5)
+show_niche(adata, CELLTYPE_KEY, radius=80, k=6)
 
-    sub_comp_df = pd.DataFrame(
-        comp_matrix, 
-        index=cell_barcodes, 
-        columns=[f"niche_comp_{ct}" for ct in all_celltypes]
-    )
-    composition_df_list.append(sub_comp_df)
-    print(f"  - Sample '{sample_id}' processed: {n_cells_sub} cells.")
+# 已保存的全部组合
+print(list(adata.uns["niche_profiles"].keys()))
 
-# ------------------------------------------------------------
-# 3. Combine Composition Matrices Across All Samples
-# ------------------------------------------------------------
-print(">>> Step 3: Concatenating composition profiles across all samples...")
-global_composition_df = pd.concat(composition_df_list, axis=0)
+# ============================================================
+# 5. 导出某个组合
+# ============================================================
+result["neighborhood_percent"].to_csv(
+    f"{OUTPUT_DIR}/{CELLTYPE_KEY}_60um_K5_neighborhood.csv"
+)
+result["center_percent"].to_csv(
+    f"{OUTPUT_DIR}/{CELLTYPE_KEY}_60um_K5_center.csv"
+)
 
-# 对齐索引写回总 AnnData 的 obsm
-global_composition_df = global_composition_df.loc[integrated_adata.obs_names]
-integrated_adata.obsm["niche_composition"] = global_composition_df.to_numpy()
+adata.write_h5ad("./niche_results/adata_with_niches.h5ad")
 
-# ------------------------------------------------------------
-# 4. Multi-Sample Joint Niche Clustering (K-Means)
-# ------------------------------------------------------------
-print(f">>> Step 4: Clustering niches with K-Means (K={N_NICHES})...")
 
-from sklearn.cluster import KMeans
 
-kmeans = KMeans(n_clusters=8, random_state=42, n_init=10)
-niche_labels = kmeans.fit_predict(global_composition_df.values)
+result = compare_niche_groups(
+    adata,
+    sample_key=SAMPLE_KEY,
+    group_key=GROUP_KEY,
+    niche_key=NICHE_KEY,
 
-# 将聚类结果存回 obs
-integrated_adata.obs["niche_cluster"] = [f"Niche_{cluster_id}" for cluster_id in niche_labels]
-integrated_adata.obs["niche_cluster"] = integrated_adata.obs["niche_cluster"].astype("category")
+    # None：自动识别所有组，并进行两两比较
+    group_order=None,
+    contrasts=None,
 
-# ------------------------------------------------------------
-# 5. Niche Cell-Type Enrichment & Characterization
-# ------------------------------------------------------------
-print(">>> Step 5: Characterizing niche composition...")
+    # 每个样本至少具有 30 个有效 niche 标签细胞
+    min_cells_per_sample=30,
 
-# 计算各生态位的平均细胞类型丰度 (Niche 表达谱)
-niche_profile = global_composition_df.copy()
-niche_profile["niche_cluster"] = integrated_adata.obs["niche_cluster"]
-niche_mean_composition = niche_profile.groupby("niche_cluster", observed=True).mean()
-niche_mean_composition.columns = all_celltypes
+    # 任一组不足 2 个样本时，仅展示，不计算该比较的 P 值
+    min_replicates=2,
 
-# 绘制生态位特征热图
-plt.figure(figsize=(10, max(4, N_NICHES * 0.6)))
-sns.heatmap(niche_mean_composition, cmap="viridis", annot=False, linewidths=0.5)
-plt.title("Niche Cell Type Composition (Global Across Samples)")
-plt.xlabel("Cell Type")
-plt.ylabel("Niche Cluster")
-plt.tight_layout()
-plt.savefig("niche_celltype_heatmap.png", dpi=300)
-plt.close()
+    alpha=0.05,
+    output_dir="niche_group_results",
+    save_to_uns=True,
+    plot=True,
+)
 
-# ------------------------------------------------------------
-# 6. Automatic Niche Annotation (Naming by Top Cell Types)
-# ------------------------------------------------------------
-print(">>> Step 6: Assigning descriptive biological names to niches...")
+# 1. 每个样本的 niche 占比，附带真实 sample 和 group 信息
+sample_table = result["sample_info"].join(result["sample_percent"])
+display(sample_table)
 
-niche_names = {}
-for niche_id in niche_mean_composition.index:
-    # 提取当前生态位中丰度前 2 名的细胞类型进行联合命名
-    top2_cts = niche_mean_composition.loc[niche_id].nlargest(2).index.tolist()
-    niche_names[niche_id] = f"{niche_id}_{top2_cts[0]}_{top2_cts[1]}"
+# 2. 各 group 的平均占比：每个样本等权
+display(result["group_mean_percent"].round(2))
 
-integrated_adata.obs["niche_annotated"] = integrated_adata.obs["niche_cluster"].map(niche_names).astype("category")
-print("\nGenerated Niche Annotations:")
-for k, v in niche_names.items():
-    print(f"  {k} -> {v}")
+# 3. 全部差异结果
+stats = result["statistics"]
+display(stats[[
+    "niche", "group_A", "group_B",
+    "n_samples_A", "n_samples_B",
+    "mean_A_percent", "mean_B_percent",
+    "delta_mean_pp", "pvalue", "FDR",
+    "higher_mean_group",
+]])
 
-# ------------------------------------------------------------
-# 7. Multi-sample Spatial Visualization
-# ------------------------------------------------------------
-print(">>> Step 7: Saving spatial niche distribution plot for each sample...")
+# 4. FDR < 0.05 的 niche
+display(stats.loc[stats["significant"]])
 
-# 分别保存每个样本在切片空间中的生态位分布图
-for sample_id in sample_list[:3]:  # 示例展示前 3 个样本
-    sub_ad = integrated_adata[integrated_adata.obs[SAMPLE_KEY] == sample_id]
-    
-    fig, ax = plt.subplots(figsize=(8, 8))
-    coords = sub_ad.obsm[SPATIAL_KEY]
-    categories = sub_ad.obs["niche_annotated"].cat.categories
-    palette = sns.color_palette("tab20", len(categories))
-    color_map = dict(zip(categories, palette))
-    
-    for cat in sub_ad.obs["niche_annotated"].unique():
-        mask = sub_ad.obs["niche_annotated"] == cat
-        ax.scatter(coords[mask, 0], coords[mask, 1], s=1, label=cat, color=color_map[cat], alpha=0.8)
-        
-    ax.set_title(f"Spatial Niches - Sample: {sample_id}")
-    ax.axis("off")
-    ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left", markerscale=5, frameon=False)
-    plt.tight_layout()
-    plt.savefig(f"spatial_niches_{sample_id}.png", dpi=300)
-    plt.close()
-
-print(">>> Done. Results saved to AnnData.obs['niche_cluster'] and AnnData.obs['niche_annotated'].")
