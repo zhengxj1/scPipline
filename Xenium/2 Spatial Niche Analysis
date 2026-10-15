@@ -13,6 +13,7 @@ from niche_multiscale import run_niche_scan, show_niche
 from scipy import sparse
 from pathlib import Path
 ad.settings.allow_write_nullable_strings = True
+from itertools import combinations
 
 def niche_key(celltype_key, radius, k):
     tag = f"{float(radius):g}".replace(".", "p")
@@ -625,7 +626,8 @@ result["center_percent"].to_csv(
 
 adata.write_h5ad("./niche_results/adata_with_niches.h5ad")
 
-
+GROUP_KEY = "tma_IHC"
+NICHE_KEY = "niche_leiden2_l1_40um_K9"
 
 result = compare_niche_groups(
     adata,
