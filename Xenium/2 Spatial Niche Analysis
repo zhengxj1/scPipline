@@ -9,11 +9,11 @@ from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import silhouette_score
 import matplotlib.pyplot as plt
 import seaborn as sns
-from niche_multiscale import run_niche_scan, show_niche
 from scipy import sparse
 from pathlib import Path
 ad.settings.allow_write_nullable_strings = True
 from itertools import combinations
+import re
 
 def niche_key(celltype_key, radius, k):
     tag = f"{float(radius):g}".replace(".", "p")
@@ -592,8 +592,8 @@ display(eval_df)
 result = show_niche(
     adata,
     celltype_key=CELLTYPE_KEY,
-    radius=60,
-    k=5,
+    radius=40,
+    k=9,
 )
 
 # 平均邻域细胞组成（%）
@@ -625,7 +625,7 @@ result["center_percent"].to_csv(
 )
 
 adata.write_h5ad("./niche_results/adata_with_niches.h5ad")
-
+adata=sc.read("./niche_results/adata_with_niches.h5ad")
 GROUP_KEY = "tma_IHC"
 NICHE_KEY = "niche_leiden2_l1_40um_K9"
 
@@ -670,4 +670,28 @@ display(stats[[
 
 # 4. FDR < 0.05 的 niche
 display(stats.loc[stats["significant"]])
+
+prop_complete, stat_df = compare_cell_proportions(
+    adata=adata,
+    celltype_col="leiden2_l1",  # 你的细胞类型列
+    group_col="tma_IHC",               # 你的分组列（例如 Patho 或你前面映射的 tma_IHC）
+    sample_col="orig.ident",           # 样本编号列
+    test_method="wilcox"               # 组间多于2组时可选 "kruskal" 或 "anova"
+)
+
+def exclude_celltypes(adata,  batch, selected_celltypes):
+    unselected_cells = ~adata.obs[batch].isin(selected_celltypes)
+    adata_subset = adata[unselected_cells].copy()
+    return adata_subset
+
+adatasub=exclude_celltypes(adata,'leiden2_l1',['Epithelial'])
+
+prop_complete, stat_df = compare_cell_proportions(
+    adata=adatasub,
+    celltype_col="leiden2_l1",  # 你的细胞类型列
+    group_col="tma_IHC",               # 你的分组列（例如 Patho 或你前面映射的 tma_IHC）
+    sample_col="orig.ident",           # 样本编号列
+    test_method="wilcox"               # 组间多于2组时可选 "kruskal" 或 "anova"
+)
+
 
