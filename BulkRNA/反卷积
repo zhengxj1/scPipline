@@ -1,0 +1,138 @@
+bulk_matrix=exp
+sc_merged=sc
+sc_expr <- as.matrix(GetAssayData(sc_merged, assay = "RNA", layer = "counts")) 
+
+library(Seurat)
+library(dplyr)
+library(granulator)
+
+# 1. 使用带有 level2 注释的参考集 sc (或 reference_obj)
+DefaultAssay(sc) <- "RNA"
+Idents(sc) <- "level2"
+
+# 确保已经做过基础标准化
+sc <- NormalizeData(sc, verbose = FALSE)
+
+# 2. 筛选各细胞亚群的特异性 Marker 基因（你已安装 presto，这步只需几秒钟）
+markers <- FindAllMarkers(
+  sc, 
+  only.pos = TRUE, 
+  min.pct = 0.25, 
+  logfc.threshold = 0.5,
+  verbose = FALSE
+)
+
+# 每个细胞亚群提取 Top 100 个最显著的特异性基因作为反卷积特征基因
+sig_genes <- markers %>%
+  filter(p_val_adj < 0.05) %>%
+  group_by(cluster) %>%
+  slice_max(n = 100, order_by = avg_log2FC) %>%
+  pull(gene) %>%
+  unique()
+
+# 只保留在 bulk_matrix 中也存在的基因
+common_genes <- intersect(sig_genes, rownames(bulk_matrix))
+length(common_genes) # 查看有效特征基因数量（通常在 500~1500 个之间最佳）
+
+# 3. 计算各细胞类型的平均表达量矩阵 (AverageExpression 会自动转换回非 log 的线性空间)
+avg_exp <- AverageExpression(
+  sc, 
+  assays = "RNA", 
+  features = common_genes, 
+  group.by = "level2"
+)$RNA
+
+my_sigMatrix <- as.matrix(avg_exp)
+
+# 注意：Seurat 的 AverageExpression 会自动把列名里的下划线 "_" 变成横杠 "-" (如 B_cell 变成 B-cell)
+# 这里将其还原为下划线，保持和你原有命名一致
+colnames(my_sigMatrix) <- gsub("-", "_", colnames(my_sigMatrix))
+
+# 检查生成的特征谱矩阵 (行是基因，列是 11 种细胞类型)
+head(my_sigMatrix)
+
+bulk_mat <- as.matrix(bulk_matrix)
+if (max(bulk_mat, na.rm = TRUE) < 50) {
+  message("检测到 bulk_matrix 可能经过了 log2 转换，正在还原为线性空间...")
+  bulk_mat <- (2^bulk_mat) - 1
+}
+
+# 2. 将特征谱放入命名列表中（这样输出结果会自动带上清晰的后级名）
+sigList <- list(scRef = my_sigMatrix)
+
+# 3. 运行多种反卷积算法
+# 推荐同时跑 svr (CIBERSORT核心), nnls (非负最小二乘), qprogwc (带约束二次规划), dtangle, rls
+deconv_res <- deconvolute(
+  m = bulk_mat,
+  sigMatrix = sigList,
+  methods = c("svr", "nnls", "qprogwc", "rls", "dtangle")
+)
+
+# 查看生成的所有结果名称
+names(deconv_res$proportions)
+
+library(tidyr)
+library(ggplot2)
+library(ggpubr)
+
+# 【可自由切换算法】：可选 "svr_scRef", "nnls_scRef", "qprogwc_scRef", "rls_scRef", "dtangle_scRef"
+method_choice <- "svr_scRef" 
+
+# 1. 提取对应算法的比例矩阵，并将 0~100 的百分比转换为 0~1 的比例
+df <- as.data.frame(deconv_res$proportions[[method_choice]]) / 100
+df$Mixture <- rownames(df)
+
+# 2. 加入两型之和 > 0.3 的判断阈值进行样本分类
+df <- df %>%
+  mutate(
+    Total_Osteo_Chondro = Osteoblastic + Chondroblastic,
+    Tumor_Subtype = ifelse(
+      Total_Osteo_Chondro > 0, 
+      ifelse(Osteoblastic > Chondroblastic, "Osteoblastic_Type", "Chondroblastic_Type"), 
+      "Excluded"
+    )
+  )
+
+print(table(df$Tumor_Subtype))
+
+# 过滤掉 Excluded 样本
+df_filtered <- df %>% filter(Tumor_Subtype != "Excluded")
+
+# 3. 去除肿瘤纯度干扰：计算微环境细胞的相对比例
+microenv_cells <- setdiff(
+  colnames(my_sigMatrix), 
+  c("Osteoblastic", "Chondroblastic")
+)
+
+# 计算每个样本微环境细胞总和并归一化
+df_filtered$Microenv_Total <- rowSums(df_filtered[, microenv_cells], na.rm = TRUE)
+
+df_normalized <- df_filtered %>%
+  filter(Microenv_Total > 0) # 防止分母为 0
+
+for (cell in microenv_cells) {
+  df_normalized[[cell]] <- df_normalized[[cell]] / df_normalized$Microenv_Total
+}
+
+# 4. 转长表并批量计算 Wilcoxon 检验 P 值
+df_long_norm <- df_normalized %>%
+  select(Mixture, Tumor_Subtype, all_of(microenv_cells)) %>%
+  pivot_longer(
+    cols = all_of(microenv_cells), 
+    names_to = "Cell_Type", 
+    values_to = "Relative_Proportion"
+  )
+
+stat_results <- df_long_norm %>%
+  group_by(Cell_Type) %>%
+  summarise(
+    p_value = tryCatch(wilcox.test(Relative_Proportion ~ Tumor_Subtype)$p.value, error = function(e) NA),
+    .groups = "drop"
+  ) %>%
+  mutate(p_adj = p.adjust(p_value, method = "fdr")) %>%
+  arrange(p_value)
+
+
+
+
+
