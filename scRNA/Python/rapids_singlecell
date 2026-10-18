@@ -1,0 +1,33 @@
+import scanpy as sc
+import rapids_singlecell as rsc
+from pathlib import Path
+
+sc.pp.normalize_total(adata, target_sum=10000)
+sc.pp.log1p(adata)
+sc.pp.scale(adata)
+# 保存未 scale 的 log 表达
+adata.layers["lognorm"] = adata.X.copy()
+sc.pp.highly_variable_genes(adata,n_top_genes=2000,batch_key='orig.ident')
+sc.pp.pca(
+    adata,
+    n_comps=50,
+    mask_var="highly_variable",
+    zero_center=True,
+    svd_solver="arpack",
+)
+
+# 重建邻接图和 UMAP
+rsc.pp.neighbors(
+    adata,
+    use_rep="X_pca",
+    n_pcs=30,
+    n_neighbors=30,
+)
+rsc.tl.umap(adata, min_dist=0.3)
+rsc.tl.leiden(adata, resolution=2, key_added="leiden")
+
+
+
+
+
+
