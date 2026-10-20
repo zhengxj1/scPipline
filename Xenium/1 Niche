@@ -1,0 +1,733 @@
+# %% [markdown]
+# # 肿瘤组织 Spatial Niche + Squidpy 邻接富集 + 任意中心/目标距离分析
+# **使用方式：** VS Code 可逐个 `# %%` 单元执行。
+# 前半部分对全部细胞计算 Niche，统一保存到 `adata_sp.obs['NICHES']`；
+# 后半部分可以任意修改 CENTER_TYPES 和 TARGET_TYPES，不需要重新计算 Niche。
+# 注意：坐标单位与 CosMx FOV 字段必须根据实际数据确认。
+
+# %% 0. 库与参数：保留原路径、字段、半径和绝大部分原设置
+from pathlib import Path
+import inspect
+import gc
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import anndata as ad
+import squidpy as sq
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# 兼容含 pandas StringDtype 列的原始 obs 的 h5ad 写出
+if hasattr(ad.settings, "allow_write_nullable_strings"):
+    ad.settings.allow_write_nullable_strings = True
+
+from scipy import sparse
+from scipy.spatial import cKDTree
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.cluster import MiniBatchKMeans
+
+INPUT_H5AD = "/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/6. Xenium/adata_sp_niche.h5ad"
+OUT = Path("/media/jing/6925d280-b75f-4b1b-8820-c188dfe9f7cf/home/jing/ALL data/project/GNEC/6. Xenium/neighbors_neighborhood/tumor_niche_step_by_step")
+OUT.mkdir(parents=True, exist_ok=True)
+
+TECH_KEY = "tech"
+SAMPLE_KEY = "orig.ident"
+CELLTYPE_KEY = "leiden2_l1"
+
+XENIUM_SPATIAL_KEY = "spatial"
+COSMX_SPATIAL_KEY = "spatial_fov"
+XENIUM_UM_PER_UNIT = 1.0
+COSMX_UM_PER_UNIT = 0.12  # 仅当 CosMx spatial_fov 是像素、0.12 μm/pixel 时成立
+COSMX_GLOBAL = False
+COSMX_FOV_KEY = "fov"      # CosMx 使用局部 FOV 坐标时，必须是实际列名
+
+RADII = np.array([20., 40., 60., 80.])
+MIN_TOTAL_NEIGHBORS = 3
+TRAIN_MAX_CELLS = 100_000
+PCA_COMPONENTS = 25
+K_ALL = 12                 # 所有细胞一起聚类；不再限定中心类型
+RANDOM_SEED = 42
+N_PERMS = 200
+
+# 恢复原始分析：Elbow / Ward / 邻域特征排序 / UMAP / 人工注释
+K_CANDIDATES = list(range(1, 20))   # Elbow: 1-19，包含 K_ALL=12
+SILHOUETTE_MAX_CELLS = 2000          # Silhouette 只在抽样细胞上计算（减少耗时）
+RANK_MAX_CELLS_PER_NICHE = 2500       # Wilcoxon 描述性排序时每个 Niche 抽样上限
+UMAP_MAX_CELLS = 100000              # 仅用于可视化；所有合格细胞依然都有 NICHES 标签
+
+# 手动命名映射：查看热图、Ward 树和特征排序后再填写；同名即合并
+# 这里故意留空，不能在没有真实结果时强行赋予生物学命名。
+NICHES_NAME_MAP = {
+    # "CN_00": "Epithelial-rich niche",
+    # "CN_03": "Epithelial-rich niche",   # 与 CN_00 合并的示例
+    # "CN_05": "Fibroblast-rich niche",
+}
+
+# 以下变量只用于后半部分距离分析，不影响前面的 NICHES 聚类
+CENTER_TYPES = ["FIBRO"]
+TARGET_TYPES = ["T", "MYELOID", "EPITHELIAL"]
+DISTANCE_RADIUS = 80
+SAVE_ALL_PAIR_DISTANCES = False
+PAIR_BATCH_SIZE = 1000
+
+GRAPH_FILE = OUT / "tumor_spatial_graphs_20_40_60_80um.h5ad"
+
+# %% 1. 读取数据：将细胞类型只标准化一次，避免名称不一致
+adata = sc.read_h5ad(INPUT_H5AD, backed="r")
+obs = adata.obs.copy()
+assert obs.index.is_unique, "obs_names 必须唯一"
+for col in [TECH_KEY, SAMPLE_KEY, CELLTYPE_KEY]:
+    assert col in obs.columns, f"缺少 obs 列: {col}"
+
+# 关键修复：之前代码先 upper()，随后被原始大小写覆盖
+obs["celltype"] = pd.Categorical(
+    obs[CELLTYPE_KEY].astype("string")
+    .fillna("UNKNOWN").str.strip().str.upper()
+    .replace("", "UNKNOWN").astype(str)
+)
+celltype_names = list(obs["celltype"].cat.categories)
+print("细胞类型数量:", len(celltype_names))
+print(obs["celltype"].value_counts())
+
+tech = obs[TECH_KEY].astype("string").str.strip().str.casefold()
+sample = obs[SAMPLE_KEY].astype("string").str.strip()
+assert tech.notna().all() and sample.notna().all()
+assert tech.isin(["xenium", "cosmx"]).all(), "tech 必须为 Xenium 或 CosMx"
+
+N = len(obs)
+xy_um = np.full((N, 2), np.nan, dtype=np.float64)
+for platform, key, scale in [
+    ("xenium", XENIUM_SPATIAL_KEY, XENIUM_UM_PER_UNIT),
+    ("cosmx", COSMX_SPATIAL_KEY, COSMX_UM_PER_UNIT),
+]:
+    m = tech.to_numpy(dtype=str) == platform
+    if not m.any():
+        continue
+    assert key in adata.obsm, f"找不到 obsm[{key!r}]"
+    raw = np.asarray(adata.obsm[key])
+    assert raw.shape[0] == N and raw.shape[1] >= 2
+    xy_um[m] = raw[m, :2] * scale
+
+assert np.isfinite(xy_um).all(), "空间坐标存在 NaN 或无穷大"
+print("μm 坐标范围:", xy_um.min(axis=0), xy_um.max(axis=0))
+
+# %% 2. 空间分组：技术 + 样本 + CosMx 局部 FOV
+partition = np.full(N, "GLOBAL", dtype=object)
+cosmx_mask = tech.to_numpy(dtype=str) == "cosmx"
+if cosmx_mask.any() and not COSMX_GLOBAL:
+    assert COSMX_FOV_KEY in obs.columns, f"没有 CosMx FOV 列: {COSMX_FOV_KEY}"
+    assert obs.loc[cosmx_mask, COSMX_FOV_KEY].notna().all()
+    partition[cosmx_mask] = obs.loc[cosmx_mask, COSMX_FOV_KEY].astype(str).to_numpy()
+
+group_table = pd.DataFrame({
+    "tech": tech.astype(str).to_numpy(),
+    "sample": sample.astype(str).to_numpy(),
+    "partition": partition,
+}, index=obs.index)
+group_codes, group_levels = pd.factorize(pd.MultiIndex.from_frame(group_table), sort=False)
+obs["spatial_group"] = pd.Categorical([f"G{x:06d}" for x in group_codes])
+obs["tech_std"] = tech.astype(str).to_numpy()
+obs["sample_std"] = sample.astype(str).to_numpy()
+
+# 轻量级 AnnData：不复制大型原始表达矩阵
+adata_sp = ad.AnnData(obs=obs)
+adata_sp.obsm["spatial_um"] = xy_um
+print("空间组数量:", adata_sp.obs["spatial_group"].nunique())
+print(adata_sp.obs.groupby("spatial_group", observed=True).size().describe())
+adata.file.close()
+del adata
+
+# %% 3. Squidpy 建图：保留所有半径的邻接与距离矩阵
+# 关键修复：r{int(r)}um，避免 r80.0um / r80um 命名冲突
+for r in RADII:
+    key = f"r{int(r)}um"
+    print("建立空间图:", key)
+    if hasattr(sq.gr, "spatial_neighbors_radius"):
+        sq.gr.spatial_neighbors_radius(
+            adata_sp, radius=float(r), spatial_key="spatial_um",
+            library_key="spatial_group", key_added=key, set_diag=False,
+        )
+    else:
+        sq.gr.spatial_neighbors(
+            adata_sp, radius=float(r), coord_type="generic",
+            spatial_key="spatial_um", library_key="spatial_group",
+            key_added=key, set_diag=False,
+        )
+    A = adata_sp.obsp[f"{key}_connectivities"]
+    D = adata_sp.obsp[f"{key}_distances"]
+    assert A.shape == (N, N) and D.shape == (N, N)
+    assert not np.any(A.diagonal()), "连接矩阵对角线应为 0"
+    print("  edges:", A.nnz, "distances:", D.nnz)
+
+print(list(adata_sp.obsp.keys()))
+# 保存建好的空间网络，后续不必重复建图
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+print("图已保存:", GRAPH_FILE)
+
+# %% 4. 使用邻接网络得到各个同心环的邻居类型比例
+celltype_names = list(adata_sp.obs["celltype"].cat.categories)
+codes = adata_sp.obs["celltype"].cat.codes.to_numpy()
+assert (codes >= 0).all(), "发现未编码的细胞类型"
+C, R = len(celltype_names), len(RADII)
+onehot = sparse.csr_matrix(
+    (np.ones(N, dtype=np.float32), (np.arange(N), codes)),
+    shape=(N, C),
+)
+
+previous = np.zeros((N, C), dtype=np.float32)
+ring_counts = np.zeros((N, R), dtype=np.int32)
+X_neighborhood = np.zeros((N, R * C), dtype=np.float32)
+ring_names = []
+prev_r = 0
+
+for k, r in enumerate(RADII):
+    A = adata_sp.obsp[f"r{int(r)}um_connectivities"]
+    cumulative = (A @ onehot).toarray().astype(np.float32)
+    counts = cumulative - previous
+    assert np.all(counts >= -1e-5), "不同半径的累计邻居数不单调"
+    counts = np.maximum(counts, 0)
+    totals = counts.sum(axis=1)
+    ring_counts[:, k] = totals.astype(np.int32)
+    X_neighborhood[:, k*C:(k+1)*C] = np.divide(
+        counts, totals[:, None],
+        out=np.zeros_like(counts), where=totals[:, None] > 0,
+    )
+    ring_names.append(f"{int(prev_r)}_{int(r)}um")
+    previous = cumulative
+    prev_r = r
+
+feature_names = [f"{ct}__{ring}" for ring in ring_names for ct in celltype_names]
+df_neighborhood = pd.DataFrame(X_neighborhood, index=adata_sp.obs_names, columns=feature_names)
+adata_sp.obsm["X_niche_features"] = X_neighborhood
+adata_sp.uns["niche_feature_names"] = feature_names
+for i, ring in enumerate(ring_names):
+    adata_sp.obs[f"n_neighbors_{ring}"] = ring_counts[:, i]
+adata_sp.obs["n_neighbors_total"] = ring_counts.sum(axis=1)
+valid = adata_sp.obs["n_neighbors_total"].to_numpy() >= MIN_TOTAL_NEIGHBORS
+
+# QC：非空环的 7 类比例应加和为 1；空环为 0
+sums = X_neighborhood.reshape(N, R, C).sum(axis=2)
+assert np.allclose(sums[ring_counts > 0], 1, atol=1e-5)
+assert np.all(sums[ring_counts == 0] == 0)
+print("邻域特征矩阵:", df_neighborhood.shape)
+print("有效中心细胞:", valid.sum(), "/", N)
+print(df_neighborhood.head())
+
+# %% 5. 全细胞 Niche 聚类：不指定任何中心细胞类型
+# 所有通过 0-80 μm 总邻居数过滤的细胞都参与 KMeans。
+# 重点：标签命名为 NICHES，而不是 selected_center_niche。
+chosen = np.flatnonzero(valid)
+assert len(chosen) > K_ALL, "有效细胞数不足以执行 KMeans"
+X = X_neighborhood[chosen]
+
+rng = np.random.default_rng(RANDOM_SEED)
+train = rng.choice(len(chosen), size=min(len(chosen), TRAIN_MAX_CELLS), replace=False)
+scaler = StandardScaler().fit(X[train])
+X_scaled = scaler.transform(X).astype(np.float32)
+
+n_pcs = min(PCA_COMPONENTS, X_scaled.shape[1], len(train)-1)
+assert n_pcs >= 2
+pca = PCA(n_components=n_pcs, svd_solver="randomized", random_state=RANDOM_SEED)
+pca.fit(X_scaled[train])
+PCs = pca.transform(X_scaled)
+print("PCA 累计解释方差:", pca.explained_variance_ratio_.sum())
+del X_scaled
+
+# %% 5A. Elbow（惯性）+ Silhouette 聚类数评估
+# 在【已经拟合的邻域 PCA 空间】比较 K；不改变样本内邻居计算与四个距离环。
+# Silhouette 是抽样检查，不应单独决定最佳 K。
+from sklearn.metrics import silhouette_score
+
+eval_n = min(SILHOUETTE_MAX_CELLS, len(chosen))
+eval_pos = rng.choice(len(chosen), size=eval_n, replace=False)
+K_results = []
+for k_test in K_CANDIDATES:
+    if k_test < 1 or k_test > len(train):
+        continue
+    model_test = MiniBatchKMeans(
+        n_clusters=int(k_test), random_state=RANDOM_SEED,
+        batch_size=2048, n_init=3,
+    )
+    model_test.fit(PCs[train])
+    inertia = float(model_test.inertia_)
+    sil = np.nan
+    if 2 <= k_test < eval_n:
+        eval_labels = model_test.predict(PCs[eval_pos])
+        if 2 <= len(np.unique(eval_labels)) < eval_n:
+            sil = float(silhouette_score(PCs[eval_pos], eval_labels))
+    K_results.append({"K": int(k_test), "inertia": inertia, "silhouette": sil})
+
+K_evaluation = pd.DataFrame(K_results).sort_values("K")
+print(K_evaluation)
+K_evaluation.to_csv(OUT / "NICHES_K_elbow_silhouette.csv", index=False)
+
+plt.figure(figsize=(7, 4.5))
+plt.plot(K_evaluation["K"], K_evaluation["inertia"], "o-")
+plt.axvline(K_ALL, color="tab:red", linestyle="--", label=f"Selected K={K_ALL}")
+plt.xlabel("Number of clusters (K)")
+plt.ylabel("Inertia")
+plt.title("NICHES Elbow evaluation")
+plt.legend(); plt.tight_layout()
+plt.savefig(OUT / "NICHES_Elbow.png", dpi=300)
+plt.show()
+
+plt.figure(figsize=(7, 4.5))
+plt.plot(K_evaluation["K"], K_evaluation["silhouette"], "o-")
+plt.axvline(K_ALL, color="tab:red", linestyle="--", label=f"Selected K={K_ALL}")
+plt.xlabel("Number of clusters (K)")
+plt.ylabel("Silhouette score (sampled)")
+plt.title("NICHES Silhouette evaluation")
+plt.legend(); plt.tight_layout()
+plt.savefig(OUT / "NICHES_Silhouette.png", dpi=300)
+plt.show()
+
+# %% 5B. 选择 K_ALL 进行正式 KMeans（与旧版主分析一致）
+km = MiniBatchKMeans(
+    n_clusters=K_ALL, random_state=RANDOM_SEED,
+    batch_size=2048, n_init=10,
+)
+km.fit(PCs[train])
+labels = km.predict(PCs)
+
+# 未通过过滤的细胞保持 NaN；其余所有细胞都得到 NICHES 标签
+niches = pd.Series(pd.NA, index=adata_sp.obs_names, dtype="string")
+niches.iloc[chosen] = [f"CN_{x:02d}" for x in labels]
+adata_sp.obs["NICHES"] = pd.Categorical(niches)
+print("NICHES 聚类细胞数:", adata_sp.obs["NICHES"].notna().sum())
+print(adata_sp.obs["NICHES"].value_counts(dropna=False))
+
+# 5A. 每个 niche 周围的细胞类型组成，分别保留 4 个空间环
+profile = pd.DataFrame(X, index=adata_sp.obs_names[chosen], columns=feature_names)
+profile["NICHES"] = niches.iloc[chosen].to_numpy()
+cluster_profiles = profile.groupby("NICHES", observed=True).mean().sort_index()
+cluster_profiles.to_csv(OUT / "NICHES_neighbor_profiles_4rings.csv")
+plt.figure(figsize=(max(13, C*R*0.35), max(5, K_ALL*0.38)))
+sns.heatmap(cluster_profiles, cmap="viridis", vmin=0, vmax=1)
+plt.title("NICHES: neighbor composition by distance ring")
+plt.ylabel("NICHES"); plt.xlabel("Neighbor cell type / distance ring")
+plt.tight_layout()
+plt.savefig(OUT / "NICHES_neighbor_profiles_4rings.png", dpi=250, bbox_inches="tight")
+plt.show()
+
+# 5B. 每个 niche 里面实际有哪些中心细胞类型（不同于邻居组成）
+obs_niche = adata_sp.obs.loc[adata_sp.obs["NICHES"].notna()].copy()
+niche_cell_counts = pd.crosstab(obs_niche["NICHES"], obs_niche["celltype"])
+niche_cell_fraction = niche_cell_counts.div(niche_cell_counts.sum(axis=1), axis=0)
+niche_cell_counts.to_csv(OUT / "NICHES_center_celltype_counts.csv")
+niche_cell_fraction.to_csv(OUT / "NICHES_center_celltype_fraction.csv")
+ax = niche_cell_fraction.plot(kind="bar", stacked=True, figsize=(12, 6), colormap="tab20")
+ax.set_xlabel("NICHES"); ax.set_ylabel("Center-cell type fraction")
+ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", frameon=False)
+plt.tight_layout()
+plt.savefig(OUT / "NICHES_center_celltype_composition.png", dpi=250, bbox_inches="tight")
+plt.show()
+
+# 5C. 样本内 NICHES 丰度（以分析保留的细胞总数为分母）
+sample_niche_counts = pd.crosstab(
+    [obs_niche["tech_std"], obs_niche["sample_std"]], obs_niche["NICHES"]
+)
+sample_niche_fraction = sample_niche_counts.div(sample_niche_counts.sum(axis=1), axis=0)
+sample_niche_counts.to_csv(OUT / "NICHES_sample_counts.csv")
+sample_niche_fraction.to_csv(OUT / "NICHES_sample_fraction.csv")
+ax = sample_niche_fraction.plot(kind="bar", stacked=True, figsize=(max(12, 0.5*len(sample_niche_fraction)), 6), colormap="tab20")
+ax.set_ylabel("Fraction of included cells"); ax.set_xlabel("Technology / sample")
+ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", frameon=False)
+plt.tight_layout()
+plt.savefig(OUT / "NICHES_sample_fraction.png", dpi=250, bbox_inches="tight")
+plt.show()
+
+# 5D. 在每个独立空间组中绘制 NICHES（只绘制前 6 组，防止输出数百张图片）
+for group_name, ids in list(adata_sp.obs.groupby("spatial_group", observed=True).indices.items())[:6]:
+    ids = np.asarray(ids, dtype=int)
+    group_niches = adata_sp.obs["NICHES"].iloc[ids]
+    plot_ids = ids[group_niches.notna().to_numpy()]
+    if len(plot_ids) == 0:
+        continue
+    plt.figure(figsize=(7, 6))
+    # 使用全局 categorical codes，确保 CN_00 等在所有空间组里颜色一致
+    global_codes = adata_sp.obs["NICHES"].cat.codes.to_numpy()[plot_ids]
+    scatter = plt.scatter(xy_um[plot_ids, 0], xy_um[plot_ids, 1],
+                          c=global_codes, s=0.8, cmap="tab20",
+                          vmin=0, vmax=max(1, len(adata_sp.obs["NICHES"].cat.categories)-1),
+                          rasterized=True)
+    legend_labels = list(adata_sp.obs["NICHES"].cat.categories)
+    cb = plt.colorbar(scatter, ticks=np.arange(len(legend_labels)), fraction=0.04, pad=0.02)
+    cb.ax.set_yticklabels(legend_labels)
+    plt.gca().set_aspect("equal", adjustable="box")
+    plt.title(f"NICHES / {group_name}")
+    plt.xlabel("X (μm)"); plt.ylabel("Y (μm)")
+    plt.tight_layout()
+    plt.savefig(OUT / f"NICHES_spatial_{group_name}.png", dpi=220)
+    plt.show()
+
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+print("全细胞 NICHES 已保存到:", GRAPH_FILE)
+
+# %% 5C. Ward 层次聚类：比较各原始 NICHES 的平均邻域组成
+# 仅用于帮助判断哪些 CN 的邻域组成相似；不会自动合并标签。
+from scipy.cluster.hierarchy import linkage, dendrogram
+
+assert len(cluster_profiles) >= 2, "Ward 树至少需要 2 个实际 Niche"
+ward_features = StandardScaler().fit_transform(cluster_profiles.to_numpy())
+ward_matrix = linkage(ward_features, method="ward")
+ward_linkage_df = pd.DataFrame(
+    ward_matrix, columns=["cluster_1", "cluster_2", "height", "n_members"]
+)
+ward_linkage_df.to_csv(OUT / "NICHES_Ward_linkage.csv", index=False)
+plt.figure(figsize=(max(10, K_ALL * 0.75), 6))
+dendrogram(
+    ward_matrix, labels=cluster_profiles.index.astype(str).tolist(),
+    leaf_rotation=60, leaf_font_size=10,
+)
+plt.title("Ward clustering of mean niche composition")
+plt.xlabel("Original KMeans NICHES")
+plt.ylabel("Ward distance (standardized means)")
+plt.tight_layout()
+plt.savefig(OUT / "NICHES_Ward_dendrogram.png", dpi=300, bbox_inches="tight")
+plt.show()
+
+# %% 5D. rank_genes_groups：排序的是【空间邻域组成特征】，不是基因
+# 原始做法使用 Wilcoxon；由于 Scanpy 假定 log 输入，使用 log1p(比例)。
+# Wilcoxon 的特征排序不受该单调变换影响。
+# 注意：同一批邻域特征已被用于 KMeans 聚类，因此 P 值只是探索性描述，
+# logfoldchanges 不能当作真正的基因表达 fold-change，不用于临床显著性判断。
+rank_positions = []
+for label_id in np.unique(labels):
+    positions = np.flatnonzero(labels == label_id)
+    select_positions = rng.choice(
+        positions, size=min(len(positions), RANK_MAX_CELLS_PER_NICHE),
+        replace=False,
+    )
+    rank_positions.append(select_positions)
+rank_positions = np.concatenate(rank_positions)
+rank_names = adata_sp.obs_names[chosen[rank_positions]]
+rank_obs = pd.DataFrame(
+    {"NICHES": pd.Categorical(
+        [f"CN_{x:02d}" for x in labels[rank_positions]],
+        categories=list(adata_sp.obs["NICHES"].cat.categories),
+    )}, index=rank_names,
+)
+niche_feature_adata = ad.AnnData(
+    X=np.log1p(X[rank_positions]).astype(np.float32),
+    obs=rank_obs,
+    var=pd.DataFrame(index=pd.Index(feature_names, name="spatial_feature")),
+)
+sc.tl.rank_genes_groups(
+    niche_feature_adata, groupby="NICHES", method="wilcoxon",
+    pts=True, use_raw=False, key_added="rank_neighbor_features",
+)
+feature_ranking = sc.get.rank_genes_groups_df(
+    niche_feature_adata, group=None, key="rank_neighbor_features"
+)
+# 只保留排序分数与探索性统计；丢弃没有有效生物学解释的比例数据 logFC。
+feature_ranking = feature_ranking.drop(columns=["logfoldchanges"], errors="ignore")
+feature_ranking["mean_neighbor_fraction"] = [
+    cluster_profiles.loc[str(g), str(n)]
+    for g, n in zip(feature_ranking["group"], feature_ranking["names"])
+]
+feature_ranking.to_csv(OUT / "NICHES_ranked_neighbor_features.csv", index=False)
+feature_ranking_top10 = (
+    feature_ranking.sort_values(["group", "scores"], ascending=[True, False])
+    .groupby("group", observed=True).head(10)
+)
+feature_ranking_top10.to_csv(OUT / "NICHES_top10_neighbor_features.csv", index=False)
+print(feature_ranking_top10[["group", "names", "scores", "mean_neighbor_fraction"]].to_string(index=False))
+
+sc.pl.rank_genes_groups(
+    niche_feature_adata, key="rank_neighbor_features", n_genes=10,
+    sharey=False, show=False,
+)
+plt.gcf().savefig(OUT / "NICHES_ranked_neighbor_features.png", dpi=250, bbox_inches="tight")
+plt.close("all")
+niche_feature_adata.write_h5ad(
+    OUT / "NICHES_feature_ranking_sample.h5ad", compression="gzip"
+)
+
+# %% 5E. UMAP：仅使用邻域 PCA，而不是基因表达 UMAP 或物理空间坐标
+# 超过 UMAP_MAX_CELLS 时只抽样用于可视化；NICHES 标签仍覆盖所有通过过滤的细胞。
+umap_positions = rng.choice(
+    len(chosen), size=min(len(chosen), UMAP_MAX_CELLS), replace=False,
+)
+umap_ids = chosen[umap_positions]
+umap_obs = adata_sp.obs.iloc[umap_ids][["NICHES", "celltype", "sample_std"]].copy()
+niche_umap_adata = ad.AnnData(
+    X=np.zeros((len(umap_ids), 1), dtype=np.float32),
+    obs=umap_obs,
+    var=pd.DataFrame(index=["placeholder"]),
+)
+niche_umap_adata.obsm["X_pca"] = PCs[umap_positions].astype(np.float32)
+sc.pp.neighbors(
+    niche_umap_adata, n_neighbors=min(30, len(umap_ids)-1),
+    use_rep="X_pca", random_state=RANDOM_SEED,
+)
+umap_seed_arg = (
+    {"rng": RANDOM_SEED}
+    if "rng" in inspect.signature(sc.tl.umap).parameters
+    else {"random_state": RANDOM_SEED}
+)
+sc.tl.umap(niche_umap_adata, **umap_seed_arg)
+sc.pl.umap(
+    niche_umap_adata, color=["NICHES", "celltype"],
+    size=5, show=False, wspace=0.35,
+)
+plt.gcf().savefig(OUT / "NICHES_neighborhood_UMAP.png", dpi=250, bbox_inches="tight")
+plt.close("all")
+
+# 保存可视化坐标：未参与 UMAP 抽样的细胞是 NaN，不等于没有 niche 标签
+adata_sp.obsm["X_umap_niche"] = np.full((N, 2), np.nan, dtype=np.float32)
+adata_sp.obsm["X_umap_niche"][umap_ids] = niche_umap_adata.obsm["X_umap"]
+adata_sp.obs["NICHES_umap_included"] = False
+adata_sp.obs.iloc[umap_ids, adata_sp.obs.columns.get_loc("NICHES_umap_included")] = True
+niche_umap_adata.write_h5ad(OUT / "NICHES_UMAP_sample.h5ad", compression="gzip")
+pd.DataFrame({
+    "cell_id": niche_umap_adata.obs_names,
+    "NICHES": niche_umap_adata.obs["NICHES"].astype(str).to_numpy(),
+    "UMAP1": niche_umap_adata.obsm["X_umap"][:, 0],
+    "UMAP2": niche_umap_adata.obsm["X_umap"][:, 1],
+}).to_csv(OUT / "NICHES_UMAP_coordinates.csv", index=False)
+
+# %% 5F. 人工合并与生物学命名（可在检查上述热图/树之后单独反复运行）
+# 请在 Step 0 的 NICHES_NAME_MAP 中填写：多个 CN 对应同一名称即自动合并。
+# 没有填写的 CN 用 Unannotated_CN_XX 占位，避免无依据自动注释。
+all_cn = set(adata_sp.obs["NICHES"].cat.categories.astype(str))
+assert set(NICHES_NAME_MAP).issubset(all_cn), (
+    f"NICHES_NAME_MAP 含不存在的类别: {set(NICHES_NAME_MAP)-all_cn}"
+)
+assert all(isinstance(v, str) and v.strip() for v in NICHES_NAME_MAP.values())
+manual_names = pd.Series(pd.NA, index=adata_sp.obs_names, dtype="string")
+non_missing = adata_sp.obs["NICHES"].notna()
+manual_names.loc[non_missing] = [
+    NICHES_NAME_MAP.get(c, f"Unannotated_{c}")
+    for c in adata_sp.obs.loc[non_missing, "NICHES"].astype(str)
+]
+adata_sp.obs["NICHES_annotated"] = pd.Categorical(manual_names)
+original_to_annotated = pd.DataFrame({
+    "NICHES": list(adata_sp.obs["NICHES"].cat.categories.astype(str)),
+})
+original_to_annotated["NICHES_annotated"] = original_to_annotated["NICHES"].map(
+    lambda x: NICHES_NAME_MAP.get(x, f"Unannotated_{x}")
+)
+original_to_annotated.to_csv(OUT / "NICHES_manual_annotation_map.csv", index=False)
+adata_sp.uns["NICHES_name_map"] = dict(NICHES_NAME_MAP)
+print(original_to_annotated)
+
+# 使用原始每个细胞的空间特征对合并后的 niche 重新计算均值，
+# 而不是简单平均各 CN 均值（不同 CN 的细胞数可能差异很大）。
+annotated_profiles = profile[feature_names].groupby(
+    adata_sp.obs["NICHES_annotated"].iloc[chosen].to_numpy()
+).mean()
+annotated_profiles.index.name = "NICHES_annotated"
+annotated_profiles.to_csv(OUT / "NICHES_annotated_neighbor_profiles.csv")
+plt.figure(figsize=(max(13, C*R*0.35), max(5, len(annotated_profiles)*0.42)))
+sns.heatmap(annotated_profiles, cmap="viridis", vmin=0, vmax=1)
+plt.title("Manually annotated / merged niche composition")
+plt.xlabel("Neighbor cell type / distance ring")
+plt.tight_layout()
+plt.savefig(OUT / "NICHES_annotated_neighbor_profiles.png", dpi=250, bbox_inches="tight")
+plt.show()
+
+valid_annotated = adata_sp.obs.loc[non_missing]
+annotated_cell_fraction = pd.crosstab(
+    valid_annotated["NICHES_annotated"], valid_annotated["celltype"],
+    normalize="index",
+)
+annotated_sample_fraction = pd.crosstab(
+    [valid_annotated["tech_std"], valid_annotated["sample_std"]],
+    valid_annotated["NICHES_annotated"], normalize="index",
+)
+annotated_cell_fraction.to_csv(OUT / "NICHES_annotated_center_celltype_fraction.csv")
+annotated_sample_fraction.to_csv(OUT / "NICHES_annotated_sample_fraction.csv")
+
+# 展示人工注释之后的 UMAP，不更改原始 CN 标签。
+niche_umap_adata.obs["NICHES_annotated"] = pd.Categorical(
+    adata_sp.obs.loc[niche_umap_adata.obs_names, "NICHES_annotated"].astype(str)
+)
+sc.pl.umap(niche_umap_adata, color="NICHES_annotated", size=5, show=False)
+plt.gcf().savefig(OUT / "NICHES_annotated_UMAP.png", dpi=250, bbox_inches="tight")
+plt.close("all")
+
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+print("NICHES 原始标签与 NICHES_annotated 注释均已保存")
+
+# %% 6. Squidpy nhood_enrichment：保留 4 个半径的结果
+# 注意：nhood_enrichment 衡量细胞类型对在邻接图上的富集，不是 Niche 聚类。
+seed_arg = ({"rng": RANDOM_SEED}
+            if "rng" in inspect.signature(sq.gr.nhood_enrichment).parameters
+            else {"seed": RANDOM_SEED})
+
+for r in RADII:
+    r_int = int(r)
+    print("Nhood enrichment:", r_int, "μm")
+    enrichment = sq.gr.nhood_enrichment(
+        adata_sp, cluster_key="celltype", library_key="spatial_group",
+        connectivity_key=f"r{r_int}um_connectivities",
+        n_perms=N_PERMS, copy=True, n_jobs=1, **seed_arg,
+    )
+    Z = np.asarray(enrichment.zscore, dtype=float)
+    counts = np.asarray(enrichment.counts)
+    adata_sp.uns[f"nhood_r{r_int}um"] = {"zscore": Z, "count": counts}
+    zdf = pd.DataFrame(Z, index=celltype_names, columns=celltype_names)
+    zdf.to_csv(OUT / f"nhood_zscore_{r_int}um.csv")
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(zdf, cmap="RdBu_r", center=0)
+    plt.title(f"Cell type neighborhood enrichment ({r_int} μm)")
+    plt.tight_layout()
+    plt.savefig(OUT / f"nhood_heatmap_{r_int}um.png", dpi=250)
+    plt.show()
+
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+
+# %% 7. 自由指定 CENTER_TYPES 和 TARGET_TYPES，计算最近距离（不限 80 μm）
+# 只改第 0 步的 CENTER_TYPES / TARGET_TYPES 即可，或在此单独赋值；无需重跑 NICHES。
+# 统一用户输入，解决上次 len(center_ids)==0 的问题
+CENTER_TYPES = [str(x).strip().upper() for x in CENTER_TYPES]
+TARGET_TYPES = [str(x).strip().upper() for x in TARGET_TYPES]
+ctype = adata_sp.obs["celltype"].astype(str).str.strip().str.upper().to_numpy()
+known = set(np.unique(ctype))
+assert set(CENTER_TYPES).issubset(known), f"中心类型不存在: {set(CENTER_TYPES)-known}; 已有类型: {sorted(known)}"
+assert set(TARGET_TYPES).issubset(known), f"目标类型不存在: {set(TARGET_TYPES)-known}; 已有类型: {sorted(known)}"
+
+center_ids = np.flatnonzero(np.isin(ctype, CENTER_TYPES))
+print("中心细胞数:", len(center_ids), "|", CENTER_TYPES)
+assert len(center_ids) > 0
+
+nearest = pd.DataFrame(index=adata_sp.obs_names[center_ids])
+nearest["center_type"] = ctype[center_ids]
+nearest["sample"] = adata_sp.obs["sample_std"].to_numpy()[center_ids]
+nearest["spatial_group"] = adata_sp.obs["spatial_group"].astype(str).to_numpy()[center_ids]
+nearest["NICHES"] = adata_sp.obs["NICHES"].astype("string").to_numpy()[center_ids]
+for target in TARGET_TYPES:
+    nearest[f"nearest_{target}_um"] = np.nan
+
+for group_name, ids in adata_sp.obs.groupby("spatial_group", observed=True, sort=False).indices.items():
+    ids = np.asarray(ids, dtype=int)
+    cen = ids[np.isin(ctype[ids], CENTER_TYPES)]
+    if len(cen) == 0:
+        continue
+    for target in TARGET_TYPES:
+        tar = ids[ctype[ids] == target]
+        if len(tar) == 0:
+            continue
+        tree = cKDTree(xy_um[tar])
+        k = min(2, len(tar))
+        d, j = tree.query(xy_um[cen], k=k)
+        d = np.asarray(d).reshape(len(cen), k)
+        j = np.asarray(j).reshape(len(cen), k)
+        is_other_cell = tar[j] != cen[:, None]
+        d = np.where(is_other_cell & np.isfinite(d), d, np.inf).min(axis=1)
+        d[~np.isfinite(d)] = np.nan
+        nearest.loc[adata_sp.obs_names[cen], f"nearest_{target}_um"] = d
+
+print(nearest.head())
+print(nearest[[f"nearest_{t}_um" for t in TARGET_TYPES]].describe())
+nearest.to_csv(OUT / "center_to_nearest_targets_um.csv")
+# 同时把当前中心类型的距离结果写回 AnnData，便于下次从 H5AD 读取
+for target in TARGET_TYPES:
+    col = f"nearest_{target}_um"
+    adata_sp.obs[col] = np.nan
+    adata_sp.obs.loc[nearest.index, col] = nearest[col].to_numpy()
+adata_sp.uns["distance_center_types_last_run"] = list(CENTER_TYPES)
+for target in TARGET_TYPES:
+    col = f"nearest_{target}_um"
+    plt.figure(figsize=(6, 4))
+    sns.histplot(nearest[col].dropna(), bins=40)
+    plt.xlabel(f"Nearest {target} distance (μm)")
+    plt.ylabel("Number of center cells")
+    plt.title(f"{'+'.join(CENTER_TYPES)} → {target}")
+    plt.tight_layout()
+    plt.savefig(OUT / f"nearest_{target}_distance.png", dpi=250)
+    plt.show()
+
+# 可选：比较同一种中心细胞在不同 NICHES 中的最近目标距离
+for target in TARGET_TYPES:
+    col = f"nearest_{target}_um"
+    summary = (nearest.groupby("NICHES", observed=True)[col]
+               .agg(["count", "median", "mean"]))
+    summary.to_csv(OUT / f"nearest_{target}_by_NICHES.csv")
+
+# %% 8. 使用 r80um_distances 统计半径内所有中心-目标细胞对的距离
+# 与第 7 步最近距离不同：同一中心细胞可与许多目标细胞构成多条配对边。
+# 使用第 0 步的 DISTANCE_RADIUS、SAVE_ALL_PAIR_DISTANCES、PAIR_BATCH_SIZE。
+assert int(DISTANCE_RADIUS) in set(RADII.astype(int))
+
+D = adata_sp.obsp[f"r{int(DISTANCE_RADIUS)}um_distances"].tocsr()
+ctype = adata_sp.obs["celltype"].astype(str).str.strip().str.upper().to_numpy()
+center_ids = np.flatnonzero(np.isin(ctype, CENTER_TYPES))
+assert len(center_ids) > 0, f"找不到中心细胞: {CENTER_TYPES}"
+
+bins = np.arange(0, DISTANCE_RADIUS + 5, 5, dtype=float)
+hist_counts = {t: np.zeros(len(bins)-1, dtype=np.int64) for t in TARGET_TYPES}
+pair_totals = {t: 0 for t in TARGET_TYPES}
+export_path = OUT / f"all_center_target_pairs_within_{int(DISTANCE_RADIUS)}um.csv"
+if SAVE_ALL_PAIR_DISTANCES and export_path.exists():
+    export_path.unlink()
+
+for start in range(0, len(center_ids), PAIR_BATCH_SIZE):
+    batch = center_ids[start:start + PAIR_BATCH_SIZE]
+    part = D[batch, :].tocoo()
+    global_rows = batch[part.row]
+    valid_edges = (global_rows != part.col) & (part.data >= 0) & (part.data <= DISTANCE_RADIUS)
+    for target in TARGET_TYPES:
+        keep = valid_edges & (ctype[part.col] == target)
+        if not np.any(keep):
+            continue
+        distances = part.data[keep]
+        hist_counts[target] += np.histogram(distances, bins=bins)[0]
+        pair_totals[target] += len(distances)
+        if SAVE_ALL_PAIR_DISTANCES:
+            a = global_rows[keep]
+            b = part.col[keep]
+            chunk = pd.DataFrame({
+                "center_cell": adata_sp.obs_names[a],
+                "center_type": ctype[a],
+                "center_NICHES": adata_sp.obs["NICHES"].astype("string").to_numpy()[a],
+                "target_cell": adata_sp.obs_names[b],
+                "target_type": ctype[b],
+                "distance_um": distances,
+                "sample": adata_sp.obs["sample_std"].to_numpy()[a],
+                "spatial_group": adata_sp.obs["spatial_group"].astype(str).to_numpy()[a],
+            })
+            chunk.to_csv(export_path, mode="a", header=not export_path.exists(), index=False)
+
+hist_df = pd.DataFrame({"bin_left_um": bins[:-1], "bin_right_um": bins[1:]})
+for target in TARGET_TYPES:
+    hist_df[f"pairs_{target}"] = hist_counts[target]
+print("各目标类型配对数量:", pair_totals)
+hist_df.to_csv(OUT / f"pair_distance_hist_{int(DISTANCE_RADIUS)}um.csv", index=False)
+plt.figure(figsize=(8, 5))
+for target in TARGET_TYPES:
+    plt.step(bins[:-1], hist_counts[target], where="post", label=target)
+plt.xlabel("Center-target pair distance (μm)")
+plt.ylabel("Number of cell pairs")
+plt.title(f"Centers: {', '.join(CENTER_TYPES)}")
+plt.legend(); plt.tight_layout()
+plt.savefig(OUT / f"pair_distance_hist_{int(DISTANCE_RADIUS)}um.png", dpi=250)
+plt.show()
+
+# %% 9. 最终保存并验证（不保存原始表达矩阵）
+assert "NICHES" in adata_sp.obs.columns
+assert "NICHES_annotated" in adata_sp.obs.columns
+assert "X_umap_niche" in adata_sp.obsm
+assert "r80um_distances" in adata_sp.obsp
+assert "r80um_connectivities" in adata_sp.obsp
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+print("完整空间网络 + NICHES + nhood enrichment 已保存:", GRAPH_FILE)
+print("每个 Niche 的中心细胞组成:", OUT / "NICHES_center_celltype_fraction.csv")
+print("每个 Niche 的空间邻居组成:", OUT / "NICHES_neighbor_profiles_4rings.csv")
+print("距离分析结果:", OUT / "center_to_nearest_targets_um.csv")
+
+# %% [markdown]
+# ## 再次使用（包括聚类评价和人工命名）
+# NICHES：原始无监督聚类标签；NICHES_annotated：人工合并/命名结果。
+# NICHES_UMAP_sample.h5ad：基于邻域特征 PCA 的 UMAP（大数据抽样）。
+# NICHES_feature_ranking_sample.h5ad：空间邻域特征的描述性排序（不是基因差异表达）。
+# 重启 VS Code 后只需：
+# ```python
+# import scanpy as sc
+# adata_sp = sc.read_h5ad(GRAPH_FILE)
+# print(adata_sp.obs['NICHES'].value_counts())
+# print(list(adata_sp.obsp.keys()))
+# ```
+# 注：最近距离是在每个独立空间组内寻找目标细胞；不同 FOV 若没有配准全局坐标，不能跨 FOV 搜索。
+# NICHES 是根据细胞周围组成聚类得到，不是人工验证后的生物学命名。
