@@ -46,13 +46,13 @@ RADII = np.array([20., 40., 60., 80.])
 MIN_TOTAL_NEIGHBORS = 3
 TRAIN_MAX_CELLS = 100_000
 PCA_COMPONENTS = 25
-K_ALL = 12                 # 所有细胞一起聚类；不再限定中心类型
+K_ALL = 8                 # 所有细胞一起聚类；不再限定中心类型
 RANDOM_SEED = 42
 N_PERMS = 200
 
 # 恢复原始分析：Elbow / Ward / 邻域特征排序 / UMAP / 人工注释
 K_CANDIDATES = list(range(1, 20))   # Elbow: 1-19，包含 K_ALL=12
-SILHOUETTE_MAX_CELLS = 2000          # Silhouette 只在抽样细胞上计算（减少耗时）
+SILHOUETTE_MAX_CELLS = 1000          # Silhouette 只在抽样细胞上计算（减少耗时）
 RANK_MAX_CELLS_PER_NICHE = 2500       # Wilcoxon 描述性排序时每个 Niche 抽样上限
 UMAP_MAX_CELLS = 100000              # 仅用于可视化；所有合格细胞依然都有 NICHES 标签
 
@@ -234,6 +234,8 @@ PCs = pca.transform(X_scaled)
 print("PCA 累计解释方差:", pca.explained_variance_ratio_.sum())
 del X_scaled
 
+adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+adata_sp=sc.read(GRAPH_FILE)
 # %% 5A. Elbow（惯性）+ Silhouette 聚类数评估
 # 在【已经拟合的邻域 PCA 空间】比较 K；不改变样本内邻居计算与四个距离环。
 # Silhouette 是抽样检查，不应单独决定最佳 K。
@@ -283,19 +285,42 @@ plt.savefig(OUT / "NICHES_Silhouette.png", dpi=300)
 plt.show()
 
 # %% 5B. 选择 K_ALL 进行正式 KMeans（与旧版主分析一致）
-km = MiniBatchKMeans(
-    n_clusters=K_ALL, random_state=RANDOM_SEED,
-    batch_size=2048, n_init=10,
-)
-km.fit(PCs[train])
-labels = km.predict(PCs)
+assert len(PCs) == len(chosen), "PCs 与 chosen 长度不一致"
+assert len(train) >= K_ALL, "训练细胞数量少于 K_ALL"
 
-# 未通过过滤的细胞保持 NaN；其余所有细胞都得到 NICHES 标签
-niches = pd.Series(pd.NA, index=adata_sp.obs_names, dtype="string")
-niches.iloc[chosen] = [f"CN_{x:02d}" for x in labels]
-adata_sp.obs["NICHES"] = pd.Categorical(niches)
-print("NICHES 聚类细胞数:", adata_sp.obs["NICHES"].notna().sum())
-print(adata_sp.obs["NICHES"].value_counts(dropna=False))
+print(f"有效聚类细胞数: {len(chosen):,}", flush=True)
+print(f"KMeans 训练细胞数: {len(train):,}", flush=True)
+print(f"聚类数 K: {K_ALL}", flush=True)
+
+
+# %% 5B. 正式 KMeans 聚类（低内存优化版）
+from threadpoolctl import threadpool_limits
+assert len(PCs) == len(chosen), "PCs 与 chosen 长度不一致"
+print(f"参与聚类的细胞数: {len(chosen):,}", flush=True)
+
+km = MiniBatchKMeans(
+    n_clusters=K_ALL,
+    random_state=RANDOM_SEED,
+    batch_size=2048,
+    n_init=10
+)
+with threadpool_limits(limits=2):
+    labels = km.fit_predict(PCs)
+
+# 所有有效细胞获得 NICHES 标签；未通过过滤的细胞保持 NaN
+niche_codes = np.full(adata_sp.n_obs, -1, dtype=np.int32)
+niche_codes[chosen] = labels
+niche_names = [f"CN_{i:02d}" for i in range(K_ALL)]
+adata_sp.obs["NICHES"] = pd.Categorical.from_codes(
+    niche_codes, categories=niche_names
+)
+niches = adata_sp.obs["NICHES"]
+del niche_codes
+
+print("NICHES 聚类细胞数:", niches.notna().sum())
+print(niches.value_counts(dropna=False))
+
+
 
 # 5A. 每个 niche 周围的细胞类型组成，分别保留 4 个空间环
 profile = pd.DataFrame(X, index=adata_sp.obs_names[chosen], columns=feature_names)
@@ -338,28 +363,83 @@ plt.savefig(OUT / "NICHES_sample_fraction.png", dpi=250, bbox_inches="tight")
 plt.show()
 
 # 5D. 在每个独立空间组中绘制 NICHES（只绘制前 6 组，防止输出数百张图片）
-for group_name, ids in list(adata_sp.obs.groupby("spatial_group", observed=True).indices.items())[:6]:
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+
+xy_plot = np.asarray(adata_sp.obsm["spatial_um"])
+niche_cat = adata_sp.obs["NICHES"]
+niche_codes = niche_cat.cat.codes.to_numpy()
+niche_names = list(niche_cat.cat.categories)
+n_cn = len(niche_names)
+
+cmap = ListedColormap(plt.get_cmap("tab20").colors[:n_cn])
+norm = BoundaryNorm(np.arange(-0.5, n_cn + 0.5, 1), n_cn)
+rng_plot = np.random.default_rng(RANDOM_SEED)
+
+group_indices = adata_sp.obs.groupby(
+    "spatial_group", observed=True
+).indices
+
+# 优先绘制具有较多有效 NICHES 细胞的空间组
+sorted_groups = sorted(
+    group_indices.items(),
+    key=lambda item: np.sum(niche_codes[np.asarray(item[1])] >= 0),
+    reverse=True
+)
+
+MAX_GROUPS = 6
+MAX_PLOT_CELLS = 100000
+n_plotted = 0
+
+for group_name, ids in sorted_groups:
     ids = np.asarray(ids, dtype=int)
-    group_niches = adata_sp.obs["NICHES"].iloc[ids]
-    plot_ids = ids[group_niches.notna().to_numpy()]
-    if len(plot_ids) == 0:
+    valid = (niche_codes[ids] >= 0) & np.isfinite(xy_plot[ids]).all(axis=1)
+    plot_ids = ids[valid]
+    if len(plot_ids) < 10:
+        print(f"{group_name}: 有效细胞不足，跳过")
         continue
-    plt.figure(figsize=(7, 6))
-    # 使用全局 categorical codes，确保 CN_00 等在所有空间组里颜色一致
-    global_codes = adata_sp.obs["NICHES"].cat.codes.to_numpy()[plot_ids]
-    scatter = plt.scatter(xy_um[plot_ids, 0], xy_um[plot_ids, 1],
-                          c=global_codes, s=0.8, cmap="tab20",
-                          vmin=0, vmax=max(1, len(adata_sp.obs["NICHES"].cat.categories)-1),
-                          rasterized=True)
-    legend_labels = list(adata_sp.obs["NICHES"].cat.categories)
-    cb = plt.colorbar(scatter, ticks=np.arange(len(legend_labels)), fraction=0.04, pad=0.02)
-    cb.ax.set_yticklabels(legend_labels)
-    plt.gca().set_aspect("equal", adjustable="box")
-    plt.title(f"NICHES / {group_name}")
-    plt.xlabel("X (μm)"); plt.ylabel("Y (μm)")
-    plt.tight_layout()
-    plt.savefig(OUT / f"NICHES_spatial_{group_name}.png", dpi=220)
+
+    coords = xy_plot[plot_ids]
+    x_range = np.ptp(coords[:, 0])
+    y_range = np.ptp(coords[:, 1])
+    print(f"{group_name}: {len(plot_ids):,} cells, X跨度={x_range:.2f} μm, Y跨度={y_range:.2f} μm", flush=True)
+
+    # 检查是否存在坐标全部重合的问题
+    if x_range < 1 and y_range < 1:
+        print(f"警告：{group_name} 的空间坐标几乎没有变化，请检查原始坐标！")
+        continue
+
+    # 仅为了绘图抽样；不改变 NICHES 聚类结果
+    if len(plot_ids) > MAX_PLOT_CELLS:
+        plot_ids = rng_plot.choice(plot_ids, MAX_PLOT_CELLS, replace=False)
+
+    fig, ax = plt.subplots(figsize=(8, 7))
+    scatter = ax.scatter(
+        xy_plot[plot_ids, 0],
+        xy_plot[plot_ids, 1],
+        c=niche_codes[plot_ids],
+        s=1.5,
+        cmap=cmap,
+        norm=norm,
+        linewidths=0,
+        rasterized=True
+    )
+    cb = fig.colorbar(scatter, ax=ax, ticks=np.arange(n_cn), fraction=0.05, pad=0.03)
+    cb.ax.set_yticklabels(niche_names)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("X (μm)")
+    ax.set_ylabel("Y (μm)")
+    ax.set_title(f"NICHES / {group_name}")
+    fig.tight_layout()
+    fig.savefig(OUT / f"NICHES_spatial_{group_name}.png", dpi=250, bbox_inches="tight")
     plt.show()
+    plt.close(fig)
+
+    n_plotted += 1
+    if n_plotted >= MAX_GROUPS:
+        break
+
+print(f"成功绘制 {n_plotted} 个空间组")
 
 adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
 print("全细胞 NICHES 已保存到:", GRAPH_FILE)
@@ -548,7 +628,49 @@ plt.gcf().savefig(OUT / "NICHES_annotated_UMAP.png", dpi=250, bbox_inches="tight
 plt.close("all")
 
 adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
+adata_sp=sc.read(GRAPH_FILE)
 print("NICHES 原始标签与 NICHES_annotated 注释均已保存")
+
+NICHES_NAME_MAP = {
+    "CN_00": "Epithelial-dominant",
+    "CN_01": "Myeloid-lymphoid mixed",
+    "CN_02": "Plasma cell-enriched",
+    "CN_03": "B cell-enriched",
+    "CN_04": "Vascular-stromal",
+    "CN_05": "Epithelial-stromal mixed",
+    "CN_06": "Fibroblast-enriched",
+    "CN_07": "Epithelial-immune mixed"
+}
+# 保留原始 CN 标签
+original_niches = adata_sp.obs["NICHES"].astype("string")
+adata_sp.obs["NICHES_annotated"] = pd.Categorical(
+    original_niches.map(NICHES_NAME_MAP)
+)
+print(pd.crosstab(
+    adata_sp.obs["NICHES"],
+    adata_sp.obs["NICHES_annotated"]
+))
+
+feature_celltypes = [
+    col.split("__")[0]
+    for col in cluster_profiles.columns
+]
+neighbor_mean = (
+    cluster_profiles.T
+    .groupby(feature_celltypes)
+    .mean()
+    .T
+)
+plt.figure(figsize=(11, 5))
+sns.heatmap(
+    neighbor_mean,
+    annot=True,
+    fmt=".2f",
+    cmap="viridis",
+    vmin=0,
+    vmax=1
+)
+
 
 # %% 6. Squidpy nhood_enrichment：保留 4 个半径的结果
 # 注意：nhood_enrichment 衡量细胞类型对在邻接图上的富集，不是 Niche 聚类。
@@ -575,6 +697,18 @@ for r in RADII:
     plt.tight_layout()
     plt.savefig(OUT / f"nhood_heatmap_{r_int}um.png", dpi=250)
     plt.show()
+
+assert "NICHES" in adata_sp.obs
+assert "NICHES_annotated" in adata_sp.obs
+assert "X_niche_features" in adata_sp.obsm
+
+adata_sp.uns["NICHES_name_map"] = dict(NICHES_NAME_MAP)
+print("原始 NICHES:")
+print(adata_sp.obs["NICHES"].value_counts())
+print("人工注释 NICHES:")
+print(adata_sp.obs["NICHES_annotated"].value_counts())
+
+
 
 adata_sp.write_h5ad(GRAPH_FILE, compression="gzip")
 
