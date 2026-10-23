@@ -1,0 +1,402 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib as mpl
+import seaborn as sns
+import scanpy as sc
+from pathlib import Path
+from scipy import sparse
+import gseapy as gp
+
+def run_niche_pseudobulk_deg(
+    adata,
+    target_celltype,
+    group1,
+    group2="OTHER", 
+    celltype_col="celltype",
+    niche_col="NICHES_annotated",
+    sample_col="patient_id", # 必须是独立的生物学重复（患者ID或独立的样本Spot）
+    layer=None,              # 包含原始 UMI counts 的层，如 None 代表 adata.X，或填 'counts'
+    min_cells_per_sample=10, # 参与假混合的最低细胞数，低于此数量的样本将被丢弃
+    output_dir="Niche_DEG_Results"
+):
+    """
+    计算特定细胞类型在不同 Niche 中的差异表达基因 (Pseudobulk DEG)。
+    支持 Niche1 vs Niche2，或 Niche1 vs 其他所有 Niche (OTHER)。
+    """
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    
+    # 1. 过滤目标细胞类型
+    cell_mask = (adata.obs[celltype_col] == target_celltype)
+    if cell_mask.sum() == 0:
+        raise ValueError(f"在 {celltype_col} 列中找不到细胞类型: {target_celltype}")
+        
+    adata_sub = adata[cell_mask].copy()
+    
+    # 2. 定义比较的分组 (DE_group)
+    if group2.upper() == "OTHER":
+        # Niche1 vs All Other Niches
+        adata_sub.obs['DE_group'] = np.where(
+            adata_sub.obs[niche_col] == group1, 
+            group1, 
+            "OTHER_NICHES"
+        )
+        actual_group2 = "OTHER_NICHES"
+    else:
+        # Niche1 vs Niche2
+        niche_mask = adata_sub.obs[niche_col].isin([group1, group2])
+        adata_sub = adata_sub[niche_mask].copy()
+        adata_sub.obs['DE_group'] = adata_sub.obs[niche_col].astype(str)
+        actual_group2 = group2
+        
+    print(f"📊 开始分析: {target_celltype} in [{group1}] vs [{actual_group2}]")
+    
+    # 3. 构建 Pseudobulk (假混合) 矩阵
+    pb_counts, pb_meta = [], []
+    
+    for (sample, grp), df_idx in adata_sub.obs.groupby([sample_col, 'DE_group']):
+        if len(df_idx) < min_cells_per_sample:
+            continue
+            
+        cells_adata = adata_sub[df_idx.index]
+        counts = cells_adata.X if layer is None else cells_adata.layers[layer]
+        
+        # 将细胞的 Counts 相加合并为一个 "伪样本"
+        if sparse.issparse(counts):
+            summed = np.asarray(counts.sum(axis=0)).ravel()
+        else:
+            summed = np.asarray(counts).sum(axis=0)
+            
+        pb_counts.append(summed)
+        pb_meta.append({
+            'pseudo_sample': f"{sample}_{grp}",
+            sample_col: sample,
+            'DE_group': grp,
+            'n_cells': len(df_idx)
+        })
+        
+    if not pb_counts:
+        raise ValueError("过滤后没有剩余的 Pseudobulk 样本，请尝试调低 min_cells_per_sample。")
+        
+    pb_meta = pd.DataFrame(pb_meta).set_index('pseudo_sample')
+    pb_matrix = np.vstack(pb_counts)
+    
+    print(f"✅ Pseudobulk 构建完成: 生成了 {len(pb_meta)} 个伪样本 (包含 {pb_matrix.shape[1]} 个基因)")
+    print(pb_meta['DE_group'].value_counts())
+    
+    # 4. 执行差异分析 (使用 Scanpy 伪混合 Wilcoxon, 模拟大样本量的鲁棒检验)
+    # 将汇总的原始 counts 转化为新的 AnnData
+    pb_adata = sc.AnnData(X=pb_matrix, obs=pb_meta, var=adata.var.copy())
+    
+    # 过滤极低表达基因
+    sc.pp.filter_genes(pb_adata, min_cells=3)
+    
+    # 归一化与对数转换 (base=2 以便直接输出 Log2FC)
+    sc.pp.normalize_total(pb_adata, target_sum=1e6)
+    sc.pp.log1p(pb_adata, base=2)
+    
+    # 运行 DEG
+    sc.tl.rank_genes_groups(
+        pb_adata, 
+        groupby='DE_group', 
+        groups=[group1], 
+        reference=actual_group2,
+        method='wilcoxon',
+        use_raw=False
+    )
+    
+    # 5. 提取结果并保存
+    result_df = sc.get.rank_genes_groups_df(pb_adata, group=group1)
+    # 重命名列以符合常规发表标准
+    result_df = result_df.rename(columns={
+        'names': 'Gene', 
+        'logfoldchanges': 'Log2FC', 
+        'pvals': 'P_value', 
+        'pvals_adj': 'FDR'
+    })
+    
+    # 计算均值表达量用于参考
+    mean_g1 = pb_adata[pb_adata.obs['DE_group'] == group1].X.mean(axis=0)
+    mean_g2 = pb_adata[pb_adata.obs['DE_group'] == actual_group2].X.mean(axis=0)
+    
+    mean_df = pd.DataFrame({
+        'Gene': pb_adata.var_names,
+        f'MeanExpr_{group1}': np.asarray(mean_g1).ravel(),
+        f'MeanExpr_{actual_group2}': np.asarray(mean_g2).ravel()
+    })
+    
+    result_df = result_df.merge(mean_df, on='Gene', how='left')
+    
+    csv_name = out_path / f"DEG_{target_celltype}_{group1}_vs_{actual_group2}.csv"
+    result_df.to_csv(csv_name, index=False)
+    print(f"✅ DEG 结果已保存至: {csv_name}")
+    
+    return result_df, actual_group2
+
+
+def plot_cns_volcano(
+    deg_df, 
+    target_celltype, 
+    group1, 
+    group2, 
+    lfc_thresh=0.2,      # Log2FC 阈值
+    fdr_thresh=0.05,     # FDR 阈值
+    top_n_labels=15,     # 上下调分别标注的数量
+    output_dir="Niche_DEG_Results"
+):
+    """
+    CNS 级别火山图：分别提取上下调中 Log2FC 最大/最小的 Top 基因进行标注。
+    """
+    mpl.rcParams['pdf.fonttype'] = 42
+    mpl.rcParams['font.sans-serif'] = ['Arial', 'Helvetica', 'DejaVu Sans']
+    mpl.rcParams['axes.facecolor'] = 'white'
+    mpl.rcParams['figure.facecolor'] = 'white'
+    mpl.rcParams['axes.linewidth'] = 1.5
+    
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    
+    df = deg_df.copy()
+    df['FDR'] = df['FDR'].replace(0, df['FDR'][df['FDR'] > 0].min() * 0.1)
+    df['-log10(FDR)'] = -np.log10(df['FDR'])
+    
+    # 标记显著性
+    df['Significance'] = 'Not Sig'
+    up_label = f'Up in {group1}'
+    down_label = f'Up in {group2}'
+    
+    df.loc[(df['Log2FC'] > lfc_thresh) & (df['FDR'] < fdr_thresh), 'Significance'] = up_label
+    df.loc[(df['Log2FC'] < -lfc_thresh) & (df['FDR'] < fdr_thresh), 'Significance'] = down_label
+    
+    up_count = (df['Significance'] == up_label).sum()
+    down_count = (df['Significance'] == down_label).sum()
+    print(f"📊 统计结果:")
+    print(f"   - 显著上调 ({up_label}): {up_count} 个基因")
+    print(f"   - 显著下调 ({down_label}): {down_count} 个基因")
+    
+    # Morandi 配色
+    color_map = {
+        'Not Sig': '#D3D3D3',           
+        up_label: '#B88A8D',   # 莫兰迪红（上调）
+        down_label: '#8C9A9E'  # 莫兰迪蓝（下调）
+    }
+    
+    fig, ax = plt.subplots(figsize=(7, 6.5))
+    
+    # 绘制散点
+    for status, color in color_map.items():
+        sub_df = df[df['Significance'] == status]
+        ax.scatter(
+            sub_df['Log2FC'], 
+            sub_df['-log10(FDR)'], 
+            c=color, 
+            label=f"{status} ({len(sub_df)})",
+            alpha=0.85, 
+            edgecolors='white', 
+            linewidths=0.3, 
+            s=45 if status != 'Not Sig' else 25
+        )
+        
+    # 阈值辅助线
+    ax.axvline(x=lfc_thresh, color='black', linestyle='--', linewidth=0.8, alpha=0.4)
+    ax.axvline(x=-lfc_thresh, color='black', linestyle='--', linewidth=0.8, alpha=0.4)
+    ax.axhline(y=-np.log10(fdr_thresh), color='black', linestyle='--', linewidth=0.8, alpha=0.4)
+    
+    # =========================================================================
+    # 核心修改：上下调分别按 Log2FC 挑选 Top 15 基因
+    # =========================================================================
+    texts = []
+    
+    # 1. 挑选上调中 Log2FC 最高的前 top_n_labels 个基因
+    up_sig_df = df[df['Significance'] == up_label]
+    if len(up_sig_df) > 0:
+        top_up = up_sig_df.sort_values(by='Log2FC', ascending=False).head(top_n_labels)
+        for _, row in top_up.iterrows():
+            texts.append(ax.text(
+                row['Log2FC'], row['-log10(FDR)'], row['Gene'],
+                fontsize=9, fontweight='bold', style='italic', color='#722F37' # 深红
+            ))
+            
+    # 2. 挑选下调中 Log2FC 最低（负得最多）的前 top_n_labels 个基因
+    down_sig_df = df[df['Significance'] == down_label]
+    if len(down_sig_df) > 0:
+        top_down = down_sig_df.sort_values(by='Log2FC', ascending=True).head(top_n_labels)
+        for _, row in top_down.iterrows():
+            texts.append(ax.text(
+                row['Log2FC'], row['-log10(FDR)'], row['Gene'],
+                fontsize=9, fontweight='bold', style='italic', color='#2F4F4F' # 深蓝灰
+            ))
+            
+    # 使用 adjustText 智能排版，防止上下两端的标签重叠
+    if texts:
+        try:
+            from adjustText import adjust_text
+            adjust_text(
+                texts, 
+                ax=ax,
+                arrowprops=dict(arrowstyle="-", color='gray', lw=0.5, alpha=0.7),
+                expand_points=(1.4, 1.4),
+                force_text=(0.8, 0.8)
+            )
+        except ImportError:
+            print("💡 提示: 未检测到 adjustText 库，已使用标准文本标注。")
+            
+    # 坐标轴与排版美化
+    ax.set_xlabel(f"Log2 Fold Change\n(Positive = Enriched in {group1})", fontsize=12, fontweight='bold')
+    ax.set_ylabel("-log10(FDR)", fontsize=12, fontweight='bold')
+    ax.set_title(f"{target_celltype} States:\n{group1} vs {group2}", fontsize=14, fontweight='bold')
+    
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.legend(frameon=False, loc='upper right', fontsize=9)
+    
+    fig.tight_layout()
+    save_file = out_path / f"Volcano_{target_celltype}_{group1}_vs_{group2}_top{top_n_labels}.pdf"
+    fig.savefig(save_file, bbox_inches='tight')
+    plt.show()
+    
+    print(f"✅ 双向 Top 标注火山图已成功保存至: {save_file}")
+
+def run_niche_enrichment(
+    deg_result_df,
+    group1="CN_06",
+    lfc_thresh=0.2,
+    fdr_thresh=0.05,
+    organism="Human", # 或 "Mouse"
+    gene_sets=["GO_Biological_Process_2023", "KEGG_2021_Human"],
+    output_dir="Niche_Enrichment_Results"
+):
+    """
+    提取特定 Niche 的显著上调基因，并使用 GSEApy 进行 Enrichr 通路富集分析。
+    """
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    
+    # 1. 过滤出在 group1 中显著上调的基因
+    df = deg_result_df.copy()
+    up_genes = df.loc[
+        (df['Log2FC'] > lfc_thresh) & (df['FDR'] < fdr_thresh), 
+        'Gene'
+    ].dropna().unique().tolist()
+    
+    print(f"🧬 提取到 {len(up_genes)} 个在 {group1} 中显著上调的基因用于富集分析。")
+    if len(up_genes) < 5:
+        print("⚠️ 警告: 上调基因数量较少，富集分析可能无法返回显著通路。建议适当调低 lfc_thresh。")
+        return None
+        
+    # 2. 运行 Enrichr 富集分析
+    enr_results = {}
+    for gset in gene_sets:
+        print(f"⏳ 正在查询数据库: {gset} ...")
+        enr = gp.enrichr(
+            gene_list=up_genes,
+            gene_sets=gset,
+            organism=organism,
+            outdir=None, # 不自动生成杂乱的文件夹
+            no_plot=True
+        )
+        if enr.results is not None and not enr.results.empty:
+            res_df = enr.results
+            # 过滤并按 Adjusted P-value 排序
+            res_df = res_df.sort_values(by="Adjusted P-value", ascending=True)
+            enr_results[gset] = res_df
+            
+            # 保存为 CSV
+            csv_file = out_path / f"Enrichment_{group1}_{gset}.csv"
+            res_df.to_csv(csv_file, index=False)
+            print(f"✅ 结果已保存至: {csv_file}")
+            
+    return enr_results
+
+
+def plot_cns_enrichment_dotplot(
+    enr_df, 
+    title="Pathway Enrichment", 
+    top_n=10, 
+    output_path="pathway_dotplot.pdf"
+):
+    """
+    渲染 CNS 级别的通路富集气泡图 (DotPlot)。
+    """
+    mpl.rcParams['pdf.fonttype'] = 42
+    mpl.rcParams['font.sans-serif'] = ['Arial', 'Helvetica', 'DejaVu Sans']
+    mpl.rcParams['axes.facecolor'] = 'white'
+    mpl.rcParams['figure.facecolor'] = 'white'
+    mpl.rcParams['axes.linewidth'] = 1.2
+    
+    # 取前 top_n 个通路
+    df = enr_df.head(top_n).copy()
+    # 计算 -log10(Adjusted P-value) 用于气泡颜色
+    df['-log10(FDR)'] = -np.log10(df['Adjusted P-value'].replace(0, 1e-20))
+    
+    # 解析 Overlap 比例（例如 "3/50" -> 3/50 = 0.06）
+    if 'Overlap' in df.columns:
+        df['Gene_Ratio'] = df['Overlap'].apply(lambda x: int(x.split('/')[0]) / int(x.split('/')[1]))
+    else:
+        df['Gene_Ratio'] = 0.1 
+        
+    # 按照显著性反向排序，使最显著的通路显示在图的最上方
+    df = df.sort_values(by='Adjusted P-value', ascending=False)
+    
+    fig, ax = plt.subplots(figsize=(7, max(4, top_n * 0.35)))
+    
+    scatter = ax.scatter(
+        x=df['Gene_Ratio'],
+        y=df['Term'],
+        s=df['-log10(FDR)'] * 25, # 气泡大小代表显著性
+        c=df['-log10(FDR)'],      # 颜色代表显著性深度
+        cmap='Reds',
+        alpha=0.85,
+        edgecolors='black',
+        linewidths=0.5
+    )
+    
+    # 添加颜色条
+    cbar = fig.colorbar(scatter, ax=ax, shrink=0.8, pad=0.03)
+    cbar.set_label("-log10(Adjusted P-value)", fontsize=10, fontweight='bold')
+    
+    ax.set_xlabel("Gene Ratio (Overlap)", fontsize=11, fontweight='bold')
+    ax.set_ylabel("", fontsize=11)
+    ax.set_title(title, fontsize=13, fontweight='bold', pad=12)
+    
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches='tight')
+    plt.show()
+    print(f"✅ 富集气泡图已保存至: {output_path}")
+
+    
+# 1. 计算 DEG    
+deg_results_all, actual_group2_all = run_niche_pseudobulk_deg(
+    adata=adata,                  # 确保 adata_sp.X 或 layer 里是原始 Counts
+    target_celltype="Fibro",         # 你想分析的细胞类型
+    group1="CN_06",                  # 目标 Niche
+    group2="OTHER",                  # 自动将其余所有 Niche 合并对比
+    celltype_col="leiden2_l1",
+    niche_col="NICHES",              # 或 "NICHES_annotated"
+    sample_col="orig.ident",         # 如果每个 spot 是独立的，可以用 "sample_uid"
+    layer='counts'                      # 若原始 counts 存在 .X 中填 None
+)
+
+# 2. 画火山图
+plot_cns_volcano(
+    deg_df=deg_results_all, 
+    target_celltype="Fibro", 
+    group1="CN_06", fdr_thresh=0.05,
+    group2=actual_group2_all, 
+    lfc_thresh=0.5,                  # Xenium 靶向 panel 表达差异较小，LFC 阈值可以设低一些
+    top_n_labels=30,output_dir="Niche_DEG_Results"
+)
+
+enrichment_results = run_niche_enrichment(
+    deg_result_df=deg_results_all, # 刚才跑出来的 DEG 表
+    group1="CN_06",
+    lfc_thresh=0.2,
+    fdr_thresh=0.05,
+    organism="human",             # 确认物种
+    gene_sets=["GO_Biological_Process_2023", "KEGG_2021_Human"],
+    output_dir="Niche_Enrichment_Results"
+)
