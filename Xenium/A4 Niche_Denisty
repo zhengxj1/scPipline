@@ -297,3 +297,484 @@ for niche, ax in zip(niches, axes.flat):
 fig.suptitle(f'Estimated Niche territory fractions by group ({plot_unit_label}-level)', y=1.01)
 fig.tight_layout(); fig.savefig(OUT2 / 'niche_area_fraction_by_group.pdf', bbox_inches='tight'); plt.show(); plt.close(fig)
 print('所有结果已保存到:', OUT2)
+
+
+
+
+
+
+
+
+OUT2 = Path('TMA_area_from_spatial/spot_density_niche_area')
+OUT2.mkdir(parents=True, exist_ok=True)
+SAMPLE_KEY = 'orig.ident'
+TECH_KEY = 'tech'
+CELLTYPE_KEY = 'celltype' if 'celltype' in adata.obs else 'leiden2_l1'
+NICHE_KEY = 'NICHES'
+GROUP_KEY = 'class'         # 必须已从临床 CSV 添加至 adata.obs
+PATIENT_KEY = 'orig.ident' if 'patient_id' in adata.obs else None
+# 全部 CELLTYPE_KEY 类型自动进入计算，不再限定 TARGET_TYPE
+BIN_UM = 10.0              # 与此前面积函数保持一致
+EDGE_UM = 60.0             # 与此前 selected_edge_um 保持一致
+MIN_REPLICATES = 3
+MIN_SPOT_CELLS = 50
+MIN_NICHE_CELLS_PER_SPOT = 10  # 少于10个中心细胞，不统计该CN内细胞密度
+MIN_NICHE_AREA_MM2 = 0.0005   # 小于该CN估计面积不计算CN内部密度
+COUNT_ONLY_INSIDE_MESH = True # 分子只统计估计组织范围内的细胞，避免面积与计数范围不一致
+MAX_SENSITIVITY = None      # 可设为 0.3 自动排除面积敏感样本；默认只报告不排除
+
+for key in [SAMPLE_KEY, TECH_KEY, CELLTYPE_KEY, NICHE_KEY, GROUP_KEY]:
+    if key not in adata.obs:
+        raise KeyError(f'adata.obs 缺少 {key}，请先把临床信息/NICHES 合并入 adata')
+if 'spatial_um' not in adata.obsm:
+    raise KeyError('缺少 adata.obsm["spatial_um"]')
+if 'area_df' not in globals() or '_cell_support_geometry' not in globals():
+    raise NameError('请先执行你现有的面积函数，并产生 area_df')
+if not adata.obs_names.is_unique:
+    raise ValueError('adata.obs_names 不唯一')
+
+# 仅分析 Xenium，坐标必须以微米为单位
+tech = adata.obs[TECH_KEY].astype('string').str.strip().str.casefold()
+spot = adata.obs[SAMPLE_KEY].astype('string').str.strip()
+use = tech.eq('xenium').fillna(False) & spot.notna() & spot.ne('').fillna(False)
+ids = np.flatnonzero(use.to_numpy())
+if not len(ids):
+    raise ValueError('没有符合条件的 Xenium 细胞')
+xy = np.asarray(adata.obsm['spatial_um'])[ids, :2]
+if not np.isfinite(xy).all():
+    raise ValueError('Xenium spatial_um 存在非有限坐标')
+
+obs = adata.obs.iloc[ids]
+cell = pd.DataFrame(index=obs.index)
+cell['spot_id'] = obs[SAMPLE_KEY].astype('string').str.strip().to_numpy()
+cell['celltype'] = obs[CELLTYPE_KEY].astype('string').str.strip().str.upper().to_numpy()
+cell['niche'] = obs[NICHE_KEY].astype('string').str.strip().to_numpy()
+cell['group'] = obs[GROUP_KEY].astype('string').str.strip().replace('', pd.NA).to_numpy()
+if PATIENT_KEY is None:
+    cell['patient_id'] = cell['spot_id'].to_numpy()
+    print('注意：未找到患者编号，暂按每个 spot 是独立患者处理；如有重复 spot，P 值不可视为患者级推断。')
+else:
+    cell['patient_id'] = obs[PATIENT_KEY].astype('string').str.strip().replace('', pd.NA).to_numpy()
+    if cell['patient_id'].isna().any():
+        raise ValueError('部分 Xenium 细胞缺少 patient_id，先修复临床信息匹配')
+
+niches = [f'CN_{i:02d}' for i in range(8)]
+celltypes = sorted(cell['celltype'].dropna().unique().tolist())
+if not celltypes:
+    raise ValueError('没有有效的细胞类型注释')
+
+# spot_id 必须唯一对应 patient_id、group；若有缺失 group，仍可做密度但跳过组间检验
+check = cell.groupby('spot_id', observed=True)[['patient_id', 'group']].nunique(dropna=True)
+if (check > 1).any().any():
+    raise ValueError('同一个 orig.ident 对应多个患者或多个临床组，检查匹配键')
+spot_meta = cell[['spot_id', 'patient_id', 'group']].drop_duplicates('spot_id')
+
+area_table = area_df.copy()
+area_table['sample_uid'] = area_table['sample_uid'].astype('string').str.strip()
+if area_table['sample_uid'].duplicated().any():
+    raise ValueError('area_df 中 sample_uid 重复')
+keep_area = area_table['status'].eq('ok') & area_table['estimated_tma_area_mm2'].gt(0)
+if MAX_SENSITIVITY is not None:
+    keep_area &= area_table['area_sensitivity_fraction'].le(MAX_SENSITIVITY)
+area_lut = area_table.loc[keep_area].set_index('sample_uid')['estimated_tma_area_mm2']
+spot_meta['tma_area_mm2'] = spot_meta['spot_id'].map(area_lut).astype(float)
+spot_meta['n_cells'] = spot_meta['spot_id'].map(cell['spot_id'].value_counts()).astype(int)
+spot_meta['QC_pass'] = spot_meta['tma_area_mm2'].gt(0) & spot_meta['n_cells'].ge(MIN_SPOT_CELLS)
+spot_meta = spot_meta.merge(area_table[['sample_uid', 'area_sensitivity_fraction', 'status']],
+                            how='left', left_on='spot_id', right_on='sample_uid').drop(columns='sample_uid')
+spot_meta.to_csv(OUT2 / 'spot_area_and_QC.csv', index=False)
+selected_spots = set(spot_meta.loc[spot_meta.QC_pass, 'spot_id'])
+if not selected_spots:
+    raise ValueError('无可用 TMA；检查 area_df.status、面积、样本 ID')
+cell = cell.loc[cell['spot_id'].isin(selected_spots)].copy()
+xy = xy[np.isin(obs[SAMPLE_KEY].astype('string').str.strip().to_numpy(), list(selected_spots))]
+spot_meta = spot_meta.loc[spot_meta.QC_pass, ['spot_id', 'patient_id', 'group', 'tma_area_mm2']].copy()
+meta_lookup = spot_meta.set_index('spot_id')
+print('通过 QC 的 spot:', len(selected_spots), '| 细胞类型:', celltypes)
+
+# %% 3. 所有细胞类型的整体密度将在 Step 4 完成掩膜 QC 后计算
+
+# %% 4. 在同一 Delaunay 面积网格上估算 CN territory 面积；计算所有细胞类型在每个 CN 内的密度
+# 采用每个三角形面积按三个顶点平均分摊的近似，Unassigned 单独保留
+area_rows, nc_rows, usable_cell_parts, support_qc = [], [], [], []
+for spot_id, positions in cell.groupby('spot_id', sort=False).indices.items():
+    sub = cell.iloc[positions]
+    raw = xy[positions]
+    points, triangles, areas_um2, max_edge2 = _cell_support_geometry(raw, BIN_UM)
+    chosen = (max_edge2 <= EDGE_UM**2) & (areas_um2 > 0)
+    calculated_area = areas_um2[chosen].sum() / 1e6
+    registered_area = float(meta_lookup.loc[spot_id, 'tma_area_mm2'])
+    if not np.isclose(calculated_area, registered_area, rtol=0.001, atol=1e-7):
+        raise ValueError(f'{spot_id}: 新网格面积 {calculated_area:.6f} 与 area_df {registered_area:.6f} 不一致；检查 BIN_UM/EDGE_UM')
+    if COUNT_ONLY_INSIDE_MESH:
+        mesh = Triangulation(points[:, 0], points[:, 1], triangles=triangles, mask=~chosen)
+        inside = np.asarray(mesh.get_trifinder()(raw[:, 0], raw[:, 1])) >= 0
+    else:
+        inside = np.ones(len(raw), dtype=bool)
+    support_qc.append({'spot_id': spot_id, 'n_all_cells': len(raw),
+                       'n_cells_in_area': int(inside.sum()),
+                       'fraction_cells_in_area': float(inside.mean())})
+    sub_used, raw_used = sub.iloc[np.flatnonzero(inside)], raw[inside]
+    if len(sub_used) == 0:
+        raise ValueError(f'{spot_id}: 估计面积内没有任何细胞，检查空间几何')
+    usable_cell_parts.append(sub_used)
+    nearest = cKDTree(raw_used).query(points, k=1)[1]
+    vertex_niche = pd.Categorical(sub_used['niche'], categories=niches).codes[nearest]
+    chosen_tri = triangles[chosen]
+    tri_vertex_niches = vertex_niche[chosen_tri].ravel()
+    tri_vertex_niches = np.where(tri_vertex_niches >= 0, tri_vertex_niches, len(niches))
+    area_weights = np.repeat(areas_um2[chosen] / 3, 3)
+    territories = np.bincount(tri_vertex_niches, weights=area_weights,
+                              minlength=len(niches)+1) / 1e6
+    assert np.isclose(territories.sum(), registered_area, rtol=1e-4)
+    niche_counts = pd.crosstab(sub_used['niche'], sub_used['celltype']).reindex(
+        index=niches, columns=celltypes, fill_value=0)
+    info = meta_lookup.loc[spot_id]
+    for ni, niche in enumerate(niches + ['Unassigned']):
+        territory = float(territories[ni])
+        area_rows.append({'spot_id': spot_id, 'patient_id': info.patient_id,
+                          'group': info.group, 'niche': niche,
+                          'niche_area_est_mm2': territory, 'tma_area_mm2': registered_area,
+                          'area_fraction_percent': 100 * territory / registered_area,
+                          'n_niche_cells': int(niche_counts.loc[niche].sum()) if niche in niches else int(sub_used['niche'].isna().sum())})
+        if niche == 'Unassigned':
+            continue
+        for ct in celltypes:
+            n = int(niche_counts.loc[niche, ct])
+            niche_qc_pass = bool(niche_counts.loc[niche].sum() >= MIN_NICHE_CELLS_PER_SPOT
+                                 and territory >= MIN_NICHE_AREA_MM2)
+            nc_rows.append({'spot_id': spot_id, 'patient_id': info.patient_id,
+                            'group': info.group, 'niche': niche, 'celltype': ct,
+                            'n_cells': n, 'n_niche_cells': int(niche_counts.loc[niche].sum()),
+                            'niche_qc_pass': niche_qc_pass,
+                            'niche_area_est_mm2': territory, 'tma_area_mm2': registered_area,
+                            'density_within_niche_cells_mm2': n / territory if niche_qc_pass else np.nan,
+                            'density_per_TMA_mm2': n / registered_area})
+    print(f'已计算 Niche 面积: {spot_id}', flush=True)
+
+pd.DataFrame(support_qc).to_csv(OUT2 / 'spot_cell_support_QC.csv', index=False)
+usable_cell = pd.concat(usable_cell_parts)
+spot_ct_count = pd.crosstab(usable_cell['spot_id'], usable_cell['celltype']).reindex(
+    index=sorted(selected_spots), columns=celltypes, fill_value=0)
+overall_long = spot_ct_count.stack().rename('n_cells').reset_index()
+overall_long.columns = ['spot_id', 'celltype', 'n_cells']
+overall_long = overall_long.merge(spot_meta, on='spot_id', validate='many_to_one')
+overall_long['density_cells_mm2'] = overall_long['n_cells'] / overall_long['tma_area_mm2']
+overall_long.to_csv(OUT2 / 'spot_overall_celltype_density.csv', index=False)
+
+spot_area = pd.DataFrame(area_rows)
+spot_niche_ct = pd.DataFrame(nc_rows)
+spot_area.to_csv(OUT2 / 'spot_niche_area_fractions.csv', index=False)
+spot_niche_ct.to_csv(OUT2 / 'spot_niche_celltype_densities.csv', index=False)
+
+# 同一患者有多个 spot 时，统计检验使用患者级汇总，但始终保留 spot 级原始结果。
+patient_overall = overall_long.groupby(['patient_id', 'group', 'celltype'], dropna=False, observed=True)[
+    ['n_cells', 'tma_area_mm2']].sum().reset_index()
+patient_overall['density_cells_mm2'] = patient_overall.n_cells / patient_overall.tma_area_mm2
+patient_area = spot_area.groupby(['patient_id', 'group', 'niche'], dropna=False, observed=True)[
+    ['niche_area_est_mm2', 'tma_area_mm2', 'n_niche_cells']].sum().reset_index()
+patient_area['area_fraction_percent'] = 100 * patient_area.niche_area_est_mm2 / patient_area.tma_area_mm2
+patient_niche_ct = spot_niche_ct.loc[spot_niche_ct.niche_qc_pass].groupby(['patient_id', 'group', 'niche', 'celltype'], dropna=False, observed=True)[
+    ['n_cells', 'niche_area_est_mm2', 'tma_area_mm2']].sum().reset_index()
+patient_niche_ct['density_within_niche_cells_mm2'] = np.where(
+    patient_niche_ct.niche_area_est_mm2 > 0,
+    patient_niche_ct.n_cells / patient_niche_ct.niche_area_est_mm2, np.nan)
+patient_niche_ct['density_per_TMA_mm2'] = patient_niche_ct.n_cells / patient_niche_ct.tma_area_mm2
+patient_overall.to_csv(OUT2 / 'patient_overall_celltype_density.csv', index=False)
+patient_area.to_csv(OUT2 / 'patient_niche_area_fractions.csv', index=False)
+patient_niche_ct.to_csv(OUT2 / 'patient_niche_celltype_densities.csv', index=False)
+
+patient_n_spots = spot_meta.groupby('patient_id')['spot_id'].nunique()
+repeats = (patient_n_spots > 1).any()
+if spot_meta.groupby('patient_id')['group'].nunique(dropna=True).gt(1).any():
+    raise ValueError('同一患者有不同分组：请按配对/重复测量设计分析，不能用独立样本 Mann–Whitney')
+UNIT = 'patient_id' if repeats else 'spot_id'
+print('统计单位:', '患者（因为存在重复 spot）' if repeats else 'spot（若同患者有重复但没有 patient_id，请先补齐）')
+
+# %% 5. 全部细胞类型循环：Kruskal-Wallis (>=3组) / MWU (2组) + 组间两两MWU + FDR
+# 三类独立检验家族：整体细胞类型密度、CN内部细胞类型密度、CN面积比例。
+# 每个家族内统一BH校正（涵盖该家族全部细胞类型、CN和两两组别比较）。
+# 若某患者有多个spot，使用已汇总的患者数据作为独立统计单位。
+GROUP_ORDER = None         # 例如 ["AC", "NEC", "Stemness"]；None自动识别
+ALPHA = 0.05
+SHOW_NS = False
+MAX_BRACKETS = 6
+PLOT_ALL_CELLTYPES = True
+
+stats_overall = patient_overall if repeats else overall_long
+stats_niche = patient_niche_ct if repeats else spot_niche_ct.loc[spot_niche_ct.niche_qc_pass].copy()
+stats_area = patient_area if repeats else spot_area
+all_groups = sorted(set(stats_area['group'].dropna().astype(str)))
+if GROUP_ORDER is None:
+    group_order = all_groups
+else:
+    group_order = [str(x) for x in GROUP_ORDER]
+    if set(group_order) != set(all_groups) or len(group_order) != len(set(group_order)):
+        raise ValueError(f'GROUP_ORDER与实际组别不匹配: {all_groups}')
+if len(group_order) < 2:
+    print('提示：有效临床组少于2，统计结果将为空；密度和面积CSV仍有效。')
+
+
+def fdr_correct(df):
+    """用户给定的p_raw/p_adj命名；在当前分析家族的全部检验之间统一BH。"""
+    df = df.copy()
+    df['p_adj'] = np.nan
+    if len(df):
+        mask = df['p_raw'].notna()
+        if mask.any():
+            df.loc[mask, 'p_adj'] = multipletests(df.loc[mask, 'p_raw'], method='fdr_bh')[1]
+    return df
+
+
+def p_to_star(p):
+    if pd.isna(p): return 'ns'
+    if p < 0.001: return '***'
+    if p < 0.01: return '**'
+    if p < 0.05: return '*'
+    return 'ns'
+
+
+def run_group_tests(df, feature_cols, value_col, analysis_name, min_n=MIN_REPLICATES):
+    """每一 feature组合: KW/MWU全局+每组两两MWU；BH分别跨本家族全部feature。"""
+    kw_rows, pair_rows = [], []
+    if len(group_order) < 2:
+        return pd.DataFrame(), pd.DataFrame()
+    for feature_ids, sub in df.groupby(feature_cols, sort=False, observed=True, dropna=False):
+        feature_ids = (feature_ids,) if not isinstance(feature_ids, tuple) else feature_ids
+        feature = dict(zip(feature_cols, map(str, feature_ids)))
+        dat = {g: sub.loc[sub['group'].astype('string').eq(g).fillna(False), value_col]
+                  .dropna().to_numpy(dtype=float) for g in group_order}
+        sizes = {g: len(v) for g, v in dat.items()}
+        enough = all(sizes[g] >= min_n for g in group_order)
+        p_kw = np.nan
+        test_name = 'Kruskal-Wallis' if len(group_order) > 2 else 'Mann-Whitney U'
+        if enough:
+            concatenated = np.concatenate(list(dat.values()))
+            if np.all(concatenated == concatenated[0]):
+                p_kw = 1.0
+            elif len(group_order) == 2:
+                p_kw = float(mannwhitneyu(dat[group_order[0]], dat[group_order[1]], alternative='two-sided').pvalue)
+            else:
+                p_kw = float(kruskal(*(dat[g] for g in group_order)).pvalue)
+        kw_rows.append({'analysis': analysis_name, **feature, 'test': test_name,
+                        'n_groups': len(group_order), 'n_total': sum(sizes.values()),
+                        'n_by_group': '; '.join(f'{g}:{sizes[g]}' for g in group_order), 'p_raw': p_kw})
+        for g1, g2 in combinations(group_order, 2):
+            a, b = dat[g1], dat[g2]
+            p = np.nan
+            if min(len(a), len(b)) >= min_n:
+                p = 1.0 if np.all(np.r_[a, b] == a[0]) else float(mannwhitneyu(a, b, alternative='two-sided').pvalue)
+            pair_rows.append({'analysis': analysis_name, **feature, 'group1': g1, 'group2': g2,
+                              'n1': len(a), 'n2': len(b),
+                              'median1': float(np.median(a)) if len(a) else np.nan,
+                              'median2': float(np.median(b)) if len(b) else np.nan,
+                              'delta_median_2_minus_1': float(np.median(b)-np.median(a)) if len(a) and len(b) else np.nan,
+                              'p_raw': p})
+    kw_df, pair_df = fdr_correct(pd.DataFrame(kw_rows)), fdr_correct(pd.DataFrame(pair_rows))
+    if len(pair_df):
+        pair_df['significance'] = pair_df['p_adj'].apply(p_to_star)
+    if len(kw_df):
+        kw_df['significance'] = kw_df['p_adj'].apply(p_to_star)
+    return kw_df, pair_df
+
+
+kw_overall, pair_overall = run_group_tests(stats_overall, ['celltype'], 'density_cells_mm2', 'overall_density')
+kw_niche, pair_niche = run_group_tests(stats_niche, ['celltype', 'niche'],
+                                       'density_within_niche_cells_mm2', 'within_niche_density')
+area_compare = stats_area.loc[stats_area['niche'].isin(niches)].copy()
+kw_area, pair_area = run_group_tests(area_compare, ['niche'], 'area_fraction_percent', 'niche_area_fraction')
+
+files_stats = {
+    'Overall_Celltype_Kruskal_Wallis_FDR.csv': kw_overall,
+    'Overall_Celltype_Pairwise_FDR.csv': pair_overall,
+    'Niche_Celltype_Kruskal_Wallis_FDR.csv': kw_niche,
+    'Niche_Celltype_Pairwise_FDR.csv': pair_niche,
+    'Niche_Area_Kruskal_Wallis_FDR.csv': kw_area,
+    'Niche_Area_Pairwise_FDR.csv': pair_area,
+}
+for filename, frame in files_stats.items():
+    frame.to_csv(OUT2 / filename, index=False)
+
+# 全部细胞类型 × 所有Niche对：同一患者/spot的配对 Wilcoxon
+# 这是跨Niche的成对比较，不应使用独立组Mann–Whitney；跨所有细胞类型和CN对统一BH校正。
+between_rows = []
+for ct in celltypes:
+    current = stats_niche.loc[stats_niche['celltype'].eq(ct)]
+    pivot = current.pivot_table(index=UNIT, columns='niche', values='density_within_niche_cells_mm2',
+                                aggfunc='first').reindex(columns=niches)
+    for na, nb in combinations(niches, 2):
+        matched = pivot[[na, nb]].dropna()
+        a, b = matched[na].to_numpy(dtype=float), matched[nb].to_numpy(dtype=float)
+        p = np.nan
+        if len(a) >= MIN_REPLICATES:
+            if np.allclose(a, b):
+                p = 1.0
+            else:
+                try:
+                    p = float(wilcoxon(a, b, alternative='two-sided').pvalue)
+                except ValueError:
+                    p = np.nan
+        between_rows.append({'celltype': ct, 'niche1': na, 'niche2': nb, 'n_paired': len(a),
+                             'median_paired_difference': float(np.median(b-a)) if len(a) else np.nan,
+                             'p_raw': p})
+between_df = fdr_correct(pd.DataFrame(between_rows))
+between_df['significance'] = between_df['p_adj'].apply(p_to_star)
+between_df.to_csv(OUT2 / 'All_Celltypes_Between_Niches_Paired_Wilcoxon_FDR.csv', index=False)
+print('整体密度检验:', len(kw_overall), '个总检验 /', len(pair_overall), '个两两比较')
+print('Niche内部密度检验:', len(kw_niche), '个总检验 /', len(pair_niche), '个两两比较')
+print('Niche面积占比检验:', len(kw_area), '个总检验 /', len(pair_area), '个两两比较')
+
+# %% 6. 用户指定风格：柔和彩色箱线 + 深色散点 + 星号/q值 + 2x4分面
+# 每个细胞类型一张：CN_00~CN_07在不同tma_IHC组中的内部密度差异。
+# KW标题表示该CN跨组的全局检验；括号表示两两组比较（均为FDR）。
+PLOT_DIR = OUT2 / 'publication_plots'
+PLOT_DIR.mkdir(exist_ok=True)
+PALETTE_COLORS = ['#91A8BE', '#D9A59B', '#A9B9A1', '#BDB0CD', '#E2C08C', '#96C9D0', '#D4A6C0']
+palette_group = {g: PALETTE_COLORS[i % len(PALETTE_COLORS)] for i, g in enumerate(group_order)}
+palette_niche = dict(zip(niches + ['Unassigned'], sns.color_palette('tab20', len(niches) + 1)))
+
+
+def safe_name(text):
+    return ''.join(c if c.isalnum() or c in '_-' else '_' for c in str(text))
+
+
+def draw_box_panel(ax, sub, y_col, title, kw_subset, pair_subset,
+                   y_label='', show_ns=SHOW_NS, max_brackets=MAX_BRACKETS):
+    """按用户示例风格绘制箱线、散点、配对比较显著性括号和KW-FDR标题。"""
+    if len(sub):
+        sns.boxplot(data=sub, x='group', y=y_col, order=group_order,
+                    hue='group', hue_order=group_order, palette=palette_group,
+                    dodge=False, legend=False, showfliers=False, width=0.5,
+                    linewidth=1.2, ax=ax, boxprops=dict(alpha=0.6))
+        sns.stripplot(data=sub, x='group', y=y_col, order=group_order,
+                      color='#253241', size=3.8, jitter=.17, alpha=.8, ax=ax)
+    valid = sub[y_col].dropna().to_numpy(dtype=float)
+    ymax = max(float(valid.max()), 0.0) if len(valid) else 0.0
+    ymin = min(float(valid.min()), 0.0) if len(valid) else 0.0
+    scale = max(ymax - ymin, abs(ymax) * .15, 1e-6)
+    y_offset = max(scale * .09, 1e-6)
+    current = ymax + y_offset
+    if len(pair_subset):
+        annotations = pair_subset.loc[pair_subset['p_adj'].notna()]
+        annotations = annotations.loc[(annotations['p_adj'] < ALPHA) | show_ns]
+        annotations = annotations.sort_values('p_adj').head(max_brackets)
+        for _, row in annotations.iterrows():
+            g1, g2 = str(row['group1']), str(row['group2'])
+            x1, x2 = group_order.index(g1), group_order.index(g2)
+            bar_h = y_offset * .25
+            ax.plot([x1, x1, x2, x2], [current, current + bar_h, current + bar_h, current],
+                    lw=1.15, c='#20262F')
+            text_label = f"{row['significance']}\nq={row['p_adj']:.2g}" if row['significance'] != 'ns' else 'ns'
+            ax.text((x1+x2)/2, current + bar_h + y_offset*.1, text_label,
+                    ha='center', va='bottom', color='#20262F', fontsize=8.3)
+            current += y_offset * 2.6
+    # 非显著且不展示NS时，避免上方额外留大块空白
+    ylim_top = max(ymax + 2*y_offset, current + y_offset)
+    ax.set_ylim(bottom=min(0, ymin - .025*scale), top=ylim_top)
+    q = kw_subset['p_adj'].iloc[0] if len(kw_subset) else np.nan
+    q_label = f'{q:.2e}' if pd.notna(q) else 'NA'
+    ax.set_title(f'{title}\nOmnibus FDR = {q_label}', fontsize=10.5, fontweight='bold')
+    ax.set_ylabel(y_label, fontsize=10.5)
+    ax.set_xlabel('')
+    ax.tick_params(axis='x', labelrotation=27, labelsize=9)
+    ax.tick_params(axis='y', labelsize=9)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+
+
+with mpl.rc_context({'pdf.fonttype': 42, 'ps.fonttype': 42,
+                     'font.sans-serif': ['Arial', 'Helvetica', 'DejaVu Sans'],
+                     'axes.linewidth': 1.1, 'figure.facecolor': 'white',
+                     'axes.facecolor': 'white'}):
+    # 绘图1: 各临床组的平均Niche面积占比堆叠柱状图
+    # 患者/spot等权平均；加入Unassigned以保证整体堆叠为100%。
+    all_area_names = niches + ['Unassigned']
+    area_pivot = stats_area.pivot_table(index=[UNIT, 'group'], columns='niche',
+                                        values='area_fraction_percent', aggfunc='first').reindex(columns=all_area_names, fill_value=0)
+    mean_area = area_pivot.groupby(level='group').mean().reindex(group_order).fillna(0)
+    fig1, ax1 = plt.subplots(figsize=(max(5, len(group_order)*1.8), 5))
+    bottoms = np.zeros(len(group_order))
+    for ni in all_area_names:
+        values = mean_area[ni].to_numpy(dtype=float)
+        ax1.bar(group_order, values, bottom=bottoms, label=ni,
+                color=palette_niche[ni], edgecolor='#263241', linewidth=.7, width=.6)
+        bottoms += values
+    ax1.set_ylabel('Mean estimated Niche territory (%)', fontsize=11, fontweight='bold')
+    ax1.set_ylim(0, 100)
+    ax1.set_xlabel('Clinical group')
+    ax1.spines['top'].set_visible(False)
+    ax1.spines['right'].set_visible(False)
+    ax1.legend(title='Niches', bbox_to_anchor=(1.04, 1), loc='upper left', frameon=False)
+    fig1.tight_layout()
+    fig1.savefig(PLOT_DIR / 'Group_Mean_Niche_Area_Composition_Barplot.pdf', bbox_inches='tight')
+    plt.show(); plt.close(fig1)
+
+    # 绘图2: 所有Niche的面积占比组间显著性（一次出2x4图）
+    fig2, axes = plt.subplots(2, 4, figsize=(16, 9), squeeze=False)
+    for i, ni in enumerate(niches):
+        ss = area_compare.loc[area_compare['niche'].eq(ni)]
+        kwa = kw_area.loc[kw_area['niche'].eq(ni)] if len(kw_area) else kw_area
+        pairs = pair_area.loc[pair_area['niche'].eq(ni)] if len(pair_area) else pair_area
+        draw_box_panel(axes.flat[i], ss, 'area_fraction_percent', ni, kwa, pairs,
+                       y_label='Estimated area (%)' if i % 4 == 0 else '')
+    fig2.suptitle('Estimated Niche territory fractions by clinical group', fontsize=14, fontweight='bold')
+    fig2.tight_layout(rect=(0, 0, 1, .975))
+    fig2.savefig(PLOT_DIR / 'Niche_Area_Percent_Boxplot_FDR.pdf', bbox_inches='tight')
+    plt.show(); plt.close(fig2)
+
+    # 绘图3: 全部细胞类型的整体TMA密度组间比较，多面板
+    ncols = min(4, max(1, len(celltypes)))
+    nrows = int(np.ceil(len(celltypes)/ncols))
+    fig3, axes = plt.subplots(nrows, ncols, figsize=(ncols*3.8, nrows*4.3), squeeze=False)
+    for i, ct in enumerate(celltypes):
+        ss = stats_overall.loc[stats_overall['celltype'].eq(ct)]
+        kwa = kw_overall.loc[kw_overall['celltype'].eq(ct)] if len(kw_overall) else kw_overall
+        pairs = pair_overall.loc[pair_overall['celltype'].eq(ct)] if len(pair_overall) else pair_overall
+        draw_box_panel(axes.flat[i], ss, 'density_cells_mm2', ct, kwa, pairs,
+                       y_label='Cells/mm²' if i % ncols == 0 else '')
+    for ax in axes.flat[len(celltypes):]: ax.set_visible(False)
+    fig3.suptitle('Whole-TMA cell-type density by clinical group', fontsize=14, fontweight='bold')
+    fig3.tight_layout(rect=(0, 0, 1, .975))
+    fig3.savefig(PLOT_DIR / 'All_Celltypes_Overall_Density_Boxplot_FDR.pdf', bbox_inches='tight')
+    plt.show(); plt.close(fig3)
+
+    # 绘图4: 每个celltype单独一张2x4图，显示8个CN内部密度及其临床组差异
+    if PLOT_ALL_CELLTYPES:
+        for ci, ct in enumerate(celltypes, 1):
+            part = stats_niche.loc[stats_niche['celltype'].eq(ct)]
+            fig, axes = plt.subplots(2, 4, figsize=(16, 9), squeeze=False)
+            for i, ni in enumerate(niches):
+                ss = part.loc[part['niche'].eq(ni)]
+                kwa = kw_niche.loc[kw_niche['celltype'].eq(ct) & kw_niche['niche'].eq(ni)] if len(kw_niche) else kw_niche
+                pairs = pair_niche.loc[pair_niche['celltype'].eq(ct) & pair_niche['niche'].eq(ni)] if len(pair_niche) else pair_niche
+                draw_box_panel(axes.flat[i], ss, 'density_within_niche_cells_mm2', ni, kwa, pairs,
+                               y_label='Cells/mm²' if i % 4 == 0 else '')
+            fig.suptitle(f'{ct}: within-Niche density by clinical group', fontsize=14, fontweight='bold')
+            fig.tight_layout(rect=(0, 0, 1, .975))
+            fig.savefig(PLOT_DIR / f'Within_Niche_Density_{safe_name(ct)}_Boxplot_FDR.pdf', bbox_inches='tight')
+            plt.show(); plt.close(fig)
+
+            # 额外展示：横轴8个CN，按照临床组着色。CN间配对比较见Wilcoxon/FDR CSV。
+            fig4, ax4 = plt.subplots(figsize=(11, 5))
+            if len(part):
+                sns.boxplot(data=part, x='niche', y='density_within_niche_cells_mm2',
+                            order=niches, hue='group', hue_order=group_order,
+                            palette=palette_group, showfliers=False, width=.75, ax=ax4)
+                ax4.legend(title='Clinical group', bbox_to_anchor=(1.01, 1), loc='upper left', frameon=False)
+            ax4.set_title(f'{ct}: density across eight Niches', fontsize=12, fontweight='bold')
+            ax4.set_xlabel('Niche')
+            ax4.set_ylabel('Estimated-area-normalized density (cells/mm²)')
+            ax4.spines['top'].set_visible(False)
+            ax4.spines['right'].set_visible(False)
+            fig4.tight_layout()
+            fig4.savefig(PLOT_DIR / f'Between_Niches_Density_{safe_name(ct)}.pdf', bbox_inches='tight')
+            plt.show(); plt.close(fig4)
+            print(f'已绘制 {ci}/{len(celltypes)}:', ct, flush=True)
+
+# 汇总全部家族统计，方便一次浏览；注意每个家族BH校正独立完成
+kw_df = pd.concat([kw_overall, kw_niche, kw_area], ignore_index=True, sort=False)
+pair_df = pd.concat([pair_overall, pair_niche, pair_area], ignore_index=True, sort=False)
+kw_df.to_csv(OUT2 / 'All_Analyses_Omnibus_FDR.csv', index=False)
+pair_df.to_csv(OUT2 / 'All_Analyses_Pairwise_FDR.csv', index=False)
+print('全部完成；细胞类型数=', len(celltypes), '| TMA spots=', len(selected_spots))
+print('统计使用单位:', UNIT, '| 图片目录:', PLOT_DIR)
