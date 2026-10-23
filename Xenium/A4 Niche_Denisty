@@ -1,0 +1,111 @@
+TARGET_TYPES = ['T/NK', 'MYELOID', 'FIBRO']
+DENSITY_RADII = [20, 40, 60, 80]
+
+available_types = set(base['celltype'].dropna().unique())
+TARGET_TYPES = [t for t in TARGET_TYPES if t in available_types]
+
+if not TARGET_TYPES:
+    print('Step 2 跳过：目标细胞类型与现有注释不匹配：', sorted(available_types))
+else:
+    print("⏳ 正在计算多尺度空间局部细胞密度...")
+    
+    # 【优化 1】预先将目标细胞类型的布尔向量提取好，避免在循环中重复计算
+    target_vectors = {
+        ct: base['celltype'].eq(ct).to_numpy(dtype=np.float32) 
+        for ct in TARGET_TYPES
+    }
+    
+    for r in DENSITY_RADII:
+        key = f'r{r}um_connectivities'
+        if key not in adata_sp.obsp:
+            print(f'   - 缺少 {key}，跳过该半径')
+            continue
+            
+        graph = adata_sp.obsp[key].tocsr()
+        if graph.nnz and not np.allclose(graph.data[:min(10000, graph.nnz)], 1):
+            raise ValueError(f'{key} 不是二值邻接矩阵；请确认权重含义。')
+            
+        # 计算圆面积 (mm²)：r 是 μm，转换为 mm 后算面积
+        area_mm2 = np.pi * (r / 1000.0)**2
+        
+        for ct in TARGET_TYPES:
+            counts = np.asarray(graph @ target_vectors[ct]).ravel()
+            col_name = f'density_{ct.replace("/", "_")}_{r}um'
+            # 写入 obs
+            adata_sp.obs[col_name] = (counts / area_mm2).astype(np.float32)
+
+    # 提取所有密度列
+    dens_cols = [c for c in adata_sp.obs.columns if c.startswith('density_') and c.endswith('um')]
+    
+    df_local = base[['sample_uid', 'patient_id', 'group', 'niche']].copy()
+    for col in dens_cols:
+        df_local[col] = adata_sp.obs[col].to_numpy()
+    
+    # 仅保留具有有效 Niche 标签的细胞
+    df_local = df_local.loc[df_local['niche'].notna()]
+    
+    # 【优化 2】多级聚合：细胞 -> Spot (median) -> 患者 (median)
+    spot_local = df_local.groupby(['sample_uid', 'patient_id', 'group', 'niche'], dropna=False, observed=True)[dens_cols].median().reset_index()
+    spot_local.to_csv(OUT / 'spot_niche_local_density_medians.csv', index=False)
+    
+    patient_local = spot_local.groupby(['patient_id', 'group', 'niche'], dropna=False, observed=True)[dens_cols].median().reset_index()
+    patient_local.to_csv(OUT / 'patient_niche_local_density_medians.csv', index=False)
+    
+    # 动态选择绘图指标
+    plot_col = 'density_T_NK_80um' if 'density_T_NK_80um' in dens_cols else dens_cols[0]
+    
+    # =========================================================================
+    # 【优化 3】CNS 级别出版级绘图
+    # =========================================================================
+    mpl.rcParams['pdf.fonttype'] = 42
+    mpl.rcParams['font.sans-serif'] = ['Arial', 'Helvetica', 'DejaVu Sans']
+    mpl.rcParams['axes.facecolor'] = 'white'
+    mpl.rcParams['figure.facecolor'] = 'white'
+    mpl.rcParams['axes.linewidth'] = 1.2
+    
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    
+    # 强制让 niche 按照预设的 order (如 CN_00 到 CN_07) 排序，防止乱序
+    current_niche_order = [n for n in niche_names if n in patient_local['niche'].unique()]
+    
+    sns.boxplot(
+        data=patient_local, 
+        x='niche', 
+        y=plot_col, 
+        order=current_niche_order,
+        color='#E0E6EF',       # 高级莫兰迪浅灰蓝填充
+        showfliers=False, 
+        width=0.5,
+        linewidth=1.2,
+        ax=ax,
+        boxprops=dict(alpha=0.7)
+    )
+    
+    sns.stripplot(
+        data=patient_local, 
+        x='niche', 
+        y=plot_col, 
+        order=current_niche_order,
+        color='#293440',       # 深色散点增加对比度
+        size=4, 
+        jitter=0.15, 
+        alpha=0.8, 
+        ax=ax
+    )
+    
+    ax.set_title(f"Local Density Distribution across Niches\n({plot_col})", fontsize=12, fontweight='bold', pad=12)
+    ax.set_xlabel("Niche", fontsize=11, fontweight='bold')
+    ax.set_ylabel("Nominal Local Density\n(cells / mm²)", fontsize=11, fontweight='bold')
+    
+    ax.tick_params(axis='x', rotation=30, labelsize=10)
+    ax.tick_params(axis='y', labelsize=10)
+    
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    
+    fig.tight_layout()
+    fig.savefig(OUT / 'patient_niche_local_density_cns.pdf', dpi=300, bbox_inches='tight')
+    plt.show()
+    plt.close(fig)
+    
+    print('✅ Step 2 优化完成：密度计算已加速，图表已按 CNS 标准渲染并保存。')
