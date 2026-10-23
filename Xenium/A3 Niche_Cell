@@ -368,7 +368,76 @@ def plot_cns_enrichment_dotplot(
     plt.show()
     print(f"✅ 富集气泡图已保存至: {output_path}")
 
+ def plot_cns_kegg_dotplot(
+    kegg_df, 
+    title="KEGG Pathway Enrichment", 
+    top_n=10, 
+    output_path="KEGG_pathway_dotplot.pdf"
+):
+    """
+    专门针对 KEGG 结果优化的 CNS 级别气泡图：
+    - 自动清理通路名称中的冗余后缀（如 " - Homo sapiens"）
+    - 采用清爽的蓝红或红配色，符合 CNS 标准
+    """
+    mpl.rcParams['pdf.fonttype'] = 42
+    mpl.rcParams['font.sans-serif'] = ['Arial', 'Helvetica', 'DejaVu Sans']
+    mpl.rcParams['axes.facecolor'] = 'white'
+    mpl.rcParams['figure.facecolor'] = 'white'
+    mpl.rcParams['axes.linewidth'] = 1.2
     
+    if kegg_df is None or kegg_df.empty:
+        print("⚠️ 传入的 KEGG 结果为空，无法绘图。")
+        return
+
+    df = kegg_df.head(top_n).copy()
+    
+    # 1. 自动清理 KEGG 冗余后缀（例如去掉 " - Homo sapiens (...)"）
+    if 'Term' in df.columns:
+        df['Term'] = df['Term'].str.split(' - Homo sapiens').str[0]
+        df['Term'] = df['Term'].str.replace(r'\s*\(hsa\d+\)', '', regex=True) # 去掉类似 (hsa05200) 的编号
+    
+    # 2. 计算统计量
+    df['Adjusted P-value'] = pd.to_numeric(df['Adjusted P-value'], errors='coerce').fillna(1e-10)
+    df['-log10(FDR)'] = -np.log10(df['Adjusted P-value'].replace(0, 1e-20))
+    
+    # 解析 Overlap 比例 (例如 "5/80" -> 5/80 = 0.0625)
+    if 'Overlap' in df.columns:
+        df['Gene_Ratio'] = df['Overlap'].apply(lambda x: int(x.split('/')[0]) / int(x.split('/')[1]))
+    else:
+        df['Gene_Ratio'] = 0.1 
+        
+    # 按显著性反向排序，使最显著的通路显示在图的最上方
+    df = df.sort_values(by='Adjusted P-value', ascending=False)
+    
+    fig, ax = plt.subplots(figsize=(7.5, max(4, top_n * 0.4)))
+    
+    scatter = ax.scatter(
+        x=df['Gene_Ratio'],
+        y=df['Term'],
+        s=df['-log10(FDR)'] * 30, # 气泡大小代表显著性
+        c=df['-log10(FDR)'],      # 颜色代表显著性深度
+        cmap='Spectral_r',        # KEGG 常用红/橙色系
+        alpha=0.85,
+        edgecolors='black',
+        linewidths=0.5
+    )
+    
+    # 添加颜色条
+    cbar = fig.colorbar(scatter, ax=ax, shrink=0.8, pad=0.03)
+    cbar.set_label("-log10(Adjusted P-value)", fontsize=10, fontweight='bold')
+    
+    ax.set_xlabel("Gene Ratio (Overlap)", fontsize=11, fontweight='bold')
+    ax.set_ylabel("", fontsize=11)
+    ax.set_title(title, fontsize=13, fontweight='bold', pad=12)
+    
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches='tight')
+    plt.show()
+    print(f"✅ KEGG 富集气泡图已成功保存至: {output_path}")
+       
 # 1. 计算 DEG    
 deg_results_all, actual_group2_all = run_niche_pseudobulk_deg(
     adata=adata,                  # 确保 adata_sp.X 或 layer 里是原始 Counts
@@ -400,3 +469,27 @@ enrichment_results = run_niche_enrichment(
     gene_sets=["GO_Biological_Process_2023", "KEGG_2021_Human"],
     output_dir="Niche_Enrichment_Results"
 )
+if "GO_Biological_Process_2023" in enrichment_results:
+    go_df = enrichment_results["GO_Biological_Process_2023"]
+    plot_cns_enrichment_dotplot(
+        enr_df=go_df,
+        title="CN_06 Fibroblast Activated Pathways (GO BP)",
+        top_n=12,
+        output_path="Niche_Enrichment_Results/CN_06_GO_DotPlot.pdf"
+    )
+
+
+if "KEGG_2021_Human" in enrichment_results:
+    kegg_df = enrichment_results["KEGG_2021_Human"]
+    
+    plot_cns_kegg_dotplot(
+        kegg_df=kegg_df,
+        title="CN_06 Fibroblast Enriched KEGG Pathways",
+        top_n=10,
+        output_path="Niche_Enrichment_Results/CN_06_KEGG_DotPlot.pdf"
+    )
+else:
+    print("⚠️ 未在 enrichment_results 中找到 KEGG_2021_Human 结果。")
+
+
+
