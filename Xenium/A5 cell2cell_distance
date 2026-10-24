@@ -1,3 +1,6 @@
+# Analysis API: calculate_distance_to_types(...), compare_distance_groups(..., stratify_key=None)
+# When stratify_key=None, results have niche='ALL'; when stratify_key='NICHES', niche='CN_XX'.
+# %% 0. Imports
 from pathlib import Path
 from itertools import combinations
 import re
@@ -8,7 +11,7 @@ import seaborn as sns
 from scipy.spatial import cKDTree
 from scipy.stats import kruskal, friedmanchisquare, mannwhitneyu, wilcoxon
 from statsmodels.stats.multitest import multipletests
-import scanpy as sc
+
 
 def _cell_labels(s):
     return s.astype('string').str.strip().str.upper()
@@ -17,6 +20,8 @@ def _cell_labels(s):
 def _safe_ref_name(x):
     return re.sub(r'[^0-9A-Z]+', '_', str(x).upper()).strip('_')
 
+
+# %% 1. Compute per-cell distances and store them in .obs
 def calculate_distance_to_types(
     adata, reference_types='all', sample_key='orig.ident',
     celltype_key='celltype', spatial_key='spatial_um',
@@ -116,6 +121,8 @@ def calculate_distance_to_types(
         qc.to_csv(dest_file, index=False)
     return columns, qc
 
+
+# %% 2. Compare source-cell -> target-cell distances among clinical groups
 def compare_distance_groups(
     adata, source_type, distance_col, group_key='tma_IHC',
     sample_key='orig.ident', celltype_key='celltype',
@@ -296,22 +303,20 @@ def compare_distance_groups(
     return {'spot':spot, 'patient':pp, 'omnibus':kw_df, 'pairwise':pair_df,
             'stratify_key':stratify_key, 'group_key':group_key}
 
-colmap, qc = calculate_distance_to_types(adata, reference_types='all', k=3,
-   celltype_key='leiden2_l1', sample_key='orig.ident', spatial_key='spatial_um')
 
-
-res_niche = compare_distance_groups(
-    adata,
-    source_type="EPITHELIAL",
-    distance_col="distance_to_T_NK_um",
-    sample_key="orig.ident",
-    group_key="tma_IHC",
-    celltype_key="celltype",
-    patient_key="patient_id",
-    stratify_key="NICHES",
-    summary="median",
-    min_source_cells=10,
-    min_replicates=3,
-    plot=True,
-    out_dir="Distance_results/By_Niche"
-)
+# %% 3. Usage examples
+# # Example A: all cells to T/NK
+# colmap, qc = calculate_distance_to_types(adata, reference_types='T/NK', k=1,
+#     celltype_key='celltype', sample_key='orig.ident', spatial_key='spatial_um')
+# # Example B: each cell type as reference (8 columns)
+# colmap_all, qc_all = calculate_distance_to_types(adata, reference_types='all', k=1)
+# # Example C: mean distance to nearest 3 T/NK cells
+# colmap3, qc3 = calculate_distance_to_types(adata, reference_types='T/NK', k=3)
+# # Example D: compare EPITHELIAL -> T/NK among groups (without stratification)
+# result = compare_distance_groups(adata, source_type='EPITHELIAL',
+#     distance_col='distance_to_T_NK_um', group_key='tma_IHC',
+#     patient_key='patient_id', stratify_key=None, out_dir='results/epi_to_tnk')
+# # Example E: the same clinical comparison separately in all niches
+# result_niche = compare_distance_groups(adata, source_type='EPITHELIAL',
+#     distance_col='distance_to_T_NK_um', group_key='tma_IHC',
+#     patient_key='patient_id', stratify_key='NICHES', out_dir='results/epi_to_tnk_by_niche')
