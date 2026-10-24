@@ -1,0 +1,532 @@
+from pathlib import Path
+import warnings
+import numpy as np
+import pandas as pd
+from scipy import ndimage as ndi
+from scipy.spatial import cKDTree
+from scipy.stats import kruskal, mannwhitneyu
+from sklearn.cluster import DBSCAN
+import matplotlib.pyplot as plt
+
+
+def _show_saved_plot_inline(png_path):
+    """Render a saved PNG in a remote Jupyter/VS Code Interactive output cell."""
+    try:
+        from IPython import get_ipython
+        from IPython.display import Image, display
+        shell = get_ipython()
+        if shell is None:
+            warnings.warn('Inline preview requires a VS Code Notebook or Python Interactive cell; PNG is still saved.')
+            return
+        display(Image(filename=str(png_path)))
+    except Exception as exc:
+        warnings.warn(f'Could not display plot inline ({exc}); saved file is still available: {png_path}')
+
+
+def _disc(radius_px):
+    n = int(np.ceil(radius_px))
+    yy, xx = np.mgrid[-n:n+1, -n:n+1]
+    return xx * xx + yy * yy <= radius_px * radius_px + 1e-8
+
+
+def _bh(p):
+    p = np.asarray(p, dtype=float)
+    ans = np.full(p.shape, np.nan)
+    good = np.flatnonzero(np.isfinite(p))
+    if len(good) == 0:
+        return ans
+    order = good[np.argsort(p[good])]
+    vals = p[order] * len(order) / np.arange(1, len(order) + 1)
+    ans[order] = np.minimum(1, np.minimum.accumulate(vals[::-1])[::-1])
+    return ans
+
+
+def _safe_group(adata, cols):
+    tab = adata.obs[cols].astype('string').apply(lambda x: x.str.strip())
+    ok = tab.notna().all(axis=1) & tab.ne('').all(axis=1)
+    positions = np.flatnonzero(ok.to_numpy())
+    groups = []
+    for name, idx in tab.loc[ok].groupby(cols, observed=True, sort=False).indices.items():
+        values = name if isinstance(name, tuple) else (name,)
+        groups.append((dict(zip(cols, map(str, values))), positions[idx]))
+    return groups, int((~ok).sum())
+
+
+def _summarize_counts(tab):
+    out = tab.copy()
+    out['fibro_density_proxy_mm2'] = out['n_fibro'] / out['area_mm2'].replace(0, np.nan)
+    out['tnk_density_proxy_mm2'] = out['n_tnk'] / out['area_mm2'].replace(0, np.nan)
+    out['fibro_fraction'] = out['n_fibro'] / out['n_all'].replace(0, np.nan)
+    out['tnk_fraction'] = out['n_tnk'] / out['n_all'].replace(0, np.nan)
+    return out
+
+
+def analyze_tumor_boundary(
+    adata, sample_key='orig.ident', group_key='class', patient_key=None,
+    celltype_key='leiden2_l1', spatial_key='spatial_um',
+    tech_key='tech', partition_key='auto',
+    epithelial_type='EPITHELIAL', fibro_type='FIBRO', tnk_type='T/NK',
+    reference_mask_col=None,
+    dbscan_eps_um=30.0, dbscan_min_samples=4, dbscan_min_cluster_cells=15,
+    grid_um=5.0, tumor_radius_um=10.0, tumor_close_um=0.0,
+    tissue_support_um=25.0, fill_tumor_holes=False,
+    boundary_tissue_margin_um=20.0,
+    bands_um=((-100,-50),(-50,-20),(-20,0),(0,20),(20,50),(50,100)),
+    fibro_coverage_radius_um=30.0, fibro_coverage_min_cells=3,
+    boundary_sample_stride=3, min_band_area_mm2=0.001,
+    max_grid_pixels=20000000, n_example_maps=6,
+    out_dir='GNEC_tumor_boundary', attach_to_obs=True, show_plots=False,
+):
+    """Exploratory tumor-cluster boundary analysis.
+
+    All distances in um. Tissue area is cell-supported *proxy*, not histology mask.
+    No celltype annotations are changed. Independent spatial partitions are
+    (tech, sample_key, spatial_group), where available.
+
+    Return dictionary: partition_bands, spot_bands, spot_metrics, qc, boundary_coverage.
+    Attaches obs fields 'tumor_signed_boundary_um' and 'tumor_cluster_reference'.
+    Signed distance <0 inside epithelial footprint, >0 outside.
+    Pixels outside approximate tissue mask not counted toward ring area.
+    """
+    if grid_um <= 0 or tumor_radius_um <= 0 or tissue_support_um <= 0:
+        raise ValueError('grid_um and radii must be > 0')
+    if tumor_close_um < 0 or boundary_tissue_margin_um < 0:
+        raise ValueError('tumor_close_um and boundary_tissue_margin_um must be >= 0')
+    if dbscan_min_samples < 2 or dbscan_min_cluster_cells < dbscan_min_samples:
+        raise ValueError('Invalid DBSCAN parameters')
+    if fibro_coverage_min_cells < 1 or boundary_sample_stride < 1:
+        raise ValueError('Coverage counts/stride must be >= 1')
+    for key in (sample_key, celltype_key):
+        if key not in adata.obs: raise KeyError(key)
+    if group_key is not None and group_key not in adata.obs: raise KeyError(group_key)
+    if patient_key is not None and patient_key not in adata.obs: raise KeyError(patient_key)
+    if spatial_key not in adata.obsm: raise KeyError(f'obsm[{spatial_key}]')
+    coords = np.asarray(adata.obsm[spatial_key], dtype=float)
+    if coords.shape != (adata.n_obs, 2) and (coords.ndim != 2 or coords.shape[0] != adata.n_obs or coords.shape[1] < 2):
+        raise ValueError('Invalid spatial coordinate shape')
+    coords = coords[:, :2]
+    if not np.isfinite(coords).all(): raise ValueError('Spatial coordinates contain NaN / Inf')
+
+    if partition_key == 'auto':
+        partition_key = 'spatial_group' if 'spatial_group' in adata.obs else None
+    if partition_key is not None and partition_key not in adata.obs:
+        raise KeyError(f'partition_key={partition_key!r} not found')
+    if partition_key is None and tech_key in adata.obs:
+        cosmx = adata.obs[tech_key].astype('string').str.lower().eq('cosmx').any()
+        if cosmx:
+            raise ValueError('CosMx spatial_fov is local: provide spatial_group to avoid combining FOVs')
+    group_cols = []
+    for col in (tech_key, sample_key, partition_key):
+        if col is not None and col in adata.obs and col not in group_cols:
+            group_cols.append(col)
+    groups, n_missing = _safe_group(adata, group_cols)
+    celltypes = (adata.obs[celltype_key].astype('string')
+                 .str.strip().str.upper().fillna('UNKNOWN').to_numpy(dtype=str))
+    epithelial_type, fibro_type, tnk_type = [str(s).strip().upper() for s in (epithelial_type, fibro_type, tnk_type)]
+    if epithelial_type not in set(celltypes): raise ValueError(f'Missing epithelial type: {epithelial_type}')
+    if fibro_type not in set(celltypes): warnings.warn(f'{fibro_type} not found; FIBRO counts will be zero')
+    if tnk_type not in set(celltypes): warnings.warn(f'{tnk_type} not found; T/NK counts will be zero')
+
+    if reference_mask_col is not None:
+        if reference_mask_col not in adata.obs: raise KeyError(reference_mask_col)
+        if not pd.api.types.is_bool_dtype(adata.obs[reference_mask_col]):
+            raise TypeError('reference_mask_col must be a Boolean reference-mask column')
+        ref_existing = adata.obs[reference_mask_col].fillna(False).to_numpy(dtype=bool)
+        if np.any(ref_existing & (celltypes != epithelial_type)):
+            raise ValueError('reference mask contains cells not annotated as EPITHELIAL')
+    else:
+        ref_existing = None
+
+    bands = [tuple(map(float, x)) for x in bands_um]
+    if not bands or any(b <= a for a, b in bands):
+        raise ValueError('bands_um must be a list of increasing (lo,hi) tuples')
+    # For predefined outcome metrics require these exact intervals after aggregation.
+    for a, b in ((-100,-50),(-50,-20),(-20,0),(0,20),(20,50),(50,100)):
+        if (a,b) not in bands:
+            raise ValueError('For standard metrics bands_um must include the 6 default bands')
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    sd_all = np.full(adata.n_obs, np.nan, dtype=np.float32)
+    refs_all = np.zeros(adata.n_obs, dtype=bool)
+    band_rows, qc_rows, coverage_rows = [], [], []
+    max_images = max(0,int(n_example_maps)); n_images = 0
+
+    for partition, positions in groups:
+        ids = np.asarray(positions, dtype=np.int64)
+        group_names = {}
+        for attr in (group_key, patient_key):
+            if attr is None or attr in partition:
+                continue
+            gs = adata.obs.iloc[ids][attr].dropna().astype(str).unique()
+            if len(gs) > 1:
+                raise ValueError(f'{attr} is not constant within partition: {partition}')
+            group_names[attr] = gs[0] if len(gs) else np.nan
+        meta = {**partition, **group_names}
+        epi_ids = ids[celltypes[ids] == epithelial_type]
+        n_all = len(ids)
+        n_epi = len(epi_ids)
+        n_clusters = 0
+        if ref_existing is not None:
+            kept_epi = epi_ids[ref_existing[epi_ids]]
+            # number of clusters counted in raster-connected components below
+        elif len(epi_ids) >= dbscan_min_samples:
+            pred = DBSCAN(eps=dbscan_eps_um, min_samples=dbscan_min_samples,
+                          algorithm='kd_tree', n_jobs=1).fit_predict(coords[epi_ids])
+            labs = pred[pred >= 0]
+            if len(labs):
+                sizes = np.bincount(labs)
+                good = np.flatnonzero(sizes >= dbscan_min_cluster_cells)
+                kept_epi = epi_ids[np.isin(pred, good)]
+                n_clusters = len(good)
+            else:
+                kept_epi = np.empty(0, dtype=np.int64)
+        else:
+            kept_epi = np.empty(0, dtype=np.int64)
+        refs_all[kept_epi] = True
+        qc = {**meta, 'n_cells':n_all, 'n_epi_raw':n_epi,
+              'n_epi_kept':len(kept_epi), 'n_epi_excluded':n_epi-len(kept_epi),
+              'n_dbscan_clusters':n_clusters,
+              'reference_source':'precomputed_mask' if ref_existing is not None else 'dbscan',
+              'status':'ok'}
+        if len(kept_epi) < dbscan_min_cluster_cells:
+            qc.update(status='no_qualified_tumor_cluster', n_region_components=0,
+                      tissue_area_proxy_mm2=np.nan, tumor_area_proxy_mm2=np.nan)
+            qc_rows.append(qc)
+            continue
+        minxy = np.floor((coords[ids].min(axis=0) - max(tissue_support_um,tumor_radius_um) - 2*grid_um)/grid_um)*grid_um
+        maxxy = np.ceil((coords[ids].max(axis=0) + max(tissue_support_um,tumor_radius_um) + 2*grid_um)/grid_um)*grid_um
+        wh = np.ceil((maxxy-minxy)/grid_um).astype(int) + 1
+        nx,ny = int(wh[0]),int(wh[1]); pixels = nx*ny
+        if pixels > max_grid_pixels:
+            raise MemoryError(f'Raster {partition} size={nx}x{ny} ({pixels:,} pixels). Increase grid_um or split FOVs')
+        ix = np.clip(np.floor((coords[ids,0]-minxy[0])/grid_um).astype(int),0,nx-1)
+        iy = np.clip(np.floor((coords[ids,1]-minxy[1])/grid_um).astype(int),0,ny-1)
+        epix = np.clip(np.floor((coords[kept_epi,0]-minxy[0])/grid_um).astype(int),0,nx-1)
+        epiy = np.clip(np.floor((coords[kept_epi,1]-minxy[1])/grid_um).astype(int),0,ny-1)
+        tissue_seeds = np.zeros((ny,nx),dtype=bool)
+        tissue_seeds[iy,ix] = True
+        tissue = ndi.distance_transform_edt(~tissue_seeds) * grid_um <= tissue_support_um
+        tumor_seeds = np.zeros((ny,nx),dtype=bool)
+        tumor_seeds[epiy,epix] = True
+        tumor = ndi.distance_transform_edt(~tumor_seeds) * grid_um <= tumor_radius_um
+        if tumor_close_um > 0:
+            tumor = ndi.binary_closing(tumor, structure=_disc(tumor_close_um/grid_um))
+        # Preserve fibro-rich internal stromal corridors: by default DO NOT fill holes.
+        if fill_tumor_holes:
+            tumor = ndi.binary_fill_holes(tumor)
+        tumor = tumor & tissue
+        lab, n_regions = ndi.label(tumor)
+        qc['n_region_components'] = int(n_regions)
+        if tumor.sum() < 10:
+            qc['status'] = 'tumor_mask_too_small'
+            qc_rows.append(qc)
+            continue
+
+        signed = ndi.distance_transform_edt(~tumor)*grid_um
+        d_inside = ndi.distance_transform_edt(tumor)*grid_um
+        signed[tumor] = -d_inside[tumor]
+        sd_all[ids] = signed[iy,ix].astype(np.float32)
+        qc['tissue_area_proxy_mm2'] = float(tissue.sum()*grid_um**2/1e6)
+        qc['tumor_area_proxy_mm2'] = float(tumor.sum()*grid_um**2/1e6)
+        qc['tumor_fraction_proxy'] = float(tumor.sum()/tissue.sum()) if tissue.any() else np.nan
+        qc['n_fibro_inside_mask'] = int(np.sum((celltypes[ids] == fibro_type) & (sd_all[ids] < 0)))
+        qc['n_tnk_inside_mask'] = int(np.sum((celltypes[ids] == tnk_type) & (sd_all[ids] < 0)))
+        for lo, hi in bands:
+            # right edge excluded except last band. Consistent for cells and pixels.
+            last = (lo,hi) == bands[-1]
+            pix_sel = tissue & (signed>=lo) & (signed<=hi if last else signed<hi)
+            cell_sel = (sd_all[ids]>=lo) & (sd_all[ids]<=hi if last else sd_all[ids]<hi)
+            cids = ids[cell_sel]
+            band_rows.append({**meta, 'band':f'{lo:g}..{hi:g}',
+                              'lo_um':lo,'hi_um':hi,
+                              'area_mm2':float(pix_sel.sum()*grid_um**2/1e6),
+                              'n_all':len(cids),
+                              'n_fibro':int(np.sum(celltypes[cids]==fibro_type)),
+                              'n_tnk':int(np.sum(celltypes[cids]==tnk_type))})
+        # Fibro spatial-coverage proxy: at least N FIBRO cells in 30um of each sampled boundary pixel
+        raw_border = tumor & ~ndi.binary_erosion(tumor)
+        # Do not score an external tissue cut-edge as a tumor-stroma interface.
+        if boundary_tissue_margin_um > 0:
+            tissue_interior = ndi.binary_erosion(
+                tissue, structure=_disc(boundary_tissue_margin_um/grid_um))
+            border = raw_border & tissue_interior
+        else:
+            border = raw_border
+        qc['n_boundary_pixels_raw'] = int(raw_border.sum())
+        qc['n_boundary_pixels_valid'] = int(border.sum())
+        qc['valid_boundary_fraction'] = (
+            float(border.sum()/raw_border.sum()) if raw_border.any() else np.nan)
+        by,bx = np.where(border)
+        bx,by = bx[::boundary_sample_stride],by[::boundary_sample_stride]
+        bd_xy = minxy + np.column_stack([bx,by])*grid_um
+        fibro_ids = ids[(celltypes[ids]==fibro_type) & (sd_all[ids]>=0)]
+        if len(bd_xy) and len(fibro_ids):
+            tree=cKDTree(coords[fibro_ids])
+            counts=tree.query_ball_point(bd_xy,r=fibro_coverage_radius_um,return_length=True)
+            covered=int(np.sum(counts>=fibro_coverage_min_cells))
+        else:
+            covered=0
+        coverage_rows.append({**meta, 'n_boundary_samples':len(bd_xy),
+                              'n_covered_samples':covered,
+                              'fibro_boundary_coverage_proxy': covered/len(bd_xy) if len(bd_xy) else np.nan})
+        qc_rows.append(qc)
+        if n_images < max_images:
+            fig, axes = plt.subplots(1,2,figsize=(12,5),layout='constrained')
+            axes[0].imshow(tumor,origin='lower',extent=[minxy[0],minxy[0]+nx*grid_um,
+                minxy[1],minxy[1]+ny*grid_um],cmap='Greys',alpha=.45,interpolation='nearest')
+            for c,label,color in [(epithelial_type,'EPITHELIAL','#cc5533'),
+                                   (fibro_type,'FIBRO','#009e73'),(tnk_type,'T/NK','#377eb8')]:
+                sid=ids[celltypes[ids]==c]
+                if len(sid): axes[0].scatter(coords[sid,0],coords[sid,1],s=2,alpha=.6,
+                                              c=color,label=label,rasterized=True)
+            axes[0].legend(markerscale=4,fontsize=8,loc='best')
+            axes[0].set_title('Candidate tumor mask + major celltypes')
+            im=axes[1].imshow(signed,origin='lower',vmin=-100,vmax=100,cmap='coolwarm',
+                   extent=[minxy[0],minxy[0]+nx*grid_um,minxy[1],minxy[1]+ny*grid_um])
+            axes[1].contour(tumor,levels=[.5],colors='black',linewidths=.5,
+                extent=[minxy[0],minxy[0]+nx*grid_um,minxy[1],minxy[1]+ny*grid_um],origin='lower')
+            fig.colorbar(im,ax=axes[1],label='Signed distance to footprint (um)',shrink=.85)
+            axes[1].set_title('Approximate signed distance')
+            for ax in axes:
+                ax.set_aspect('equal'); ax.set_xlabel('X (um)'); ax.set_ylabel('Y (um)')
+            sn=str(meta.get(sample_key,'sample')).replace('/','_')
+            pp=str(meta.get(partition_key, 'part')) if partition_key else 'ALL'
+            pp=pp.replace('/','_').replace('\\','_')
+            fig.suptitle(f'{sample_key}: {sn} / {pp}')
+            image_path = out/f'boundary_map_{n_images:03d}_{sn}_{pp}.png'
+            fig.savefig(image_path,dpi=180,bbox_inches='tight')
+            if show_plots: _show_saved_plot_inline(image_path)
+            plt.close(fig); n_images += 1
+
+    qc_df=pd.DataFrame(qc_rows)
+    part=pd.DataFrame(band_rows)
+    cover=pd.DataFrame(coverage_rows)
+    if part.empty:
+        raise ValueError('No valid tumor regions found. Inspect QC / reduce cluster thresholds')
+    part=_summarize_counts(part)
+    idx=[sample_key] + ([group_key] if group_key is not None and group_key != sample_key else [])
+    if patient_key is not None and patient_key not in idx:
+        idx.append(patient_key)
+    numeric=['area_mm2','n_all','n_fibro','n_tnk']
+    spot_bands=part.groupby(idx+['band','lo_um','hi_um'],observed=True,dropna=False,
+                            as_index=False)[numeric].sum()
+    spot_bands=_summarize_counts(spot_bands)
+    coverage_spot = cover.groupby(idx,observed=True,dropna=False,as_index=False)[
+        ['n_boundary_samples','n_covered_samples']].sum()
+    coverage_spot['fibro_boundary_coverage_proxy']=(
+        coverage_spot['n_covered_samples']/coverage_spot['n_boundary_samples'].replace(0,np.nan))
+    metric_rows=[]
+    for s,tab in spot_bands.groupby(idx,dropna=False,observed=True,sort=False):
+        names=s if isinstance(s,tuple) else (s,)
+        d=dict(zip(idx,names))
+        def aggregate(bounds):
+            t=tab[tab['lo_um'].ge(bounds[0]) & tab['hi_um'].le(bounds[1])]
+            return dict(area=t['area_mm2'].sum(),fibro=t['n_fibro'].sum(),
+                        tnk=t['n_tnk'].sum(),all=t['n_all'].sum())
+        inside=aggregate((-100,0)); outside=aggregate((0,100))
+        edge=aggregate((0,50)); far=aggregate((50,100))
+        def den(x,key):
+            return float(x[key]/x['area']) if x['area']>=min_band_area_mm2 else np.nan
+        tin,tout=den(inside,'tnk'),den(outside,'tnk')
+        fe,ff=den(edge,'fibro'),den(far,'fibro')
+        # +1 cells/mm2 pseudocount, fixed and documented
+        iei=(float(np.log2((tout+1)/(tin+1))) if np.isfinite(tin) and np.isfinite(tout) else np.nan)
+        enrich=(float(np.log2((fe+1)/(ff+1))) if np.isfinite(fe) and np.isfinite(ff) else np.nan)
+        metric_rows.append({**d,
+            'tnk_inside_density_proxy_mm2':tin,'tnk_outside_density_proxy_mm2':tout,
+            'tnk_exclusion_index_log2':iei,
+            'fibro_edge_density_proxy_mm2':fe,'fibro_far_density_proxy_mm2':ff,
+            'fibro_edge_enrichment_log2':enrich,
+            'inside_area_proxy_mm2':inside['area'], 'outside_area_proxy_mm2':outside['area'],
+            'n_tnk_inside':inside['tnk'], 'n_tnk_outside':outside['tnk'],
+            'n_fibro_edge':edge['fibro'], 'n_fibro_far':far['fibro'],
+            'n_all_inside':inside['all'], 'n_all_outside':outside['all']})
+    spot_metrics=pd.DataFrame(metric_rows).merge(
+        coverage_spot[idx+['fibro_boundary_coverage_proxy','n_boundary_samples']],on=idx,how='left',validate='1:1')
+    for df,name in [(part,'partition_bands'),(spot_bands,'spot_bands'),
+                    (spot_metrics,'spot_metrics'),(qc_df,'qc'),(cover,'boundary_coverage')]:
+        df.to_csv(out/f'{name}.csv',index=False)
+    if attach_to_obs:
+        adata.obs['tumor_signed_boundary_um']=sd_all
+        adata.obs['tumor_cluster_reference']=refs_all
+        adata.uns['tumor_boundary_analysis']={
+            'sample_key':sample_key,'group_key':group_key,'patient_key':patient_key,'celltype_key':celltype_key,
+            'partition_keys':group_cols,'reference_mask_col':reference_mask_col,
+            'dbscan_eps_um':dbscan_eps_um,'dbscan_min_samples':dbscan_min_samples,
+            'dbscan_min_cluster_cells':dbscan_min_cluster_cells,
+            'grid_um':grid_um,'tumor_radius_um':tumor_radius_um,
+            'tumor_close_um':tumor_close_um,'fill_tumor_holes':fill_tumor_holes,
+            'tissue_support_um':tissue_support_um,
+            'boundary_tissue_margin_um':boundary_tissue_margin_um,
+            'fibro_coverage_radius_um':fibro_coverage_radius_um,
+            'fibro_coverage_min_cells':fibro_coverage_min_cells,
+            'n_unassigned_partition_cells':n_missing,
+            'IMPORTANT':'Density is based on a cell-supported raster tissue proxy, NOT histological tissue area'}
+    return dict(partition_bands=part,spot_bands=spot_bands,spot_metrics=spot_metrics,
+                qc=qc_df,boundary_coverage=cover)
+
+
+def compare_boundary_groups(spot_metrics, group_key='class', sample_key='orig.ident',
+    patient_key=None, group_order=('AC','NEC','Stemness'),
+    metrics=('fibro_boundary_coverage_proxy','fibro_edge_enrichment_log2',
+             'tnk_exclusion_index_log2','tnk_inside_density_proxy_mm2'),
+    min_replicates=3,out_dir='GNEC_tumor_boundary/group_comparisons',plot=True,show_plots=False):
+    """Patient/spot-level comparison, KW and MWU, BH-FDR across metrics/tests."""
+    from itertools import combinations
+    out=Path(out_dir);out.mkdir(parents=True,exist_ok=True)
+    df=spot_metrics.copy()
+    if group_key not in df: raise KeyError(group_key)
+    unit=patient_key if patient_key is not None else sample_key
+    if unit not in df: raise KeyError(unit)
+    needed=[x for x in metrics if x not in df]
+    if needed: raise KeyError(f'Missing metrics: {needed}')
+    df=df[df[group_key].isin(group_order)].copy()
+    if df.empty: raise ValueError('No group labels matching group_order')
+    if df.groupby(unit,dropna=False)[group_key].nunique().gt(1).any():
+        raise ValueError('A replicate/patient has multiple groups. Need a longitudinal/paired model')
+    if df[unit].isna().any(): raise ValueError(f'Missing independent unit {unit}')
+    for m in metrics: df[m]=pd.to_numeric(df[m],errors='coerce')
+    rep=df.groupby([unit,group_key],observed=True,as_index=False)[list(metrics)].median()
+    overall=[];pair=[]
+    for m in metrics:
+        values={g:rep.loc[rep[group_key]==g,m].dropna().to_numpy() for g in group_order}
+        sufficient=[g for g,v in values.items() if len(v)>=min_replicates]
+        p=np.nan
+        if len(sufficient)>=2:
+            vals=[values[g] for g in sufficient]
+            try: p=float(kruskal(*vals).pvalue) if len(sufficient)>2 else float(mannwhitneyu(*vals).pvalue)
+            except ValueError: p=1.0
+        overall.append({'metric':m,'test':'kruskal' if len(sufficient)>2 else 'MWU',
+                        'p':p,**{f'n_{g}':len(values[g]) for g in group_order}})
+        for g1,g2 in combinations(group_order,2):
+            pp=(float(mannwhitneyu(values[g1],values[g2],alternative='two-sided').pvalue)
+                  if len(values[g1])>=min_replicates and len(values[g2])>=min_replicates else np.nan)
+            pair.append({'metric':m,'group1':g1,'group2':g2,'p':pp,
+                         'n1':len(values[g1]),'n2':len(values[g2]),
+                         'median1':float(np.median(values[g1])) if len(values[g1]) else np.nan,
+                         'median2':float(np.median(values[g2])) if len(values[g2]) else np.nan})
+    overall=pd.DataFrame(overall);pair=pd.DataFrame(pair)
+    overall['q_BH']=_bh(overall['p']);pair['q_BH']=_bh(pair['p'])
+    rep.to_csv(out/'replicate_metrics.csv',index=False)
+    overall.to_csv(out/'omnibus_BH.csv',index=False)
+    pair.to_csv(out/'pairwise_BH.csv',index=False)
+    if plot:
+        import seaborn as sns
+        for m in metrics:
+            fig,ax=plt.subplots(figsize=(5.5,4.3))
+            dat=rep[[group_key,m]].dropna()
+            if not dat.empty:
+                sns.boxplot(data=dat,x=group_key,y=m,order=group_order,
+                            color='#c7d9e8',showfliers=False,ax=ax)
+                sns.stripplot(data=dat,x=group_key,y=m,order=group_order,
+                              color='#303a43',size=4,alpha=.75,ax=ax)
+            q=overall.loc[overall.metric==m,'q_BH']
+            ax.set_title(f'{m}\nOmnibus q={q.iloc[0]:.3g}' if len(q) else m)
+            ax.set_xlabel(group_key)
+            ax.set_ylabel(m)
+            fig.tight_layout()
+            fig.savefig(out/f'{m}.pdf',bbox_inches='tight')
+            if show_plots:
+                png_path=out/f'{m}.png'
+                fig.savefig(png_path,dpi=140,bbox_inches='tight')
+                _show_saved_plot_inline(png_path)
+            plt.close(fig)
+    return {'replicates':rep,'omnibus':overall,'pairwise':pair}
+
+
+def plot_boundary_density_profiles(spot_bands, group_key='class',
+    group_order=('AC','NEC','Stemness'),
+    out_pdf='GNEC_tumor_boundary/boundary_density_profiles.pdf',
+    metrics=('fibro_density_proxy_mm2','tnk_density_proxy_mm2'),
+    min_area_mm2=0.001, show_plots=False):
+    """Plot spot-level median and IQR across tumor-boundary bands, per group."""
+    df=spot_bands.loc[spot_bands['area_mm2']>=min_area_mm2].copy()
+    if group_key not in df: raise KeyError(group_key)
+    df['mid_um']=(df['lo_um']+df['hi_um'])/2
+    fig,axes=plt.subplots(1,len(metrics),figsize=(6*len(metrics),4.5),squeeze=False)
+    colors=['#3e9a79','#ca8163','#718cb7']
+    for ax,metric in zip(axes[0],metrics):
+        for color,g in zip(colors,group_order):
+            sub=df.loc[df[group_key]==g]
+            if sub.empty: continue
+            agg=sub.groupby('mid_um')[metric].agg(
+                med='median',q25=lambda v:v.quantile(.25),q75=lambda v:v.quantile(.75))
+            agg=agg.sort_index()
+            x=agg.index.to_numpy(dtype=float)
+            ax.plot(x,agg['med'].to_numpy(dtype=float),'-o',label=str(g),color=color)
+            ax.fill_between(x,agg['q25'].to_numpy(dtype=float),agg['q75'].to_numpy(dtype=float),
+                            color=color,alpha=.17)
+        ax.axvline(0,ls='--',lw=1,color='#777777')
+        ax.set_xlabel('Signed distance to tumor footprint (um)')
+        ax.set_ylabel('Cells / mm2 (cell-supported area proxy)')
+        ax.set_title(metric.replace('_density_proxy_mm2','').upper())
+        ax.legend(frameon=False)
+    fig.suptitle('Tumor boundary: spot medians and IQR',y=1.03)
+    fig.tight_layout()
+    out=Path(out_pdf);out.parent.mkdir(parents=True,exist_ok=True)
+    fig.savefig(out,bbox_inches='tight')
+    if show_plots:
+        png_path=out.with_suffix('.png')
+        fig.savefig(png_path,dpi=150,bbox_inches='tight')
+        _show_saved_plot_inline(png_path)
+    plt.close(fig)
+    return out
+
+
+PATIENT_KEY = (
+    "orig.ident" if "patient_id" in adata.obs else None
+)
+
+# %% 2. 肿瘤边界空间分析
+result = analyze_tumor_boundary(
+    adata,
+    sample_key="orig.ident",
+    group_key="class",
+    patient_key="patient_id" if "patient_id" in adata.obs else None,
+    celltype_key="leiden2_l1",
+    spatial_key="spatial_um",
+    reference_mask_col="distance_to_EPITHELIAL_k3_mean_dbscan_um_reference_mask",
+    n_example_maps=8,
+    show_plots=True,
+    out_dir="GNEC_tumor_boundary"
+)
+
+
+display(result["qc"].head())
+display(result["spot_metrics"].head())
+
+adata.obs["tumor_cluster_reference"]
+adata.obs["tumor_signed_boundary_um"]
+
+# %% 3. 比较临床分组
+stats = compare_boundary_groups(
+    result["spot_metrics"],
+    group_key="class",
+    sample_key="orig.ident",
+    patient_key="patient_id" if "patient_id" in adata.obs else None,
+    plot=True,
+    show_plots=True,
+    out_dir="GNEC_tumor_boundary/group_comparisons"
+)
+
+# 总体组间检验
+display(stats["omnibus"])
+
+# 两两比较，BH-FDR
+display(stats["pairwise"])
+# %% 4. 分组绘制 FIBRO / T-NK 的边界密度曲线
+plot_boundary_density_profiles(
+    result["spot_bands"],
+    group_key="class",
+    show_plots=True,
+    out_pdf="GNEC_tumor_boundary/boundary_density_profiles.pdf"
+)
+
+print(profile_path)
+
+
+
+
+
+
+
+
