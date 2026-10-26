@@ -365,72 +365,240 @@ def analyze_tumor_boundary(
                 qc=qc_df,boundary_coverage=cover)
 
 
-def compare_boundary_groups(spot_metrics, group_key='class', sample_key='orig.ident',
-    patient_key=None, group_order=('AC','NEC','Stemness'),
-    metrics=('fibro_boundary_coverage_proxy','fibro_edge_enrichment_log2',
-             'tnk_exclusion_index_log2','tnk_inside_density_proxy_mm2'),
-    min_replicates=3,out_dir='GNEC_tumor_boundary/group_comparisons',plot=True,show_plots=False):
-    """Patient/spot-level comparison, KW and MWU, BH-FDR across metrics/tests."""
-    from itertools import combinations
+def _adjust_p(df):
+    df = df.copy()
+    if 'p_raw' not in df:
+        df['p_adj'] = np.nan
+        return df
+    df['p_adj'] = np.nan
+    valid = df['p_raw'].notna() & np.isfinite(df['p_raw'])
+    if valid.any():
+        df.loc[valid,'p_adj'] = multipletests(df.loc[valid,'p_raw'],method='fdr_bh')[1]
+    return df
+
+
+def compare_celltypes_to_tumor(
+    adata,
+    source_types=('iCAF', 'myoCAF'),
+    distance_col='tumor_signed_boundary_um',
+    celltype_key='cellanno_l2',
+    sample_key='orig.ident', group_key='class',
+    patient_key=None, tech_key='tech', stratify_key=None,
+    distance_mode='signed', summary='median',
+    group_order=('AC','NEC','Stemness'),
+    min_source_cells=10, min_replicates=3,
+    plot=True, show_plots=True,
+    out_dir='GNEC_celltypes_to_tumor',
+):
+    """Analyze distances for 2+ cell types from previously computed distances.
+
+    Source types can be one or multiple labels (case-insensitive).
+
+    distance_mode:
+      'signed': preserve signed tumor boundary distance (<0 inside, >0 outside).
+      'outside_zero': max(0,signed), inside cells = 0.
+      'outside_only': only cells with signed >0; inside excluded from median.
+      'absolute': absolute distance to boundary, disregards inside/outside.
+      'raw': numeric distance as stored, e.g. KDTree K=3 distance to EPITHELIAL.
+
+    For boundary-based modes, expects distance_col='tumor_signed_boundary_um'.
+    For 'raw', use a previously computed numerical KNN distance column.
+    NO distance-to-boundary is computed here: call analyze_tumor_boundary first.
+
+    Each source cell contributes first to a spot-level median/mean. Multiple
+    spots from the same patient are merged via equal-weight median/mean of spots.
+    Tests are performed at the patient/spot level, not using individual cells
+    as independent observations.
+
+    Returns: dict with spot, patient, clinical_omnibus, clinical_pairwise,
+             celltype_omnibus, celltype_pairwise.
+    """
+    if isinstance(source_types, str):
+        source_types = [source_types]
+    else:
+        source_types = list(source_types)
+    labels = [str(t).strip().upper() for t in source_types]
+    if not labels or any(not x for x in labels) or len(set(labels)) != len(labels):
+        raise ValueError('source_types must be unique, nonempty cell-type labels')
+    if distance_col.endswith('_reference_mask'):
+        raise ValueError('distance_col points to a boolean reference mask, not a distance column')
+    if distance_mode not in ('signed','outside_zero','outside_only','absolute','raw'):
+        raise ValueError('Invalid distance_mode')
+    if distance_mode != 'raw' and distance_col != 'tumor_signed_boundary_um':
+        raise ValueError('Boundary transform modes require tumor_signed_boundary_um; use raw for K3 distances')
+    if summary not in ('mean','median'):
+        raise ValueError("summary must be 'mean' or 'median'")
+    if min_source_cells < 1 or min_replicates < 2:
+        raise ValueError('min_source_cells >= 1 and min_replicates >= 2 required')
+    necessary = [distance_col,celltype_key,sample_key,group_key]
+    if patient_key is not None: necessary.append(patient_key)
+    if stratify_key is not None: necessary.append(stratify_key)
+    missing = [x for x in necessary if x not in adata.obs]
+    if missing: raise KeyError(f'Missing obs columns: {missing}')
+    if pd.api.types.is_bool_dtype(adata.obs[distance_col]):
+        raise TypeError('Distance column is boolean; select a numeric distance column')
+    if not pd.api.types.is_numeric_dtype(adata.obs[distance_col]):
+        raise TypeError('Distance column must be numeric')
+
+    all_label = adata.obs[celltype_key].astype('string').str.strip().str.upper()
+    found = set(all_label.dropna().unique())
+    absent = [s for s in labels if s not in found]
+    if absent:
+        raise ValueError(f'No cells in {celltype_key} for {absent}; available: {sorted(found)}')
+    sel = all_label.isin(labels).fillna(False).to_numpy(dtype=bool)
+    # Only materialize selected cells, not the full expression matrix.
+    obs = adata.obs.iloc[np.flatnonzero(sel)]
+    data = pd.DataFrame({
+        'source_type': all_label.iloc[np.flatnonzero(sel)].to_numpy(dtype=str),
+        'sample': obs[sample_key].astype('string').str.strip().to_numpy(),
+        'group': obs[group_key].astype('string').str.strip().to_numpy(),
+        'raw_distance': pd.to_numeric(obs[distance_col],errors='coerce').to_numpy(dtype=float),
+    })
+    if tech_key is not None and tech_key in obs:
+        data['spot'] = obs[tech_key].astype('string').str.strip().to_numpy() + '__' + data['sample'].astype('string')
+    else:
+        data['spot'] = data['sample']
+    if patient_key is not None:
+        data['patient_id'] = obs[patient_key].astype('string').str.strip().to_numpy()
+    else:
+        data['patient_id'] = data['spot'].astype('string')
+    data['niche'] = ('ALL' if stratify_key is None else obs[stratify_key].astype('string').to_numpy())
+    for col in ('sample','spot','patient_id','group','niche'):
+        data[col] = data[col].astype('string').str.strip()
+        data[col] = data[col].mask(data[col].eq(''))
+    data = data.dropna(subset=['sample','spot','patient_id','group','niche'])
+    if data.empty: raise ValueError('No selected cells with complete spot/group/stratum metadata')
+    meta = data[['spot','patient_id','group']].drop_duplicates()
+    if (meta.groupby('spot').size()>1).any():
+        raise ValueError('One spot belongs to multiple groups/patients. Check metadata.')
+    per_patient_groups = data[['patient_id','group']].drop_duplicates().groupby('patient_id').size()
+    if (per_patient_groups>1).any():
+        raise ValueError('One patient belongs to multiple clinical groups. A paired longitudinal design needs another model.')
+
+    raw = data['raw_distance'].to_numpy(dtype=float)
+    if distance_mode == 'signed' or distance_mode == 'raw':
+        val = raw
+    elif distance_mode == 'outside_zero':
+        val = np.maximum(raw,0)
+    elif distance_mode == 'outside_only':
+        val = np.where(raw > 0,raw,np.nan)
+    else:
+        val = np.abs(raw)
+    data['distance_um'] = val
+
+    keys=['spot','patient_id','group','niche','source_type']
+    spot = data.groupby(keys,dropna=False,observed=True)['distance_um'].agg(
+        n_source='size',n_valid='count',median_um='median',mean_um='mean').reset_index()
+    spot['pass_qc'] = (spot.n_source >= min_source_cells) & (spot.n_valid >= min_source_cells)
+    accepted=spot.loc[spot.pass_qc].copy()
+    if accepted.empty:
+        raise ValueError('No samples with sufficient valid cells; inspect n_valid/min_source_cells')
+    metric='median_um' if summary == 'median' else 'mean_um'
+    patient = accepted.groupby(['patient_id','group','niche','source_type'],observed=True,dropna=False).agg(
+        distance_um=(metric,summary),n_spots=('spot','nunique'),n_source=('n_source','sum'),n_valid=('n_valid','sum')).reset_index()
+    if group_order is None:
+        group_order = sorted(patient.group.dropna().unique().tolist())
+    else:
+        group_order = [str(x) for x in group_order]
+    if len(set(group_order)) != len(group_order): raise ValueError('group_order has duplicates')
+    extra = sorted(set(patient.group.dropna()) - set(group_order))
+    if extra:
+        raise ValueError(f'Clinical groups not in group_order: {extra}')
+
+    niches = sorted(patient.niche.unique().tolist())
+    klin, clin_pair, source_omni, source_pair = [],[],[],[]
+    for niche in niches:
+        for source in labels:
+            subset=patient[(patient.niche==niche)&(patient.source_type==source)]
+            vectors={g:subset.loc[subset.group==g,'distance_um'].to_numpy(dtype=float) for g in group_order}
+            enough=[g for g in group_order if len(vectors[g])>=min_replicates]
+            p=np.nan
+            if len(enough)>=2:
+                ary=[vectors[g] for g in enough]
+                if all(np.allclose(a,a[0]) for a in ary) and np.allclose([a[0] for a in ary],ary[0][0]):
+                    p=1.0
+                else:
+                    p=float(kruskal(*ary).pvalue if len(ary)>2 else mannwhitneyu(*ary,alternative='two-sided').pvalue)
+            klin.append(dict(niche=niche,source_type=source,p_raw=p,
+                             **{f'n_{g}':len(vectors[g]) for g in group_order}))
+            for g1,g2 in combinations(group_order,2):
+                x,y=vectors[g1],vectors[g2]
+                pp=float(mannwhitneyu(x,y,alternative='two-sided').pvalue) if min(len(x),len(y))>=min_replicates else np.nan
+                clin_pair.append(dict(niche=niche,source_type=source,group1=g1,group2=g2,
+                    n1=len(x),n2=len(y),median1=np.median(x) if len(x) else np.nan,
+                    median2=np.median(y) if len(y) else np.nan,p_raw=pp))
+        for group in group_order:
+            subset=patient[(patient.niche==niche)&(patient.group==group)]
+            piv=subset.pivot(index='patient_id',columns='source_type',values='distance_um').reindex(columns=labels)
+            complete=piv.dropna()
+            p=np.nan
+            if len(labels)>=2 and len(complete)>=min_replicates:
+                matrix=complete.to_numpy(dtype=float)
+                if np.allclose(matrix, matrix[:,[0]]):
+                    p=1.0
+                elif len(labels)==2:
+                    p=float(wilcoxon(matrix[:,0],matrix[:,1]).pvalue)
+                else:
+                    p=float(friedmanchisquare(*[complete[s].to_numpy(dtype=float) for s in labels]).pvalue)
+            source_omni.append(dict(niche=niche,group=group,n_complete=len(complete),p_raw=p,
+                test='Wilcoxon paired' if len(labels)==2 else 'Friedman paired'))
+            for s1,s2 in combinations(labels,2):
+                pair=piv[[s1,s2]].dropna()
+                p2=np.nan
+                if len(pair)>=min_replicates:
+                    x,y=pair[s1].to_numpy(dtype=float),pair[s2].to_numpy(dtype=float)
+                    p2=1.0 if np.allclose(x,y) else float(wilcoxon(x,y).pvalue)
+                else:
+                    x=np.array([]);y=np.array([])
+                source_pair.append(dict(niche=niche,group=group,source1=s1,source2=s2,
+                    n_paired=len(pair),median1=np.median(x) if len(x) else np.nan,
+                    median2=np.median(y) if len(y) else np.nan,
+                    median_difference_s2_minus_s1=np.median(y-x) if len(x) else np.nan,p_raw=p2))
+
+    clinical_omnibus=_adjust_p(pd.DataFrame(klin))
+    clinical_pairwise=_adjust_p(pd.DataFrame(clin_pair))
+    celltype_omnibus=_adjust_p(pd.DataFrame(source_omni))
+    celltype_pairwise=_adjust_p(pd.DataFrame(source_pair))
     out=Path(out_dir);out.mkdir(parents=True,exist_ok=True)
-    df=spot_metrics.copy()
-    if group_key not in df: raise KeyError(group_key)
-    unit=patient_key if patient_key is not None else sample_key
-    if unit not in df: raise KeyError(unit)
-    needed=[x for x in metrics if x not in df]
-    if needed: raise KeyError(f'Missing metrics: {needed}')
-    df=df[df[group_key].isin(group_order)].copy()
-    if df.empty: raise ValueError('No group labels matching group_order')
-    if df.groupby(unit,dropna=False)[group_key].nunique().gt(1).any():
-        raise ValueError('A replicate/patient has multiple groups. Need a longitudinal/paired model')
-    if df[unit].isna().any(): raise ValueError(f'Missing independent unit {unit}')
-    for m in metrics: df[m]=pd.to_numeric(df[m],errors='coerce')
-    rep=df.groupby([unit,group_key],observed=True,as_index=False)[list(metrics)].median()
-    overall=[];pair=[]
-    for m in metrics:
-        values={g:rep.loc[rep[group_key]==g,m].dropna().to_numpy() for g in group_order}
-        sufficient=[g for g,v in values.items() if len(v)>=min_replicates]
-        p=np.nan
-        if len(sufficient)>=2:
-            vals=[values[g] for g in sufficient]
-            try: p=float(kruskal(*vals).pvalue) if len(sufficient)>2 else float(mannwhitneyu(*vals).pvalue)
-            except ValueError: p=1.0
-        overall.append({'metric':m,'test':'kruskal' if len(sufficient)>2 else 'MWU',
-                        'p':p,**{f'n_{g}':len(values[g]) for g in group_order}})
-        for g1,g2 in combinations(group_order,2):
-            pp=(float(mannwhitneyu(values[g1],values[g2],alternative='two-sided').pvalue)
-                  if len(values[g1])>=min_replicates and len(values[g2])>=min_replicates else np.nan)
-            pair.append({'metric':m,'group1':g1,'group2':g2,'p':pp,
-                         'n1':len(values[g1]),'n2':len(values[g2]),
-                         'median1':float(np.median(values[g1])) if len(values[g1]) else np.nan,
-                         'median2':float(np.median(values[g2])) if len(values[g2]) else np.nan})
-    overall=pd.DataFrame(overall);pair=pd.DataFrame(pair)
-    overall['q_BH']=_bh(overall['p']);pair['q_BH']=_bh(pair['p'])
-    rep.to_csv(out/'replicate_metrics.csv',index=False)
-    overall.to_csv(out/'omnibus_BH.csv',index=False)
-    pair.to_csv(out/'pairwise_BH.csv',index=False)
+    for name,frame in [
+        ('spot_distances_QC',spot),('patient_distances',patient),
+        ('clinical_omnibus_FDR',clinical_omnibus),('clinical_pairwise_FDR',clinical_pairwise),
+        ('celltype_omnibus_FDR',celltype_omnibus),('celltype_pairwise_FDR',celltype_pairwise)]:
+        frame.to_csv(out/f'{name}.csv',index=False)
+
     if plot:
-        import seaborn as sns
-        for m in metrics:
-            fig,ax=plt.subplots(figsize=(5.5,4.3))
-            dat=rep[[group_key,m]].dropna()
-            if not dat.empty:
-                sns.boxplot(data=dat,x=group_key,y=m,order=group_order,
-                            color='#c7d9e8',showfliers=False,ax=ax)
-                sns.stripplot(data=dat,x=group_key,y=m,order=group_order,
-                              color='#303a43',size=4,alpha=.75,ax=ax)
-            q=overall.loc[overall.metric==m,'q_BH']
-            ax.set_title(f'{m}\nOmnibus q={q.iloc[0]:.3g}' if len(q) else m)
-            ax.set_xlabel(group_key)
-            ax.set_ylabel(m)
-            fig.tight_layout()
-            fig.savefig(out/f'{m}.pdf',bbox_inches='tight')
-            if show_plots:
-                png_path=out/f'{m}.png'
-                fig.savefig(png_path,dpi=140,bbox_inches='tight')
-                _show_saved_plot_inline(png_path)
-            plt.close(fig)
-    return {'replicates':rep,'omnibus':overall,'pairwise':pair}
+        from matplotlib.backends.backend_pdf import PdfPages
+        pal=dict(zip(labels,sns.color_palette('Set2',n_colors=len(labels))))
+        with PdfPages(out/'celltype_to_tumor_comparison.pdf') as pdf:
+            for niche in niches:
+                d=patient.loc[patient.niche==niche]
+                if d.empty: continue
+                fig,ax=plt.subplots(figsize=(max(7,2.4*len(group_order)+1),5))
+                sns.boxplot(data=d,x='group',y='distance_um',hue='source_type',
+                    order=group_order,hue_order=labels,palette=pal,
+                    showfliers=False,width=.72,ax=ax)
+                sns.stripplot(data=d,x='group',y='distance_um',hue='source_type',
+                    order=group_order,hue_order=labels,dodge=True,
+                    palette={name: '#253241' for name in labels},alpha=.55,size=3,ax=ax)
+                hand,lab=ax.get_legend_handles_labels()
+                ax.legend(hand[:len(labels)],lab[:len(labels)],frameon=False,title='Cell type')
+                if distance_mode=='signed': ax.axhline(0,ls='--',color='gray',lw=1)
+                ax.set_title(f'{niche} | {distance_col} | mode={distance_mode}')
+                ax.set_xlabel('Clinical subtype')
+                ax.set_ylabel('Distance (μm)')
+                ax.spines[['top','right']].set_visible(False)
+                fig.tight_layout();pdf.savefig(fig,bbox_inches='tight')
+                if show_plots:
+                    try:
+                        from IPython.display import display
+                        display(fig)
+                    except ImportError:
+                        pass
+                plt.close(fig)
+
+    return dict(spot=spot,patient=patient,
+        clinical_omnibus=clinical_omnibus,clinical_pairwise=clinical_pairwise,
+        celltype_omnibus=celltype_omnibus,celltype_pairwise=celltype_pairwise)
 
 
 def plot_boundary_density_profiles(spot_bands, group_key='class',
@@ -480,9 +648,9 @@ PATIENT_KEY = (
 result = analyze_tumor_boundary(
     adata,
     sample_key="orig.ident",
-    group_key="class",
+    group_key="class",epithelial_type='EPITHELIAL', fibro_type=['myoCAF'], tnk_type='iCAF',
     patient_key="patient_id" if "patient_id" in adata.obs else None,
-    celltype_key="leiden2_l1",
+    celltype_key="cellanno_l2",
     spatial_key="spatial_um",
     reference_mask_col="distance_to_EPITHELIAL_k3_mean_dbscan_um_reference_mask",
     n_example_maps=8,
@@ -500,7 +668,7 @@ adata.obs["tumor_signed_boundary_um"]
 # %% 3. 比较临床分组
 stats = compare_boundary_groups(
     result["spot_metrics"],
-    group_key="class",
+    group_key="class", 
     sample_key="orig.ident",
     patient_key="patient_id" if "patient_id" in adata.obs else None,
     plot=True,
