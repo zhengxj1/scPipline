@@ -38,23 +38,39 @@ def _sig(p):
     return 'ns'
 
 
+def _cell_labels(s):
+    return s.astype('string').str.strip().str.upper()
+
+
+def _safe_ref_name(x):
+    return re.sub(r'[^0-9A-Z]+', '_', str(x).upper()).strip('_')
+
 def calculate_distance_to_types(
     adata, reference_types='all', sample_key='orig.ident',
     celltype_key='celltype', spatial_key='spatial_um',
     tech_key='tech', partition_key='auto', k=1, qc_csv=None,
+    dbscan_filter=False, dbscan_eps_um=30.0,
+    dbscan_min_samples=4, dbscan_min_cluster_cells=15,
+    dbscan_core_only=False, dbscan_save_mask=True,
 ):
-    """Compute the mean of k closest reference-type distances per cell (microns).
+    """Distances from each non-reference cell to the mean of its nearest K references.
 
-    Reference cells get artificial 0; never include those zeros in source tests.
-    Missing or insufficient references in a partition yield NaN for query cells.
+    Independent search regions: technology x sample x optional spatial partition.
+    DBSCAN (optional) filters *reference points only*, independently per region:
+      eps: core-neighborhood radius, min_samples: includes the cell itself;
+      keep DBSCAN groups of size >= min_cluster_cells (including border cells by default).
+    Distances to <K kept references = NaN; reference-type cells get 0 by definition.
+    The filtered result uses a separate *_dbscan_um obs column, without replacing
+    the unfiltered *_um result. Reference mask is saved per result when requested.
     """
     if not isinstance(k, (int, np.integer)) or k < 1:
         raise ValueError('k must be a positive integer')
     if not adata.obs_names.is_unique:
         raise ValueError('obs_names must be unique')
-    for x in (sample_key, celltype_key):
-        if x not in adata.obs:
-            raise KeyError(f'Missing obs[{x!r}]')
+    required = [sample_key, celltype_key]
+    missing = [x for x in required if x not in adata.obs]
+    if missing:
+        raise KeyError(f'Missing obs columns: {missing}')
     if spatial_key not in adata.obsm:
         raise KeyError(f'Missing obsm[{spatial_key!r}]')
     coords = np.asarray(adata.obsm[spatial_key], dtype=np.float64)
@@ -62,68 +78,135 @@ def calculate_distance_to_types(
         raise ValueError('Spatial coordinates must have shape (n_cells, >=2)')
     coords = coords[:, :2]
     if not np.isfinite(coords).all():
-        raise ValueError('Spatial coordinates contain non-finite values')
-    types = _cell_labels(adata.obs[celltype_key]).fillna('<NA>').to_numpy(dtype=str)
+        raise ValueError('Spatial coordinates contain NaN or infinity')
+    if dbscan_filter and (
+        not np.isfinite(dbscan_eps_um) or dbscan_eps_um <= 0
+        or not isinstance(dbscan_min_samples, (int, np.integer))
+        or not isinstance(dbscan_min_cluster_cells, (int, np.integer))
+        or dbscan_min_samples < 2
+        or dbscan_min_cluster_cells < dbscan_min_samples
+    ):
+        raise ValueError('DBSCAN needs eps>0 and min_cluster_cells >= min_samples >= 2')
+
+    types = (adata.obs[celltype_key].astype('string').fillna('UNKNOWN')
+             .str.strip().str.upper().replace('', 'UNKNOWN').to_numpy(dtype=str))
     all_types = sorted(pd.unique(types).tolist())
-    if isinstance(reference_types, str) and reference_types.lower() == 'all':
-        refs = [t for t in all_types if t not in ('<NA>', 'UNKNOWN', 'NAN', 'NONE', '')]
+    if isinstance(reference_types, str) and reference_types.strip().lower() == 'all':
+        refs = [x for x in all_types if x not in ('<NA>', 'UNKNOWN', 'NAN', 'NONE', '')]
     else:
-        refs = ([reference_types] if isinstance(reference_types, str)
-                else list(reference_types))
-        refs = [str(v).strip().upper() for v in refs]
+        refs = [reference_types] if isinstance(reference_types, str) else list(reference_types)
+        refs = [str(x).strip().upper() for x in refs]
     if not refs or len(set(refs)) != len(refs):
         raise ValueError('reference_types is empty or has duplicates')
     invalid = set(refs) - set(all_types)
     if invalid:
-        raise ValueError(f'Reference types not found: {sorted(invalid)}; available: {all_types}')
-    if len({_safe_ref_name(ref) for ref in refs}) != len(refs):
-        raise ValueError('Reference names collide after sanitization')
+        raise ValueError(f'Reference types not found: {sorted(invalid)}; existing: {all_types}')
+    sanitized = [re.sub(r'[^A-Za-z0-9_]+', '_', x).strip('_') for x in refs]
+    if any(not x for x in sanitized) or len(set(sanitized)) != len(sanitized):
+        raise ValueError('Reference types collide or are empty after column-name sanitization')
+
     if partition_key == 'auto':
         partition_key = 'spatial_group' if 'spatial_group' in adata.obs else None
+    if (partition_key is None and tech_key in adata.obs and
+        adata.obs[tech_key].astype('string').str.lower().eq('cosmx').any()):
+        raise ValueError('CosMx may use local FOV coordinates: specify a valid partition_key/FOV or aligned global coordinates.')
+    if partition_key is not None and partition_key not in adata.obs:
+        raise KeyError(f'partition_key not in obs: {partition_key}')
     group_cols = []
-    for name in (tech_key, sample_key, partition_key):
-        if name is not None and name in adata.obs and name not in group_cols:
-            group_cols.append(name)
-    keys = adata.obs[group_cols].astype('string').apply(lambda s: s.str.strip())
-    valid = keys.notna().all(axis=1) & keys.ne('').all(axis=1)
-    pos = np.flatnonzero(valid.to_numpy())
-    groups = [(lab, pos[ix]) for lab, ix in
-              keys.loc[valid].groupby(group_cols, sort=False, observed=True, dropna=False).indices.items()]
-    columns, qc_rows = {}, []
-    meta = adata.uns.setdefault('distance_to_metadata', {})
-    for ref in refs:
-        safe = _safe_ref_name(ref)
-        col = (f'distance_to_{safe}_um' if k == 1
-               else f'distance_to_{safe}_k{k}_mean_um')
-        dist = np.full(adata.n_obs, np.nan, dtype=np.float32)
-        for lab, ids in groups:
+    for col in (tech_key, sample_key, partition_key):
+        if col is not None and col in adata.obs and col not in group_cols:
+            group_cols.append(col)
+    key_data = adata.obs[group_cols].astype('string').apply(lambda s: s.str.strip())
+    valid_group = key_data.notna().all(axis=1) & key_data.ne('').all(axis=1)
+    valid_positions = np.flatnonzero(valid_group.to_numpy())
+    if not len(valid_positions):
+        raise ValueError('No cells with complete spatial grouping keys')
+    grouping = key_data.iloc[valid_positions]
+    # .indices are relative to grouping; convert to original AnnData positions.
+    groups = [(label, valid_positions[pos]) for label, pos in
+              grouping.groupby(group_cols, sort=False, observed=True).indices.items()]
+
+    qc_rows, columns = [], {}
+    metadata = adata.uns.setdefault('distance_to_metadata', {})
+    for ref, ref_safe in zip(refs, sanitized):
+        stem = f'distance_to_{ref_safe}' if k == 1 else f'distance_to_{ref_safe}_k{k}_mean'
+        col = f'{stem}_dbscan_um' if dbscan_filter else f'{stem}_um'
+        dest = np.full(adata.n_obs, np.nan, dtype=np.float32)
+        kept_mask = np.zeros(adata.n_obs, dtype=bool) if dbscan_filter else None
+        mask_col = f'{col}_reference_mask' if dbscan_filter and dbscan_save_mask else None
+        for label, ids in groups:
             ids = np.asarray(ids, dtype=np.int64)
-            ref_ids = ids[types[ids] == ref]
-            qry_ids = ids[types[ids] != ref]
-            dist[ref_ids] = 0.
-            n_calculated = 0
-            if len(ref_ids) >= k and len(qry_ids) > 0:
-                dd, _ = cKDTree(coords[ref_ids]).query(coords[qry_ids], k=int(k), workers=1)
-                dist[qry_ids] = np.asarray(dd if k == 1 else np.mean(dd, axis=1), dtype=np.float32)
-                n_calculated = len(qry_ids)
-            values = lab if isinstance(lab, tuple) else (lab,)
-            qc_rows.append(dict(zip(group_cols, map(str, values)),
-                                reference_type=ref, n_reference=len(ref_ids),
-                                n_query=len(qry_ids), n_query_with_distance=n_calculated,
-                                status='ok' if len(ref_ids) >= k else 'too_few_reference'))
-        adata.obs[col] = dist
-        meta[col] = dict(reference_type=ref, k=int(k), units='um',
-                         metric='nearest' if k == 1 else f'mean_of_nearest_{k}',
-                         group_keys=group_cols, same_type_value=0.,
-                         missing_reference_value='NaN', reference_celltype_key=celltype_key)
+            all_ref_ids = ids[types[ids] == ref]
+            query_ids = ids[types[ids] != ref]
+            dest[all_ref_ids] = 0.0  # Even excluded same-type cells retain semantic zero.
+            reference_ids = all_ref_ids
+            n_clusters_kept = 0
+            if dbscan_filter:
+                reference_ids = np.empty(0, dtype=np.int64)
+                if len(all_ref_ids) >= dbscan_min_samples:
+                    db = DBSCAN(eps=dbscan_eps_um, min_samples=int(dbscan_min_samples),
+                                algorithm='kd_tree', n_jobs=1)
+                    labels = db.fit_predict(coords[all_ref_ids])
+                    nonnoise = labels >= 0
+                    if nonnoise.any():
+                        sizes = np.bincount(labels[nonnoise])
+                        good_labels = np.flatnonzero(sizes >= dbscan_min_cluster_cells)
+                        keep = np.isin(labels, good_labels)
+                        n_clusters_kept = len(good_labels)
+                        if dbscan_core_only:
+                            core = np.zeros(len(all_ref_ids), dtype=bool)
+                            core[db.core_sample_indices_] = True
+                            keep &= core
+                        reference_ids = all_ref_ids[keep]
+                        if dbscan_save_mask:
+                            kept_mask[reference_ids] = True
+            elif len(all_ref_ids):
+                n_clusters_kept = np.nan  # No DBSCAN clustering performed.
+
+            n_computed = 0
+            if len(reference_ids) >= k and len(query_ids):
+                tree = cKDTree(coords[reference_ids])
+                distances, _ = tree.query(coords[query_ids], k=int(k), workers=1)
+                values = distances if k == 1 else np.asarray(distances).mean(axis=1)
+                dest[query_ids] = np.asarray(values, dtype=np.float32)
+                n_computed = len(query_ids)
+            sample_label = label if isinstance(label, tuple) else (label,)
+            record = dict(zip(group_cols, map(str, sample_label)))
+            qc_rows.append({**record, 'reference_type': ref, 'dbscan_filter': dbscan_filter,
+                            'n_reference_raw': len(all_ref_ids),
+                            'n_reference_kept': len(reference_ids),
+                            'n_reference_excluded': len(all_ref_ids) - len(reference_ids),
+                            'n_clusters_kept': n_clusters_kept,
+                            'n_query': len(query_ids), 'n_query_with_distance': n_computed,
+                            'status': 'ok' if len(reference_ids) >= k else 'too_few_reference'})
+        adata.obs[col] = dest
+        if mask_col is not None:
+            adata.obs[mask_col] = kept_mask
+        metadata[col] = {
+            'reference_type': ref, 'k': int(k), 'units': 'um',
+            'metric': 'nearest' if k == 1 else f'mean_of_nearest_{k}',
+            'group_keys': list(group_cols), 'same_type_value': 0.0,
+            'missing_reference_value': 'NaN', 'dbscan_filter': bool(dbscan_filter),
+        }
+        if dbscan_filter:
+            metadata[col].update({
+                'dbscan_eps_um': float(dbscan_eps_um),
+                'dbscan_min_samples': int(dbscan_min_samples),
+                'dbscan_min_cluster_cells': int(dbscan_min_cluster_cells),
+                'dbscan_core_only': bool(dbscan_core_only),
+            })
+            if mask_col is not None:
+                metadata[col]['reference_mask_col'] = mask_col
         columns[ref] = col
-        print(f'{ref} -> {col}: {np.count_nonzero(np.isfinite(dist) & (types != ref)):,} query distances')
+        n_finite = np.count_nonzero(np.isfinite(dest) & (types != ref))
+        print(f'{ref} -> {col}: non-reference distances={n_finite:,}')
     qc = pd.DataFrame(qc_rows)
     if qc_csv is not None:
-        filename = Path(qc_csv)
-        filename.parent.mkdir(parents=True, exist_ok=True)
-        qc.to_csv(filename, index=False)
+        dest_file = Path(qc_csv)
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        qc.to_csv(dest_file, index=False)
     return columns, qc
+
 
 
 def compare_distance_groups(
@@ -408,11 +491,11 @@ dbscan_core_only=False,)
 
 res_niche = compare_distance_groups(
     adata,
-    source_type="T/NK",
+    source_type=["iCAF",'myoCAF'],
     distance_col="distance_to_EPITHELIAL_k3_mean_um",
     sample_key="orig.ident",
     group_key="class",
-    celltype_key="leiden2_l1",
+    celltype_key="cellanno_l2",
     patient_key="orig.ident",
     stratify_key="NICHES",
     summary="median",
@@ -424,15 +507,55 @@ res_niche = compare_distance_groups(
 
 res_niche = compare_distance_groups(
     adata,
-    source_type="T/NK",
+    source_type=["iCAF",'myoCAF'],
     distance_col="distance_to_EPITHELIAL_k3_mean_um",
     sample_key="orig.ident",
     group_key="class",
-    celltype_key="leiden2_l1",
+    celltype_key="cellanno_l2",
     patient_key="orig.ident",
     summary="median",
     min_source_cells=10,
     min_replicates=3,
     plot=True,
     out_dir="Distance_results/no_Niche"
+)
+
+
+sample_col = "orig.ident"       # 样本列名
+group_col = "class"             # 原始分组列名
+new_group_col = "neuroendocrine_type" # 新生成的分类列名 (写入 adata.obs)
+l1_col = "leiden2_l1"
+l2_col = "cellanno_l2"
+
+# 定义映射字典：NEC -> NE，AC 和 Stemness -> non_NE
+neuro_map = {
+    "NEC": "NE",
+    "AC": "non_NE",
+    "Stemness": "non_NE"
+}
+
+# 写入 adata.obs
+adata.obs[new_group_col] = (
+    adata.obs[group_col].astype(str)
+    .map(neuro_map)
+    .astype("category")
+)
+
+print("adata.obs['neuroendocrine_type'] 细胞数量统计：")
+print(adata.obs[new_group_col].value_counts(dropna=False))
+
+res_niche = compare_distance_groups(
+    adata,
+    source_type=["iCAF",'myoCAF'],
+    distance_col="distance_to_EPITHELIAL_k3_mean_dbscan_um",
+    sample_key="orig.ident",
+    group_key="neuroendocrine_type",
+    celltype_key="cellanno_l2",
+    patient_key="orig.ident",
+    stratify_key="NICHES",
+    summary="median",
+    min_source_cells=10,
+    min_replicates=3,
+    plot=True,
+    out_dir="Distance_results/By_Niche"
 )
