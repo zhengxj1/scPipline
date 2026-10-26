@@ -17,104 +17,114 @@ def _cell_labels(s):
 def _safe_ref_name(x):
     return re.sub(r'[^0-9A-Z]+', '_', str(x).upper()).strip('_')
 
+
+def _fdr(df):
+    df = df.copy()
+    if df.empty:
+        df['p_adj'] = pd.Series(dtype=float)
+        return df
+    df['p_adj'] = np.nan
+    keep = df['p_raw'].notna()
+    if keep.any():
+        df.loc[keep, 'p_adj'] = multipletests(df.loc[keep, 'p_raw'].to_numpy(), method='fdr_bh')[1]
+    return df
+
+
+def _sig(p):
+    if pd.isna(p): return 'NA'
+    if p < .001: return '***'
+    if p < .01: return '**'
+    if p < .05: return '*'
+    return 'ns'
+
+
 def calculate_distance_to_types(
     adata, reference_types='all', sample_key='orig.ident',
     celltype_key='celltype', spatial_key='spatial_um',
-    tech_key='tech', partition_key='auto', k=1,
-    qc_csv=None,
+    tech_key='tech', partition_key='auto', k=1, qc_csv=None,
 ):
-    """Per cell: nearest-k distance to reference cell types within independent spatial partitions.
+    """Compute the mean of k closest reference-type distances per cell (microns).
 
-    reference_types='all', e.g. 'T/NK', or ['T/NK', 'FIBRO'].
-    k=1: nearest distance. k>1: MEAN of k nearest reference distances.
-    Same-reference cells are assigned 0 by definition (do not use them in statistical tests).
-    Missing reference in a partition, or fewer than k references: non-reference cells get NaN.
-    The number of spatially independent partitions is determined by tech/sample/FOV keys.
+    Reference cells get artificial 0; never include those zeros in source tests.
+    Missing or insufficient references in a partition yield NaN for query cells.
     """
     if not isinstance(k, (int, np.integer)) or k < 1:
         raise ValueError('k must be a positive integer')
     if not adata.obs_names.is_unique:
         raise ValueError('obs_names must be unique')
-    required = [sample_key, celltype_key]
-    missing = [x for x in required if x not in adata.obs]
-    if missing:
-        raise KeyError(f'Missing obs columns: {missing}')
+    for x in (sample_key, celltype_key):
+        if x not in adata.obs:
+            raise KeyError(f'Missing obs[{x!r}]')
     if spatial_key not in adata.obsm:
         raise KeyError(f'Missing obsm[{spatial_key!r}]')
     coords = np.asarray(adata.obsm[spatial_key], dtype=np.float64)
-    if coords.shape[0] != adata.n_obs or coords.ndim != 2 or coords.shape[1] < 2:
+    if coords.ndim != 2 or coords.shape[0] != adata.n_obs or coords.shape[1] < 2:
         raise ValueError('Spatial coordinates must have shape (n_cells, >=2)')
     coords = coords[:, :2]
     if not np.isfinite(coords).all():
-        raise ValueError('Spatial coordinates contain NaN or infinity')
-
-    types = _cell_labels(adata.obs[celltype_key]).to_numpy(dtype=str)
+        raise ValueError('Spatial coordinates contain non-finite values')
+    types = _cell_labels(adata.obs[celltype_key]).fillna('<NA>').to_numpy(dtype=str)
     all_types = sorted(pd.unique(types).tolist())
-    if reference_types == 'all':
-        refs = [x for x in all_types if x not in ('<NA>', 'UNKNOWN', 'NAN', 'NONE', '')]
+    if isinstance(reference_types, str) and reference_types.lower() == 'all':
+        refs = [t for t in all_types if t not in ('<NA>', 'UNKNOWN', 'NAN', 'NONE', '')]
     else:
-        refs = [reference_types] if isinstance(reference_types, str) else list(reference_types)
-        refs = [str(x).strip().upper() for x in refs]
+        refs = ([reference_types] if isinstance(reference_types, str)
+                else list(reference_types))
+        refs = [str(v).strip().upper() for v in refs]
     if not refs or len(set(refs)) != len(refs):
         raise ValueError('reference_types is empty or has duplicates')
     invalid = set(refs) - set(all_types)
     if invalid:
-        raise ValueError(f'Reference types not found: {sorted(invalid)}; existing: {all_types}')
-    sanitized = [_safe_ref_name(x) for x in refs]
-    if len(set(sanitized)) != len(sanitized):
-        raise ValueError('Reference types collide after column-name sanitization')
-
+        raise ValueError(f'Reference types not found: {sorted(invalid)}; available: {all_types}')
+    if len({_safe_ref_name(ref) for ref in refs}) != len(refs):
+        raise ValueError('Reference names collide after sanitization')
     if partition_key == 'auto':
         partition_key = 'spatial_group' if 'spatial_group' in adata.obs else None
     group_cols = []
-    for col in (tech_key, sample_key, partition_key):
-        if col is not None and col in adata.obs and col not in group_cols:
-            group_cols.append(col)
-    if sample_key not in group_cols:
-        raise ValueError('sample_key must be in the spatial grouping keys')
-    key_data = adata.obs[group_cols].astype('string').apply(lambda s: s.str.strip())
-    valid_group = key_data.notna().all(axis=1) & key_data.ne('').all(axis=1)
-    grouping = key_data.loc[valid_group]
-    valid_positions = np.flatnonzero(valid_group.to_numpy())
-    # groupby.indices are positions within `grouping`, not necessarily adata positions
-    groups = [(label, valid_positions[pos]) for label, pos in grouping.groupby(group_cols, sort=False, observed=True).indices.items()]
-
-    qc_rows, columns = [], {}
-    metadata = adata.uns.setdefault('distance_to_metadata', {})
-    for ref, ref_safe in zip(refs, sanitized):
-        col = f'distance_to_{ref_safe}_um' if k == 1 else f'distance_to_{ref_safe}_k{k}_mean_um'
-        dest = np.full(adata.n_obs, np.nan, dtype=np.float32)
-        for label, ids in groups:
+    for name in (tech_key, sample_key, partition_key):
+        if name is not None and name in adata.obs and name not in group_cols:
+            group_cols.append(name)
+    keys = adata.obs[group_cols].astype('string').apply(lambda s: s.str.strip())
+    valid = keys.notna().all(axis=1) & keys.ne('').all(axis=1)
+    pos = np.flatnonzero(valid.to_numpy())
+    groups = [(lab, pos[ix]) for lab, ix in
+              keys.loc[valid].groupby(group_cols, sort=False, observed=True, dropna=False).indices.items()]
+    columns, qc_rows = {}, []
+    meta = adata.uns.setdefault('distance_to_metadata', {})
+    for ref in refs:
+        safe = _safe_ref_name(ref)
+        col = (f'distance_to_{safe}_um' if k == 1
+               else f'distance_to_{safe}_k{k}_mean_um')
+        dist = np.full(adata.n_obs, np.nan, dtype=np.float32)
+        for lab, ids in groups:
             ids = np.asarray(ids, dtype=np.int64)
-            reference_ids = ids[types[ids] == ref]
-            query_ids = ids[types[ids] != ref]
-            dest[reference_ids] = 0.0
-            n_computed = 0
-            if len(reference_ids) >= k and len(query_ids):
-                tree = cKDTree(coords[reference_ids])
-                distances, _ = tree.query(coords[query_ids], k=int(k), workers=1)
-                values = distances if k == 1 else np.asarray(distances).mean(axis=1)
-                dest[query_ids] = np.asarray(values, dtype=np.float32)
-                n_computed = len(query_ids)
-            sample_label = label if isinstance(label, tuple) else (label,)
-            record = dict(zip(group_cols, map(str, sample_label)))
-            qc_rows.append({**record, 'reference_type': ref,
-                            'n_reference': len(reference_ids), 'n_query': len(query_ids),
-                            'n_query_with_distance': n_computed,
-                            'status': 'ok' if len(reference_ids) >= k else 'too_few_reference'})
-        adata.obs[col] = dest
-        metadata[col] = dict(reference_type=ref, k=int(k), units='um',
-                             metric='nearest' if k == 1 else f'mean_of_nearest_{k}',
-                             group_keys=group_cols, same_type_value=0.0,
-                             missing_reference_value='NaN')
+            ref_ids = ids[types[ids] == ref]
+            qry_ids = ids[types[ids] != ref]
+            dist[ref_ids] = 0.
+            n_calculated = 0
+            if len(ref_ids) >= k and len(qry_ids) > 0:
+                dd, _ = cKDTree(coords[ref_ids]).query(coords[qry_ids], k=int(k), workers=1)
+                dist[qry_ids] = np.asarray(dd if k == 1 else np.mean(dd, axis=1), dtype=np.float32)
+                n_calculated = len(qry_ids)
+            values = lab if isinstance(lab, tuple) else (lab,)
+            qc_rows.append(dict(zip(group_cols, map(str, values)),
+                                reference_type=ref, n_reference=len(ref_ids),
+                                n_query=len(qry_ids), n_query_with_distance=n_calculated,
+                                status='ok' if len(ref_ids) >= k else 'too_few_reference'))
+        adata.obs[col] = dist
+        meta[col] = dict(reference_type=ref, k=int(k), units='um',
+                         metric='nearest' if k == 1 else f'mean_of_nearest_{k}',
+                         group_keys=group_cols, same_type_value=0.,
+                         missing_reference_value='NaN', reference_celltype_key=celltype_key)
         columns[ref] = col
-        print(f'{ref} -> {col}: non-reference distances={np.count_nonzero(np.isfinite(dest) & (types != ref)):,}')
+        print(f'{ref} -> {col}: {np.count_nonzero(np.isfinite(dist) & (types != ref)):,} query distances')
     qc = pd.DataFrame(qc_rows)
     if qc_csv is not None:
-        dest_file = Path(qc_csv)
-        dest_file.parent.mkdir(parents=True, exist_ok=True)
-        qc.to_csv(dest_file, index=False)
+        filename = Path(qc_csv)
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        qc.to_csv(filename, index=False)
     return columns, qc
+
 
 def compare_distance_groups(
     adata, source_type, distance_col, group_key='tma_IHC',
@@ -123,179 +133,268 @@ def compare_distance_groups(
     summary='median', min_source_cells=10, min_replicates=3,
     paired=False, group_order=None, alpha=0.05,
     show_ns=False, out_dir='distance_group_analysis', plot=True,
+    compare_sources_within_group=True,
 ):
-    """Summarize cell distances within spots; test on spots or independent patients.
+    """Analyze one or multiple query types independently against ONE distance column.
 
-    Use patient_key if patients can contribute multiple spots. If paired=True,
-    two or more groups must share matched patient IDs.
-    Optional stratify_key can be e.g. 'NICHES' or 'tissue_region'.
-    Distances are computed from the full spatial partition, NOT only within a stratum.
+    source_type: e.g. 'iCAF' or ['iCAF', 'myoCAF'].
+    - Omnibus/pairwise: compare clinical groups within each source_type x niche.
+    - source_pairwise: compare source types within the SAME patient and group
+      (paired Wilcoxon), when multiple query types are provided.
+    - Multiple-testing: BH correction across all source_type x niche in each
+      family (omnibus, clinical pairwise, source pairwise) separately.
+    - Values are aggregated from cells to spots, then to patients if specified.
     """
-    source_type = source_type.strip().upper()
+    raw_sources = ([source_type] if isinstance(source_type, str) else list(source_type))
+    sources = [str(v).strip().upper() for v in raw_sources]
+    if not sources or any(not s for s in sources) or len(sources) != len(set(sources)):
+        raise ValueError('source_type must be a non-empty string or unique list of labels')
+    if distance_col.endswith('_reference_mask'):
+        raise ValueError('distance_col is a boolean reference mask, not a distance column')
     required = [sample_key, celltype_key, group_key, distance_col]
-    if patient_key is not None: required.append(patient_key)
-    if stratify_key is not None: required.append(stratify_key)
-    for col in required:
-        if col not in adata.obs: raise KeyError(f'Missing obs[{col!r}]')
+    if patient_key is not None:
+        required.append(patient_key)
+    if stratify_key is not None:
+        required.append(stratify_key)
+    for name in required:
+        if name not in adata.obs:
+            raise KeyError(f'Missing obs[{name!r}]')
     if summary not in ('median', 'mean'):
         raise ValueError('summary must be median or mean')
     if min_source_cells < 1 or min_replicates < 2:
-        raise ValueError('min_source_cells >=1 and min_replicates >=2')
-    params = adata.uns.get('distance_to_metadata', {}).get(distance_col, {})
-    if source_type == params.get('reference_type'):
-        raise ValueError('Source equals reference type: its stored zeros are artificial. Choose a different source_type.')
-    data = pd.DataFrame(index=adata.obs_names)
-    data['source'] = _cell_labels(adata.obs[celltype_key]).to_numpy()
-    data['sample'] = adata.obs[sample_key].astype('string').str.strip().to_numpy()
-    if tech_key is not None and tech_key in adata.obs:
-        tech = adata.obs[tech_key].astype('string').str.strip().to_numpy()
-        data['spot'] = pd.Series(tech, index=data.index).astype('string') + '__' + data['sample'].astype('string')
-    else:
-        data['spot'] = data['sample']
-    data['patient_id'] = (data['spot'] if patient_key is None
-                          else adata.obs[patient_key].astype('string').str.strip().to_numpy())
-    data['group'] = adata.obs[group_key].astype('string').str.strip().to_numpy()
-    data['niche'] = ('ALL' if stratify_key is None else adata.obs[stratify_key].astype('string').to_numpy())
-    data['distance_um'] = pd.to_numeric(adata.obs[distance_col], errors='coerce').to_numpy()
-    for c in ('spot', 'patient_id', 'group'):
-        data[c] = data[c].mask(data[c].astype('string').eq(''))
-    data = data.dropna(subset=['spot', 'patient_id', 'group'])
-    # A spot should have one known patient/group even if filtering a particular source cell type.
-    meta = data[['spot', 'patient_id', 'group']].drop_duplicates()
-    if meta.groupby('spot', observed=True).size().max() > 1:
-        raise ValueError('Conflicting patient ID or clinical group within at least one spot')
+        raise ValueError('min_source_cells >= 1 and min_replicates >= 2')
+    if not pd.api.types.is_numeric_dtype(adata.obs[distance_col]):
+        raise TypeError('distance_col must contain numeric distance values')
+    if pd.api.types.is_bool_dtype(adata.obs[distance_col]):
+        raise TypeError('distance_col is boolean; use the numeric distance column')
+    ref = adata.uns.get('distance_to_metadata', {}).get(distance_col, {}).get('reference_type')
+    if ref is not None and ref in sources:
+        raise ValueError(f'Query source {ref} equals its reference; zeros are artificial')
 
-    sub = data.loc[(data['source'] == source_type) & data['niche'].notna()].copy()
-    if sub.empty: raise ValueError(f'No cells of type {source_type}')
-    gg = sub.groupby(['spot', 'patient_id', 'group', 'niche'], observed=True)
-    spot = gg['distance_um'].agg(n_source='size', n_valid='count',
-                                  median_distance_um='median', mean_distance_um='mean').reset_index()
-    spot['pass_qc'] = (spot.n_source >= min_source_cells) & (spot.n_valid >= min_source_cells)
-    metric = f'{summary}_distance_um'
-    accepted = spot.loc[spot.pass_qc].copy()
+    obs = adata.obs
+    src_values = _cell_labels(obs[celltype_key]).fillna('<NA>').to_numpy(dtype=str)
+    available = set(src_values)
+    missing_sources = set(sources) - available
+    if missing_sources:
+        raise ValueError(f'Query cell types not found: {sorted(missing_sources)}. Available: {sorted(available)}')
+    # Build a positional table (no fragile index alignment if barcodes are duplicated/reshuffled).
+    sample = obs[sample_key].astype('string').str.strip().reset_index(drop=True)
+    if tech_key is not None and tech_key in obs:
+        tech = obs[tech_key].astype('string').str.strip().reset_index(drop=True)
+        spot = tech + '__' + sample
+    else:
+        spot = sample
+    patient = (spot if patient_key is None else
+               obs[patient_key].astype('string').str.strip().reset_index(drop=True))
+    strata = (pd.Series('ALL', index=np.arange(adata.n_obs), dtype='string')
+              if stratify_key is None else
+              obs[stratify_key].astype('string').str.strip().reset_index(drop=True))
+    data = pd.DataFrame({
+        'source_type': src_values,
+        'sample': sample,
+        'spot': spot,
+        'patient_id': patient,
+        'group': obs[group_key].astype('string').str.strip().reset_index(drop=True),
+        'niche': strata,
+        'distance_um': pd.to_numeric(obs[distance_col], errors='coerce').reset_index(drop=True),
+    })
+    for col in ('spot', 'patient_id', 'group', 'niche'):
+        data[col] = data[col].mask(data[col].astype('string').eq(''))
+    data = data.dropna(subset=['spot', 'patient_id', 'group', 'niche'])
+    # Spot-level clinical metadata must be consistent across all cell types.
+    spot_meta = data[['spot', 'patient_id', 'group']].drop_duplicates()
+    if spot_meta.groupby('spot', observed=True).size().max() > 1:
+        raise ValueError('Conflicting patient or clinical group within a spot')
+    sub = data[data.source_type.isin(sources)].copy()
+    if sub.empty:
+        raise ValueError('No requested source cells with valid sample/group/stratum metadata')
+    spot_result = sub.groupby(
+        ['source_type', 'spot', 'patient_id', 'group', 'niche'], observed=True
+    )['distance_um'].agg(
+        n_source='size', n_valid='count', median_distance_um='median',
+        mean_distance_um='mean'
+    ).reset_index()
+    spot_result['pass_qc'] = ((spot_result.n_source >= min_source_cells)
+                              & (spot_result.n_valid >= min_source_cells))
+    accepted = spot_result[spot_result.pass_qc].copy()
     if accepted.empty:
-        raise ValueError('No spot passes min_source_cells QC: lower threshold or check missing target cells')
-    pp = accepted.groupby(['patient_id', 'group', 'niche'], observed=True).agg(
-        distance_um=(metric, summary), n_spots=('spot', 'nunique'),
-        n_source=('n_source', 'sum'), n_valid=('n_valid', 'sum')).reset_index()
-    if group_order is None:
-        group_order = sorted(pp['group'].astype(str).unique())
-    else:
-        group_order = list(map(str, group_order))
-        if set(group_order) != set(pp['group']):
-            raise ValueError('group_order must contain all observed clinical groups exactly once')
+        raise ValueError('No source/spot/niche passed QC. Check n_valid and min_source_cells')
+    patient_result = accepted.groupby(
+        ['source_type', 'patient_id', 'group', 'niche'], observed=True
+    ).agg(distance_um=(f'{summary}_distance_um', summary),
+          n_spots=('spot', 'nunique'), n_source=('n_source', 'sum'),
+          n_valid=('n_valid', 'sum')).reset_index()
+    seen_groups = sorted(patient_result['group'].astype(str).unique())
+    group_order = seen_groups if group_order is None else list(map(str, group_order))
+    if set(group_order) != set(seen_groups) or len(group_order) != len(set(group_order)):
+        raise ValueError(f'group_order must match groups in QC-passing data: {seen_groups}')
     if len(group_order) < 2:
-        raise ValueError('At least two groups required for comparison')
-    if not paired and pp.groupby('patient_id')['group'].nunique().gt(1).any():
-        raise ValueError('A patient appears in multiple groups. Use paired=True or revise patient/group data.')
+        raise ValueError('At least two clinical groups must pass QC')
+    if not paired and patient_result.groupby('patient_id', observed=True)['group'].nunique().gt(1).any():
+        raise ValueError('Patient appears in multiple clinical groups; use paired=True if truly matched')
 
-    kw_rows, pair_rows = [], []
-    niches = sorted(pp['niche'].astype(str).unique())
-    for niche in niches:
-        dat = pp.loc[pp['niche'] == niche]
-        vectors = {g: dat.loc[dat['group'] == g, 'distance_um'].to_numpy(dtype=float) for g in group_order}
-        if paired:
-            piv = dat.pivot(index='patient_id', columns='group', values='distance_um')
-            complete = piv.reindex(columns=group_order).dropna()
-            n = len(complete)
-            if n >= min_replicates:
-                if len(group_order) == 2:
-                    diff = complete[group_order[1]].to_numpy() - complete[group_order[0]].to_numpy()
-                    p_kw = 1.0 if np.allclose(diff, 0) else float(wilcoxon(diff).pvalue)
-                    test_name = 'Wilcoxon paired'
-                else:
-                    arrays = [complete[g].to_numpy() for g in group_order]
-                    p_kw = 1.0 if np.allclose(np.ptp(np.vstack(arrays), axis=0), 0) else float(friedmanchisquare(*arrays).pvalue)
-                    test_name = 'Friedman paired'
-            else:
-                p_kw, test_name = np.nan, 'paired insufficient'
-            kw_rows.append(dict(niche=niche, test=test_name, n_complete=n, p_raw=p_kw))
-        else:
-            if min(len(a) for a in vectors.values()) >= min_replicates:
-                arrays = list(vectors.values())
-                all_values = np.concatenate(arrays)
-                p_kw = 1.0 if np.allclose(all_values, all_values[0]) else float(kruskal(*arrays).pvalue)
-            else: p_kw = np.nan
-            kw_rows.append(dict(niche=niche, test='Kruskal-Wallis',
-                                n_complete=np.nan, p_raw=p_kw,
-                                **{f'n_{g}':len(vectors[g]) for g in group_order}))
-        for g1, g2 in combinations(group_order, 2):
+    kw_rows, group_pair_rows = [], []
+    niches = sorted(patient_result.niche.astype(str).unique())
+    for source in sources:
+        for niche in niches:
+            d = patient_result[(patient_result.source_type == source)
+                               & (patient_result.niche == niche)]
+            if d.empty:
+                continue
+            vectors = {g: d.loc[d.group == g, 'distance_um'].to_numpy(dtype=float)
+                       for g in group_order}
             if paired:
-                pairs = dat.loc[dat['group'].isin([g1,g2])].pivot(index='patient_id', columns='group', values='distance_um')
-                pairs = pairs.reindex(columns=[g1,g2]).dropna()
-                x, y = pairs[g1].to_numpy(), pairs[g2].to_numpy()
-                diff = y - x
-                p = (1.0 if np.allclose(diff, 0) else float(wilcoxon(diff).pvalue)) if len(x) >= min_replicates else np.nan
+                wide = d.pivot(index='patient_id', columns='group', values='distance_um')
+                complete = wide.reindex(columns=group_order).dropna()
+                n_complete = len(complete)
+                if n_complete < min_replicates:
+                    kw_p, test = np.nan, 'paired insufficient'
+                elif len(group_order) == 2:
+                    diff = complete[group_order[1]].to_numpy() - complete[group_order[0]].to_numpy()
+                    kw_p = 1. if np.allclose(diff, 0) else float(wilcoxon(diff).pvalue)
+                    test = 'Wilcoxon paired'
+                else:
+                    vals = [complete[g].to_numpy() for g in group_order]
+                    kw_p = (1. if np.allclose(np.ptp(np.vstack(vals), axis=0), 0)
+                            else float(friedmanchisquare(*vals).pvalue))
+                    test = 'Friedman paired'
             else:
-                x, y = vectors[g1], vectors[g2]
-                p = (float(mannwhitneyu(x,y, alternative='two-sided').pvalue)
-                     if min(len(x), len(y)) >= min_replicates else np.nan)
-            pair_rows.append(dict(niche=niche, group1=g1, group2=g2,
-                                  n1=len(x), n2=len(y),
-                                  median1=float(np.median(x)) if len(x) else np.nan,
-                                  median2=float(np.median(y)) if len(y) else np.nan,
-                                  delta_median_um=float(np.median(y)-np.median(x)) if len(x) and len(y) else np.nan,
-                                  p_raw=p))
-    kw_df = pd.DataFrame(kw_rows)
-    pair_df = pd.DataFrame(pair_rows)
-    for df in (kw_df, pair_df):
-        df['p_adj'] = np.nan
-        mask = df.p_raw.notna()
-        if mask.any():
-            df.loc[mask, 'p_adj'] = multipletests(df.loc[mask, 'p_raw'], method='fdr_bh')[1]
-    def p_to_star(p):
-        if pd.isna(p): return 'NA'
-        if p < .001: return '***'
-        if p < .01: return '**'
-        if p < .05: return '*'
-        return 'ns'
-    pair_df['significance'] = pair_df['p_adj'].map(p_to_star)
+                n_complete = np.nan
+                if min(map(len, vectors.values())) < min_replicates:
+                    kw_p = np.nan
+                else:
+                    vals = np.concatenate(list(vectors.values()))
+                    kw_p = (1. if np.allclose(vals, vals[0]) else
+                            float(kruskal(*vectors.values()).pvalue))
+                test = 'Kruskal-Wallis'
+            kw_rows.append(dict(source_type=source, niche=niche, test=test,
+                                n_complete=n_complete, p_raw=kw_p,
+                                **{f'n_{g}': len(vectors[g]) for g in group_order}))
+            for g1, g2 in combinations(group_order, 2):
+                if paired:
+                    wide = d[d.group.isin([g1, g2])].pivot(
+                        index='patient_id', columns='group', values='distance_um')
+                    wide = wide.reindex(columns=[g1, g2]).dropna()
+                    x = wide[g1].to_numpy(dtype=float)
+                    y = wide[g2].to_numpy(dtype=float)
+                    diffs = y - x
+                    p = (np.nan if len(x) < min_replicates else
+                         (1. if np.allclose(diffs, 0) else float(wilcoxon(diffs).pvalue)))
+                else:
+                    x, y = vectors[g1], vectors[g2]
+                    p = (np.nan if min(len(x), len(y)) < min_replicates else
+                         float(mannwhitneyu(x, y, alternative='two-sided').pvalue))
+                group_pair_rows.append(dict(source_type=source, niche=niche,
+                                            group1=g1, group2=g2,
+                                            n1=len(x), n2=len(y),
+                                            median1=float(np.median(x)) if len(x) else np.nan,
+                                            median2=float(np.median(y)) if len(y) else np.nan,
+                                            delta_median_um=(float(np.median(y)-np.median(x))
+                                                             if len(x) and len(y) else np.nan),
+                                            p_raw=p))
+    omnibus = _fdr(pd.DataFrame(kw_rows))
+    pairwise = _fdr(pd.DataFrame(group_pair_rows))
+    pairwise['significance'] = pairwise['p_adj'].map(_sig)
+
+    # Compare iCAF against myoCAF on matched patients *within* each group.
+    source_pair_rows = []
+    if compare_sources_within_group and len(sources) > 1:
+        for niche in niches:
+            for group in group_order:
+                dd = patient_result[(patient_result.niche == niche)
+                                    & (patient_result.group == group)]
+                pivot = dd.pivot(index='patient_id', columns='source_type', values='distance_um')
+                for src1, src2 in combinations(sources, 2):
+                    paired_obs = pivot.reindex(columns=[src1, src2]).dropna()
+                    x = paired_obs[src1].to_numpy(dtype=float)
+                    y = paired_obs[src2].to_numpy(dtype=float)
+                    differences = y - x
+                    p = (np.nan if len(x) < min_replicates else
+                         (1. if np.allclose(differences, 0) else float(wilcoxon(differences).pvalue)))
+                    source_pair_rows.append({
+                        'niche': niche, 'group': group,
+                        'source1': src1, 'source2': src2,
+                        'n_matched_patients': len(x),
+                        'median_source1_um': float(np.median(x)) if len(x) else np.nan,
+                        'median_source2_um': float(np.median(y)) if len(y) else np.nan,
+                        'median_paired_delta_um': (float(np.median(differences))
+                                                   if len(differences) else np.nan),
+                        'test': 'Wilcoxon paired', 'p_raw': p,
+                    })
+    source_pairwise = _fdr(pd.DataFrame(source_pair_rows))
+    if not source_pairwise.empty:
+        source_pairwise['significance'] = source_pairwise['p_adj'].map(_sig)
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    spot.to_csv(out/'spot_distances_QC.csv', index=False)
-    pp.to_csv(out/'patient_distances.csv', index=False)
-    kw_df.to_csv(out/'Distance_KW_FDR.csv', index=False)
-    pair_df.to_csv(out/'Distance_pairwise_FDR.csv', index=False)
+    spot_result.to_csv(out / 'spot_distances_QC.csv', index=False)
+    patient_result.to_csv(out / 'patient_distances.csv', index=False)
+    omnibus.to_csv(out / 'Distance_KW_FDR.csv', index=False)
+    pairwise.to_csv(out / 'Distance_group_pairwise_FDR.csv', index=False)
+    source_pairwise.to_csv(out / 'Distance_source_pairwise_FDR.csv', index=False)
 
     if plot:
-        ncol = min(4, len(niches))
-        nrow = int(np.ceil(len(niches)/ncol))
-        fig, axes = plt.subplots(nrow, ncol, figsize=(4*ncol, 4.3*nrow), squeeze=False)
-        pal = dict(zip(group_order, sns.color_palette('Set2', len(group_order))))
-        for i, niche in enumerate(niches):
-            ax = axes.flat[i]
-            d = pp.loc[pp.niche == niche]
-            sns.boxplot(data=d, x='group', y='distance_um', order=group_order, hue='group',
-                        palette=pal, dodge=False, showfliers=False, width=.55, linewidth=1.1,
-                        boxprops={'alpha':.65}, ax=ax)
-            if ax.get_legend() is not None: ax.get_legend().remove()
-            sns.stripplot(data=d, x='group', y='distance_um', order=group_order,
-                          color='#253241', size=4, jitter=.15, alpha=.8, ax=ax)
-            top = max(float(d.distance_um.max()), 1)
-            step = max(top*.12, 1.0)
-            height = top + step
-            bars = pair_df.loc[(pair_df.niche == niche) & ((pair_df.p_adj < alpha) | show_ns)]
-            for _, row in bars.iterrows():
-                a, b = group_order.index(row.group1), group_order.index(row.group2)
-                ax.plot([a,a,b,b], [height, height+step*.25, height+step*.25,height], lw=1.1, c='black')
-                ax.text((a+b)/2, height+step*.32, f'{row.significance}  q={row.p_adj:.2g}',
-                        ha='center', va='bottom', fontsize=8)
-                height += step*1.7
-            ax.set_ylim(bottom=0, top=max(height,top+step))
-            kw_p = kw_df.loc[kw_df.niche == niche, 'p_adj'].iloc[0]
-            ax.set_title(f'{niche} | omnibus q={kw_p:.2g}' if pd.notna(kw_p) else f'{niche} | insufficient n')
-            ax.set_xlabel('')
-            ax.set_ylabel('Distance (μm)')
-            ax.tick_params(axis='x', rotation=25)
-            ax.spines[['top','right']].set_visible(False)
-        for ax in axes.flat[len(niches):]: ax.set_visible(False)
-        fig.suptitle(f'{source_type} → {distance_col}', y=1.01, fontsize=13)
-        fig.tight_layout()
-        fig.savefig(out/'Distance_group_boxplots.pdf', bbox_inches='tight')
-        plt.show(); plt.close(fig)
-    return {'spot':spot, 'patient':pp, 'omnibus':kw_df, 'pairwise':pair_df,
-            'stratify_key':stratify_key, 'group_key':group_key}
+        colors = dict(zip(group_order, sns.color_palette('Set2', len(group_order))))
+        for source in sources:
+            source_niches = [n for n in niches if
+                            ((patient_result.source_type == source)
+                             & (patient_result.niche == n)).any()]
+            if not source_niches:
+                continue
+            ncol = min(4, len(source_niches))
+            nrow = int(np.ceil(len(source_niches) / ncol))
+            fig, axes = plt.subplots(nrow, ncol, figsize=(4.2*ncol, 4.3*nrow), squeeze=False)
+            for i, niche in enumerate(source_niches):
+                ax = axes.flat[i]
+                d = patient_result[(patient_result.source_type == source)
+                                   & (patient_result.niche == niche)]
+                sns.boxplot(data=d, x='group', y='distance_um', order=group_order,
+                            hue='group', palette=colors, dodge=False,
+                            showfliers=False, width=.55, linewidth=1.1,
+                            boxprops={'alpha': .65}, ax=ax)
+                if ax.get_legend() is not None:
+                    ax.get_legend().remove()
+                sns.stripplot(data=d, x='group', y='distance_um', order=group_order,
+                              color='#253241', size=4, jitter=.15, alpha=.8, ax=ax)
+                ymax = max(float(d.distance_um.max()), 1.)
+                step = max(ymax*.12, 1.)
+                height = ymax + step
+                annotations = pairwise[(pairwise.source_type == source)
+                                       & (pairwise.niche == niche)
+                                       & ((pairwise.p_adj < alpha) | show_ns)]
+                for _, line in annotations.iterrows():
+                    i1, i2 = group_order.index(line.group1), group_order.index(line.group2)
+                    ax.plot([i1, i1, i2, i2], [height, height+step*.25,
+                                                height+step*.25, height], c='black', lw=1.)
+                    ax.text((i1+i2)/2, height+step*.35,
+                            f'{line.significance} q={line.p_adj:.2g}',
+                            ha='center', va='bottom', fontsize=8)
+                    height += 1.7*step
+                ax.set_ylim(bottom=0, top=max(height, ymax + step))
+                q_row = omnibus[(omnibus.source_type == source)
+                                & (omnibus.niche == niche)]
+                q = q_row.p_adj.iloc[0] if len(q_row) else np.nan
+                ax.set_title(f'{niche} | omnibus q={q:.2g}' if pd.notna(q)
+                             else f'{niche} | insufficient n')
+                ax.set_xlabel('')
+                ax.set_ylabel('Distance (μm)')
+                ax.tick_params(axis='x', rotation=25)
+                ax.spines[['top', 'right']].set_visible(False)
+            for ax in axes.flat[len(source_niches):]:
+                ax.set_visible(False)
+            fig.suptitle(f'{source} → {distance_col}', y=1.01, fontsize=13)
+            fig.tight_layout()
+            filename = ('Distance_group_boxplots.pdf' if len(sources) == 1
+                        else f'Distance_group_boxplots_{_safe_ref_name(source)}.pdf')
+            fig.savefig(out / filename, bbox_inches='tight')
+            plt.show()
+            plt.close(fig)
 
+    return {'spot': spot_result, 'patient': patient_result,
+            'omnibus': omnibus, 'pairwise': pairwise,
+            'source_pairwise': source_pairwise,
+            'stratify_key': stratify_key, 'group_key': group_key,
+            'source_types': sources}
 colmap, qc = calculate_distance_to_types(adata, reference_types='Epithelial', k=3,
    celltype_key='leiden2_l1', sample_key='orig.ident', spatial_key='spatial_um')
 
