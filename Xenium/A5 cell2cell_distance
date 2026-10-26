@@ -395,8 +395,15 @@ def compare_distance_groups(
             'source_pairwise': source_pairwise,
             'stratify_key': stratify_key, 'group_key': group_key,
             'source_types': sources}
+
 colmap, qc = calculate_distance_to_types(adata, reference_types='Epithelial', k=3,
-   celltype_key='leiden2_l1', sample_key='orig.ident', spatial_key='spatial_um')
+   celltype_key='leiden2_l1', sample_key='orig.ident', spatial_key='spatial_um',
+   dbscan_filter=True,
+    dbscan_eps_um=20.0,
+dbscan_min_samples=4,
+dbscan_min_cluster_cells=15,
+dbscan_core_only=False,)
+
 
 
 res_niche = compare_distance_groups(
