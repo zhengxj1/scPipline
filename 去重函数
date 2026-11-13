@@ -1,8 +1,0 @@
-meta_data_unique <- meta_data %>% 
-  distinct(Sample, .keep_all = TRUE)
-
-# 去重，保留每个Sample的第一行
-meta_data_unique <- meta_data[!duplicated(meta_data$Sample), ]
-
-
-
