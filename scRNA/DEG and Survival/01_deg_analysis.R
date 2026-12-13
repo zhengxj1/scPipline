@@ -960,9 +960,10 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   
   pb_padj_col <- if ("adj.P.Val" %in% names(pb_dt)) "adj.P.Val" else "FDR"
-  sc_sub <- sc_dt[, .(gene, cell_type, sc_log2FC = avg_log2FC, sc_padj = p_val_adj)]
+  sc_sub <- sc_dt[, .(gene, cell_type = as.character(cell_type), sc_log2FC = avg_log2FC, sc_padj = p_val_adj)]
   pb_sub <- pb_dt[, c("gene", "cell_type", "logFC", pb_padj_col), with = FALSE]
   data.table::setnames(pb_sub, c("gene", "cell_type", "pb_log2FC", "pb_padj"))
+  pb_sub[, cell_type := as.character(cell_type)]
   
   m_dt <- merge(sc_sub, pb_sub, by = c("gene", "cell_type"))
   m_dt <- m_dt[is.finite(sc_log2FC) & is.finite(pb_log2FC) & !is.na(sc_padj) & !is.na(pb_padj)]
@@ -985,9 +986,10 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
   
   stats_dt <- m_dt[, {
     valid_cor <- .N >= 3 && stats::sd(sc_log2FC) > 0 && stats::sd(pb_log2FC) > 0
-    r_p <- if (valid_cor) stats::cor(sc_log2FC, pb_log2FC, method = "pearson") else NA_real_
-    r_s <- if (valid_cor) stats::cor(sc_log2FC, pb_log2FC, method = "spearman") else NA_real_
-    n_up <- sum(status == "Both Up"); n_dn <- sum(status == "Both Down")
+    r_p  <- if (valid_cor) stats::cor(sc_log2FC, pb_log2FC, method = "pearson") else NA_real_
+    r_s  <- if (valid_cor) stats::cor(sc_log2FC, pb_log2FC, method = "spearman") else NA_real_
+    n_up <- sum(status == "Both Up")
+    n_dn <- sum(status == "Both Down")
     .(
       n_genes = .N, pearson_r = r_p, spearman_r = r_s,
       n_both_up = n_up, n_both_down = n_dn,
@@ -1016,11 +1018,25 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
   ncol_f <- min(3, n_ct)
   nrow_f <- ceiling(n_ct / ncol_f)
   
+  base_theme <- if (exists("theme_cns")) {
+    theme_cns(base_size = 9.5)
+  } else {
+    ggplot2::theme_classic(base_size = 9.5) +
+      ggplot2::theme(
+        plot.title       = ggplot2::element_text(face = "bold", size = 10.5, hjust = 0, color = "black"),
+        strip.background = ggplot2::element_blank(),
+        strip.text       = ggplot2::element_text(face = "bold", size = 9.5, color = "black"),
+        axis.text        = ggplot2::element_text(color = "black"),
+        axis.title       = ggplot2::element_text(face = "bold", color = "black")
+      )
+  }
+  
   p_scatter <- ggplot2::ggplot(m_dt, ggplot2::aes(x = sc_log2FC, y = pb_log2FC)) +
-    ggplot2::geom_hline(yintercept = c(-pb_logfc_cut, 0, pb_logfc_cut),
-                        linetype = c("dotted", "dashed", "dotted"), color = "grey65", linewidth = 0.35) +
-    ggplot2::geom_vline(xintercept = c(-sc_logfc_cut, 0, sc_logfc_cut),
-                        linetype = c("dotted", "dashed", "dotted"), color = "grey65", linewidth = 0.35) +
+    # 修复点：将 dashed 0 线与 dotted 阈值线拆开，确保每个图层 linetype 长度为 1
+    ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.4) +
+    ggplot2::geom_hline(yintercept = c(-pb_logfc_cut, pb_logfc_cut), linetype = "dotted", color = "grey65", linewidth = 0.35) +
+    ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.4) +
+    ggplot2::geom_vline(xintercept = c(-sc_logfc_cut, sc_logfc_cut), linetype = "dotted", color = "grey65", linewidth = 0.35) +
     ggplot2::geom_point(
       data = m_dt[!(status %in% c("Both Up", "Both Down"))],
       ggplot2::aes(color = status), size = 1.1, alpha = 0.45
@@ -1045,7 +1061,7 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
       x     = expression(bold("Single-cell log"[2]*"FC")),
       y     = bquote(bold("Pseudo-bulk ("*.(pb_label)*") log"[2]*"FC"))
     ) +
-    theme_cns(base_size = 9.5) +
+    base_theme +
     ggplot2::theme(
       panel.border    = ggplot2::element_rect(color = "black", fill = NA, linewidth = 0.55),
       axis.line       = ggplot2::element_blank(),
@@ -1053,21 +1069,32 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
     ) +
     ggplot2::guides(color = ggplot2::guide_legend(nrow = 1, override.aes = list(size = 2.6, alpha = 1)))
   
-  if (nrow(label_dt) > 0 && requireNamespace("ggrepel", quietly = TRUE)) {
-    p_scatter <- p_scatter + ggrepel::geom_text_repel(
-      data = label_dt, ggplot2::aes(label = gene, color = status),
-      size = 2.6, fontface = "italic", max.overlaps = 18,
-      segment.size = 0.25, segment.color = "grey40", min.segment.length = 0.1,
-      box.padding = 0.28, show.legend = FALSE
-    )
+  if (nrow(label_dt) > 0) {
+    if (requireNamespace("ggrepel", quietly = TRUE)) {
+      p_scatter <- p_scatter + ggrepel::geom_text_repel(
+        data = label_dt, ggplot2::aes(label = gene, color = status),
+        size = 2.6, fontface = "italic", max.overlaps = 18,
+        segment.size = 0.25, segment.color = "grey40", min.segment.length = 0.1,
+        box.padding = 0.28, show.legend = FALSE
+      )
+    } else {
+      p_scatter <- p_scatter + ggplot2::geom_text(
+        data = label_dt, ggplot2::aes(label = gene, color = status),
+        size = 2.6, fontface = "italic", vjust = -0.4, check_overlap = TRUE, show.legend = FALSE
+      )
+    }
   }
   
   if (isTRUE(show_plot)) print(p_scatter)
   pref_safe <- sanitize_filename(paste0(prefix, "_", pb_label))
-  save_cns_pdf(p_scatter, file.path(out_dir, paste0("Scatter_SC_vs_PB_", pref_safe, ".pdf")),
-               width = max(6.2, ncol_f * 3.8 + 0.8), height = max(4.6, nrow_f * 3.5 + 1.1))
+  ggplot2::ggsave(
+    file.path(out_dir, paste0("Scatter_SC_vs_PB_", pref_safe, ".pdf")),
+    plot = p_scatter, device = "pdf",
+    width = max(6.2, ncol_f * 3.8 + 0.8), height = max(4.6, nrow_f * 3.5 + 1.1),
+    useDingbats = FALSE
+  )
   
-  # 2) CNS 风格显著基因交集柱状图
+  # 显著基因交集柱状图
   bar_dt <- m_dt[status != "NS", .N, by = .(cell_type, status)]
   if (nrow(bar_dt) > 0) {
     p_bar <- ggplot2::ggplot(bar_dt, ggplot2::aes(x = cell_type, y = N, fill = status)) +
@@ -1078,12 +1105,16 @@ plot_sc_vs_pb_consistency <- function(sc_dt, pb_dt,
         title = paste0("DEG Concordance Summary (", pb_label, ") | ", prefix),
         x = NULL, y = "Number of Significant DEGs"
       ) +
-      theme_cns(base_size = 9.5) +
+      base_theme +
       ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, face = "bold"))
     
     if (isTRUE(show_plot)) print(p_bar)
-    save_cns_pdf(p_bar, file.path(out_dir, paste0("Barplot_Overlap_", pref_safe, ".pdf")),
-                 width = max(5.5, n_ct * 0.65 + 2.8), height = 4.2)
+    ggplot2::ggsave(
+      file.path(out_dir, paste0("Barplot_Overlap_", pref_safe, ".pdf")),
+      plot = p_bar, device = "pdf",
+      width = max(5.5, n_ct * 0.65 + 2.8), height = 4.2,
+      useDingbats = FALSE
+    )
   }
   
   conc_dt <- m_dt[status %in% c("Both Up", "Both Down")][order(cell_type, status, -(abs(sc_log2FC) + abs(pb_log2FC)))]
@@ -1802,7 +1833,349 @@ for (set_name in sets_run) {
 message(">>> 单细胞亚群 GSEA 曲线图已导出至: ", normalizePath(sc_curve_dir, mustWork = FALSE))
 
 
+# ==============================================================================
+# 12. fgsea Leading-Edge 核心驱动基因提取 + CNS 级 DotPlot 与表达热图 ----
+# ==============================================================================
 
+# --- 12.0 参数配置 ---
+LE_SETS_TO_PLOT     <- c("Hallmark")  # 要绘制的基因集名，如 c("Hallmark", "KEGG")；设 NULL 跑全部已有基因集
+LE_PADJ_CUT         <- 0.05           # 显著通路 padj 阈值
+LE_DIRECTION        <- "up"           # "up" = 仅取正向上调标志通路 (NES > 0)；"both" = 双向均取
+LE_TOP_PATHWAYS     <- 2              # 每个细胞类型自动选取 Top N 条显著通路
+LE_TOP_GENES_PER_PW <- 6              # 每条通路提取前 N 个最核心的 Leading-edge 基因
+LE_CUSTOM_PATHWAYS  <- NULL           # 可选：手动指定想展示的通路原名，如 c("HALLMARK_HYPOXIA", "HALLMARK_MYC_TARGETS_V1")
+LE_Z_LIMIT          <- 2.0            # Z-score 颜色截断上限 [-2, 2]
+
+# --- 12.1 环境对象检查与轻量辅助函数 ---
+stopifnot(
+  "未找到 fgsea_sc_res，请先运行第 8.1 节" = exists("fgsea_sc_res") && length(fgsea_sc_res) > 0
+)
+obj_use <- if (exists("seurat_obj")) seurat_obj else if (exists("scdata", envir = .GlobalEnv)) get("scdata", envir = .GlobalEnv) else stop("未找到 seurat_obj 或 scdata。")
+ct_col  <- if (exists("CELL_TYPE_COL")) CELL_TYPE_COL else stop("请先定义 CELL_TYPE_COL。")
+assay_u <- if (exists("ASSAY_NAME")) ASSAY_NAME else DefaultAssay(obj_use)
+out_dir_le <- file.path(if (exists("OUT_DIR")) OUT_DIR else "./DEG_Interactive_Results", "10_LeadingEdge_Expression")
+dir.create(out_dir_le, recursive = TRUE, showWarnings = FALSE)
+show_le_plots <- if (exists("SHOW_PLOTS")) SHOW_PLOTS else TRUE
+
+if (!exists("sanitize_filename")) {
+  sanitize_filename <- function(x) gsub("[^A-Za-z0-9._-]", "_", as.character(x))
+}
+if (!exists("get_color_palette")) {
+  get_color_palette <- function(groups, custom_colors = NULL) {
+    groups <- as.character(unique(groups))
+    npg <- c("#3C5488", "#E64B35", "#00A087", "#4DBBD5", "#F39B7F",
+             "#8491B4", "#91D1C2", "#B09C85", "#7E6148", "#6A4C93")
+    cols <- if (length(groups) <= length(npg)) npg[seq_along(groups)] else grDevices::colorRampPalette(npg)(length(groups))
+    stats::setNames(cols, groups)
+  }
+}
+
+#' 兼容 Seurat v4/v5 的大样本极速表达均值与检出比例计算（稀疏矩阵乘法）
+calc_group_expr_stats <- function(obj, features, group_by, assay = "RNA") {
+  is_v5 <- utils::packageVersion("Seurat") >= "5.0.0"
+  expr_mat <- if (is_v5) {
+    if (length(SeuratObject::Layers(obj[[assay]], search = "data")) > 1) {
+      obj[[assay]] <- SeuratObject::JoinLayers(obj[[assay]])
+    }
+    SeuratObject::LayerData(obj, assay = assay, layer = "data")
+  } else {
+    Seurat::GetAssayData(obj, assay = assay, slot = "data")
+  }
+  
+  valid_genes <- intersect(unique(features), rownames(expr_mat))
+  if (length(valid_genes) == 0) stop("提取的 Leading-edge 基因在表达矩阵中均不存在。")
+  
+  # 仅截取目标基因子矩阵（几十行 × 全细胞），极低内存占用
+  sub_mat <- expr_mat[valid_genes, , drop = FALSE]
+  if (!inherits(sub_mat, "CsparseMatrix")) sub_mat <- Matrix::Matrix(sub_mat, sparse = TRUE)
+  
+  grp_raw <- obj@meta.data[[group_by]]
+  keep_c  <- !is.na(grp_raw)
+  sub_mat <- sub_mat[, keep_c, drop = FALSE]
+  grp_fac <- if (is.factor(grp_raw)) droplevels(grp_raw[keep_c]) else factor(as.character(grp_raw[keep_c]))
+  
+  mm <- Matrix::sparse.model.matrix(~ 0 + grp_fac)
+  colnames(mm) <- levels(grp_fac)
+  grp_n <- Matrix::colSums(mm)
+  
+  # 1) 各组平均 log 表达量
+  mean_mat <- as.matrix((sub_mat %*% mm) %*% Matrix::Diagonal(x = 1 / grp_n))
+  rownames(mean_mat) <- valid_genes
+  colnames(mean_mat) <- levels(grp_fac)
+  
+  # 2) 各组表达检出百分比 (%)
+  bin_mat <- Matrix::drop0(sub_mat)
+  if (length(bin_mat@x) > 0) bin_mat@x <- rep(1, length(bin_mat@x))
+  pct_mat <- as.matrix((bin_mat %*% mm) %*% Matrix::Diagonal(x = 100 / grp_n))
+  rownames(pct_mat) <- valid_genes
+  colnames(pct_mat) <- levels(grp_fac)
+  
+  # 3) 行方向 Z-score（剔除零方差基因）
+  row_sds <- apply(mean_mat, 1, stats::sd, na.rm = TRUE)
+  keep_g  <- !is.na(row_sds) & row_sds > 0
+  mean_mat <- mean_mat[keep_g, , drop = FALSE]
+  pct_mat  <- pct_mat[keep_g, , drop = FALSE]
+  z_mat    <- t(scale(t(mean_mat), center = TRUE, scale = TRUE))
+  
+  list(mean = mean_mat, pct = pct_mat, z = z_mat)
+}
+
+#' 绘制单基因集的 Leading-edge CNS 级气泡图 + 表达热图
+plot_leading_edge_dot_and_heatmap <- function(obj, fg_dt, set_name,
+                                              cell_type_col, assay = "RNA",
+                                              padj_cut = 0.05, direction = "up",
+                                              top_pathways = 2, top_genes_per_pw = 6,
+                                              custom_pathways = NULL,
+                                              z_limit = 2.0,
+                                              cell_colors = NULL,
+                                              out_dir = "./LeadingEdge",
+                                              show_plot = TRUE) {
+  # 1) 筛选目标显著通路
+  dt <- data.table::copy(fg_dt)[!is.na(padj)]
+  if (!is.null(custom_pathways)) {
+    dt <- dt[pathway %in% custom_pathways]
+    if (direction == "up") dt <- dt[NES > 0]
+    # 自定义通路按每个细胞类型保留全部或按 NES 排序
+    sel_pw <- dt[order(cell_type, -abs(NES))]
+  } else {
+    dt <- dt[padj < padj_cut]
+    if (direction == "up") dt <- dt[NES > 0]
+    if (nrow(dt) == 0) {
+      message("  [LeadingEdge] ", set_name, " 无满足条件的显著通路，跳过。")
+      return(invisible(NULL))
+    }
+    sel_pw <- dt[order(cell_type, -abs(NES), padj),
+                 utils::head(.SD, top_pathways), by = cell_type]
+  }
+  if (nrow(sel_pw) == 0) return(invisible(NULL))
+  
+  # 2) 展开 leadingEdge_str（fgsea 已按排序统计量从强到弱排列，前 N 个即为核心驱动基因）
+  le_rows <- lapply(seq_len(nrow(sel_pw)), function(i) {
+    g_vec <- trimws(unlist(strsplit(sel_pw$leadingEdge_str[i], ",", fixed = TRUE)))
+    g_vec <- g_vec[nzchar(g_vec)]
+    if (length(g_vec) == 0) return(NULL)
+    g_top <- utils::head(g_vec, top_genes_per_pw)
+    data.table::data.table(
+      cell_type = as.character(sel_pw$cell_type[i]),
+      pathway   = sel_pw$pathway[i],
+      NES       = sel_pw$NES[i],
+      padj      = sel_pw$padj[i],
+      gene      = g_top,
+      le_rank   = seq_along(g_top)
+    )
+  })
+  le_dt <- data.table::rbindlist(le_rows)
+  if (nrow(le_dt) == 0) return(invisible(NULL))
+  
+  # 若环境中存在 degs_dt，补充单细胞 avg_log2FC 方便核对
+  if (exists("degs_dt") && nrow(degs_dt) > 0) {
+    deg_map <- degs_dt[, .(cell_type = as.character(cell_type), gene, avg_log2FC, p_val_adj)]
+    le_dt   <- merge(le_dt, deg_map, by = c("cell_type", "gene"), all.x = TRUE, sort = FALSE)
+  }
+  
+  # 清洗通路短名，并去重基因（同一基因跨通路重复时，保留在 NES 绝对值最大通路中的归属）
+  le_dt[, pw_short := stringr::str_to_title(gsub("_", " ", gsub("^(HALLMARK_|KEGG_|REACTOME_)", "", pathway)))]
+  le_dt[, pw_short := stringr::str_trunc(pw_short, width = 34)]
+  le_dt[, block_label := paste0(cell_type, " | ", pw_short)]
+  
+  le_unique <- le_dt[order(-abs(NES), le_rank)][!duplicated(gene)]
+  
+  # 按细胞类型顺序 + 通路 NES + 基因排名锁定展示顺序
+  ct_levels <- if (is.factor(obj@meta.data[[cell_type_col]])) {
+    levels(obj@meta.data[[cell_type_col]])
+  } else {
+    sort(unique(as.character(stats::na.omit(obj@meta.data[[cell_type_col]]))))
+  }
+  le_unique[, cell_type := factor(cell_type, levels = ct_levels)]
+  data.table::setorder(le_unique, cell_type, -NES, le_rank)
+  
+  # 3) 极速计算表达矩阵
+  stats_res <- calc_group_expr_stats(obj, features = le_unique$gene, group_by = cell_type_col, assay = assay)
+  le_unique <- le_unique[gene %in% rownames(stats_res$z)]
+  if (nrow(le_unique) == 0) return(invisible(NULL))
+  
+  gene_ord  <- le_unique$gene
+  block_ord <- unique(le_unique$block_label)
+  le_unique[, block_label := factor(block_label, levels = block_ord)]
+  
+  z_mat   <- stats_res$z[gene_ord, ct_levels, drop = FALSE]
+  pct_mat <- stats_res$pct[gene_ord, ct_levels, drop = FALSE]
+  z_cap   <- pmax(pmin(z_mat, z_limit), -z_limit)
+  
+  # 导出提取的 Leading-edge 核心基因表
+  set_safe <- sanitize_filename(set_name)
+  writexl::write_xlsx(
+    list(
+      LeadingEdge_Unique = as.data.frame(le_unique),
+      LeadingEdge_All    = as.data.frame(le_dt),
+      Mean_LogExpr       = cbind(Gene = rownames(stats_res$mean), as.data.frame(round(stats_res$mean[gene_ord, , drop = FALSE], 3))),
+      Pct_Expressed      = cbind(Gene = rownames(pct_mat), as.data.frame(round(pct_mat, 2)))
+    ),
+    path = file.path(out_dir, paste0("LeadingEdge_Genes_", set_safe, ".xlsx"))
+  )
+  
+  # ----------------------------------------------------------------------------
+  # 图 1：CNS 风格分块基因表达气泡图（Y 轴 = 斜体基因按通路分块，X 轴 = 细胞类型）
+  # ----------------------------------------------------------------------------
+  long_z   <- data.table::melt(data.table::as.data.table(z_cap, keep.rownames = "gene"),
+                               id.vars = "gene", variable.name = "eval_ct", value.name = "Z_score")
+  long_pct <- data.table::melt(data.table::as.data.table(pct_mat, keep.rownames = "gene"),
+                               id.vars = "gene", variable.name = "eval_ct", value.name = "Pct_Exp")
+  dot_dt   <- merge(long_z, long_pct, by = c("gene", "eval_ct"))
+  dot_dt   <- merge(dot_dt, le_unique[, .(gene, block_label, owner_ct = cell_type)], by = "gene")
+  
+  dot_dt[, gene    := factor(gene, levels = rev(gene_ord))]
+  dot_dt[, eval_ct := factor(eval_ct, levels = ct_levels)]
+  
+  p_dot <- ggplot2::ggplot(dot_dt, ggplot2::aes(x = eval_ct, y = gene)) +
+    ggplot2::geom_point(
+      ggplot2::aes(fill = Z_score, size = Pct_Exp),
+      shape = 21, color = "black", stroke = 0.4
+    ) +
+    ggplot2::scale_fill_gradientn(
+      colors = c("#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B"),
+      limits = c(-z_limit, z_limit),
+      name   = "Scaled Exp\n(Z-score)",
+      guide  = ggplot2::guide_colorbar(
+        barwidth = grid::unit(0.35, "cm"), barheight = grid::unit(3.0, "cm"),
+        frame.colour = "black", frame.linewidth = 0.4, ticks.colour = "black"
+      )
+    ) +
+    ggplot2::scale_size_continuous(range = c(1.2, 5.8), limits = c(0, 100),
+                                   breaks = c(10, 25, 50, 75, 100), name = "Pct. Expressed (%)") +
+    ggplot2::facet_grid(block_label ~ ., scales = "free_y", space = "free_y") +
+    ggplot2::labs(
+      title = paste0("Leading-Edge Driver Genes | ", set_name),
+      x     = NULL,
+      y     = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 9.5) +
+    ggplot2::theme(
+      plot.title        = ggplot2::element_text(face = "bold", size = 11, hjust = 0, color = "black"),
+      panel.border      = ggplot2::element_rect(color = "black", fill = NA, linewidth = 0.55),
+      panel.grid.major  = ggplot2::element_line(color = "grey93", linewidth = 0.3, linetype = "dashed"),
+      axis.line         = ggplot2::element_blank(),
+      axis.ticks        = ggplot2::element_line(color = "black", linewidth = 0.45),
+      axis.text.x       = ggplot2::element_text(angle = 45, hjust = 1, face = "bold", color = "black", size = 9.5),
+      axis.text.y       = ggplot2::element_text(face = "italic", color = "black", size = 8.5),
+      strip.background  = ggplot2::element_rect(fill = "#F4F6F8", color = "black", linewidth = 0.45),
+      strip.text.y      = ggplot2::element_text(angle = 0, hjust = 0, face = "bold", size = 8.2, color = "black"),
+      panel.spacing.y   = grid::unit(0.16, "cm"),
+      legend.title      = ggplot2::element_text(face = "bold", size = 8.5),
+      legend.text       = ggplot2::element_text(size = 8)
+    )
+  
+  if (isTRUE(show_plot)) print(p_dot)
+  
+  h_dot <- max(4.5, min(26, nrow(le_unique) * 0.22 + length(block_ord) * 0.25 + 1.8))
+  w_dot <- max(6.2, length(ct_levels) * 0.55 + 5.2)
+  ggplot2::ggsave(
+    filename = file.path(out_dir, paste0("LeadingEdge_DotPlot_", set_safe, ".pdf")),
+    plot = p_dot, device = "pdf", width = w_dot, height = h_dot, useDingbats = FALSE
+  )
+  
+  # ----------------------------------------------------------------------------
+  # 图 2：CNS 风格分块平均表达 Z-score 热图（左侧通路来源色条 + 顶部细胞类型色条）
+  # ----------------------------------------------------------------------------
+  ct_pal  <- get_color_palette(ct_levels, cell_colors)
+  col_fun <- circlize::colorRamp2(
+    seq(-z_limit, z_limit, length.out = 5),
+    c("#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B")
+  )
+  
+  col_ha <- ComplexHeatmap::HeatmapAnnotation(
+    CellType = colnames(z_cap),
+    col = list(CellType = ct_pal[colnames(z_cap)]),
+    simple_anno_size = grid::unit(0.32, "cm"),
+    border = TRUE, show_annotation_name = FALSE, show_legend = FALSE
+  )
+  
+  row_ha <- ComplexHeatmap::rowAnnotation(
+    EnrichedIn = as.character(le_unique$cell_type),
+    col = list(EnrichedIn = ct_pal),
+    simple_anno_size = grid::unit(0.28, "cm"),
+    border = TRUE, show_annotation_name = FALSE,
+    annotation_legend_param = list(
+      title = "Pathway Owner", title_gp = grid::gpar(fontsize = 8.5, fontface = "bold"),
+      labels_gp = grid::gpar(fontsize = 8)
+    )
+  )
+  
+  ht_le <- ComplexHeatmap::Heatmap(
+    z_cap,
+    name                 = "Z-score",
+    col                  = col_fun,
+    top_annotation       = col_ha,
+    left_annotation      = row_ha,
+    row_split            = le_unique$block_label,
+    row_title_rot        = 0,
+    row_title_gp         = grid::gpar(fontsize = 8.2, fontface = "bold", col = "black"),
+    row_gap              = grid::unit(1.6, "mm"),
+    cluster_rows         = FALSE,
+    cluster_columns      = FALSE,
+    row_names_side       = "right",
+    row_names_gp         = grid::gpar(fontface = "italic", fontsize = 8.2, col = "black"),
+    column_names_side    = "top",
+    column_names_rot     = 45,
+    column_names_gp      = grid::gpar(fontsize = 9.5, fontface = "bold", col = "black"),
+    column_title         = paste0("Leading-Edge Expression Heatmap | ", set_name),
+    column_title_gp      = grid::gpar(fontsize = 10.5, fontface = "bold"),
+    border               = TRUE,
+    border_gp            = grid::gpar(col = "black", lwd = 0.7),
+    rect_gp              = grid::gpar(col = "white", lwd = 0.45),
+    heatmap_legend_param = list(
+      title = "Z-score", title_gp = grid::gpar(fontsize = 8.5, fontface = "bold"),
+      labels_gp = grid::gpar(fontsize = 8), legend_height = grid::unit(3.0, "cm"),
+      grid_width = grid::unit(0.35, "cm"), border = "black"
+    )
+  )
+  
+  if (isTRUE(show_plot)) {
+    grid::grid.newpage()
+    ComplexHeatmap::draw(ht_le, merge_legend = TRUE, padding = grid::unit(c(4, 4, 4, 4), "mm"))
+  }
+  
+  w_hm <- max(6.5, length(ct_levels) * 0.52 + 5.6)
+  h_hm <- max(4.5, min(26, nrow(z_cap) * 0.20 + length(block_ord) * 0.25 + 2.0))
+  grDevices::pdf(file.path(out_dir, paste0("LeadingEdge_Heatmap_", set_safe, ".pdf")),
+                 width = w_hm, height = h_hm, useDingbats = FALSE)
+  tryCatch(
+    ComplexHeatmap::draw(ht_le, merge_legend = TRUE, padding = grid::unit(c(4, 4, 4, 4), "mm")),
+    finally = grDevices::dev.off()
+  )
+  
+  invisible(list(genes = le_unique, dotplot = p_dot, heatmap = ht_le))
+}
+
+# --- 12.2 执行提取与绘图 ---
+sets_le <- if (is.null(LE_SETS_TO_PLOT)) names(fgsea_sc_res) else intersect(LE_SETS_TO_PLOT, names(fgsea_sc_res))
+ct_pal_use <- if (exists("cell_palette")) cell_palette else NULL
+le_plot_results <- list()
+
+for (sn in sets_le) {
+  message(">>> [LeadingEdge] 正在处理基因集: ", sn)
+  le_plot_results[[sn]] <- plot_leading_edge_dot_and_heatmap(
+    obj              = obj_use,
+    fg_dt            = fgsea_sc_res[[sn]],
+    set_name         = sn,
+    cell_type_col    = ct_col,
+    assay            = assay_u,
+    padj_cut         = LE_PADJ_CUT,
+    direction        = LE_DIRECTION,
+    top_pathways     = LE_TOP_PATHWAYS,
+    top_genes_per_pw = LE_TOP_GENES_PER_PW,
+    custom_pathways  = LE_CUSTOM_PATHWAYS,
+    z_limit          = LE_Z_LIMIT,
+    cell_colors      = ct_pal_use,
+    out_dir          = out_dir_le,
+    show_plot        = show_le_plots
+  )
+}
+
+# 【检查点】在控制台预览提取出的核心驱动基因表
+if (length(le_plot_results) > 0 && !is.null(le_plot_results[[1]])) {
+  print(head(le_plot_results[[1]]$genes[, .(cell_type, pw_short, gene, NES, padj)], 20))
+}
 
 
 
