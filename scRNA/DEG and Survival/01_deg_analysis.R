@@ -1727,3 +1727,83 @@ for (cname in intersect(names(pb_contrast_res), names(fgsea_pb_res))) {
 }
 
 message(">>> CNS 风格 GSEA 曲线图已全部导出至: ", normalizePath(gsea_curve_dir, mustWork = FALSE))
+
+# ==============================================================================
+# 11. 单细胞细胞类型标志性通路 GSEA 曲线图（复用 plot_cns_gsea_overlay） ----
+# ==============================================================================
+stopifnot(
+  "未找到 plot_cns_gsea_overlay，请先运行第 10.1 节" = exists("plot_cns_gsea_overlay"),
+  "未找到 degs_dt，请先运行第 3 节"                 = exists("degs_dt") && nrow(degs_dt) > 0,
+  "未找到 fgsea_sc_res，请先运行第 8.1 节"          = exists("fgsea_sc_res") && length(fgsea_sc_res) > 0,
+  "未找到 fgsea_pathways，请先运行第 8 节"          = exists("fgsea_pathways") && length(fgsea_pathways) > 0
+)
+
+# --- 参数设置 ---
+SC_GSEA_PADJ_CUT   <- 0.05   # 显著性阈值
+SC_GSEA_TOP_UP     <- 4      # 每个细胞类型自动叠画 Top N 条显著上调通路 (NES > 0)
+SC_GSEA_TOP_DOWN   <- 0      # 仅展示该亚群正向上调特征设 0；想双向展示可改为 2 或 3
+SC_GSEA_SETS       <- NULL   # 指定基因集，如 c("Hallmark", "KEGG")；留 NULL 画全部
+SC_CUSTOM_PATHWAYS <- NULL   # 可选：指定叠画的通路原名，如 c("HALLMARK_HYPOXIA", "HALLMARK_EMT")
+
+sc_curve_dir <- file.path(if (exists("OUT_DIR")) OUT_DIR else "./DEG_Interactive_Results",
+                          "09_GSEA_Curves", "sc_celltype")
+dir.create(sc_curve_dir, recursive = TRUE, showWarnings = FALSE)
+show_sc_plots <- if (exists("SHOW_PLOTS")) SHOW_PLOTS else TRUE
+
+sets_run <- if (is.null(SC_GSEA_SETS)) names(fgsea_sc_res) else intersect(SC_GSEA_SETS, names(fgsea_sc_res))
+gsea_sc_curve_plots <- list()
+
+for (set_name in sets_run) {
+  fg_dt       <- fgsea_sc_res[[set_name]]
+  pathways_db <- fgsea_pathways[[set_name]]
+  if (is.null(fg_dt) || nrow(fg_dt) == 0 || is.null(pathways_db)) next
+  
+  set_out_dir <- file.path(sc_curve_dir, sanitize_filename(set_name))
+  dir.create(set_out_dir, recursive = TRUE, showWarnings = FALSE)
+  
+  for (ct in unique(fg_dt$cell_type)) {
+    # 与第 8.1 节完全一致的 avg_log2FC 排序与去重
+    sub_deg <- degs_dt[cell_type == ct & !is.na(avg_log2FC) & is.finite(avg_log2FC)]
+    if (nrow(sub_deg) < 20) next
+    sub_deg <- sub_deg[, .(rank_val = avg_log2FC[which.max(abs(avg_log2FC))]), by = gene]
+    ranks   <- sort(stats::setNames(sub_deg$rank_val, sub_deg$gene), decreasing = TRUE)
+    
+    # 挑选待叠画通路
+    fg_ct <- fg_dt[cell_type == ct]
+    if (!is.null(SC_CUSTOM_PATHWAYS)) {
+      sel_fg <- fg_ct[pathway %in% SC_CUSTOM_PATHWAYS]
+    } else {
+      sig_ct <- fg_ct[!is.na(padj) & padj < SC_GSEA_PADJ_CUT]
+      if (nrow(sig_ct) == 0) {
+        message("  [sc-GSEA Curve] ", set_name, " | ", ct, " 无 padj < ", SC_GSEA_PADJ_CUT, " 显著通路，跳过。")
+        next
+      }
+      up_fg  <- utils::head(sig_ct[NES > 0][order(-NES, padj)], SC_GSEA_TOP_UP)
+      dn_fg  <- utils::head(sig_ct[NES < 0][order( NES, padj)], SC_GSEA_TOP_DOWN)
+      sel_fg <- data.table::rbindlist(list(up_fg, dn_fg))
+    }
+    if (nrow(sel_fg) == 0) next
+    
+    out_pdf <- file.path(set_out_dir, paste0("GSEA_sc_", sanitize_filename(ct), ".pdf"))
+    p_sc <- plot_cns_gsea_overlay(
+      ranks       = ranks,
+      fg_sub      = sel_fg,
+      pathways_db = pathways_db,
+      title_text  = sprintf("%s vs. Other Cells | %s", ct, set_name),
+      ident1      = ct,
+      ident2      = "Other cells",
+      out_pdf     = out_pdf,
+      show_plot   = show_sc_plots
+    )
+    gsea_sc_curve_plots[[paste(set_name, ct, sep = "__")]] <- p_sc
+  }
+}
+
+message(">>> 单细胞亚群 GSEA 曲线图已导出至: ", normalizePath(sc_curve_dir, mustWork = FALSE))
+
+
+
+
+
+
+
