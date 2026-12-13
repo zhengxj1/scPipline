@@ -1309,25 +1309,23 @@ pb_celltype_res <- run_pseudobulk_celltypes(
 )
 
 # 7.2 细胞类型内分组对比 Pseudo-bulk
-pb_contrast_res <- list()
-if (!is.null(MY_CONTRASTS) && length(MY_CONTRASTS) > 0) {
-  pb_contrast_res <- run_pseudobulk_contrasts(
-    obj = seurat_obj, cell_type_col = CELL_TYPE_COL, group_col = GROUP_COL,
-    sample_col = SAMPLE_COL, contrasts = MY_CONTRASTS,
-    assay = ASSAY_NAME, min_cells = 10, min_samples = 2,
-    logfc_cut = 0.5, padj_cut = 0.05,
-    out_dir = file.path(OUT_DIR, "06_Pseudobulk")
-  )
-  
-  # 【检查点 4】实时预览第一组对比的 limma-voom 显著结果
-  first_contrast <- names(MY_CONTRASTS)[1]
-  if (!is.null(pb_contrast_res[[first_contrast]]$limma)) {
-    head(pb_contrast_res[[first_contrast]]$limma[order(adj.P.Val)], 15)
+
+first_contrast <- names(MY_CONTRASTS)[1]
+pb_edger_dt    <- pb_contrast_res[[first_contrast]]$edger
+
+if (!is.null(pb_edger_dt) && nrow(pb_edger_dt) > 0) {
+  print(head(pb_edger_dt[order(FDR)], 15))
+  # 查看各细胞类型在 edgeR 下的显著差异基因数 (|logFC| > 0.5 & FDR < 0.05)
+  sig_e <- pb_edger_dt[abs(logFC) > 0.5 & FDR < 0.05]
+  if (nrow(sig_e) > 0) {
+    print(table(sig_e$cell_type, ifelse(sig_e$logFC > 0, "Up", "Down")))
+  } else {
+    message("提示：", first_contrast, " 在 FDR < 0.05 & |logFC| > 0.5 下暂无显著基因，可检查 PValue < 0.05。")
   }
 }
 
 # ==============================================================================
-# 8. fgsea 全基因排序富集与 NES 实时气泡图/热图 ----
+# 8. fgsea 全基因排序富集与 NES 实时气泡图/热图（PB 改用 edgeR stat 排序） ----
 # ==============================================================================
 fgsea_pathways <- load_fgsea_pathways(
   source      = "msigdbr",
@@ -1341,82 +1339,73 @@ fgsea_pathways <- load_fgsea_pathways(
 
 # 8.1 基于单细胞细胞类型全量 DEG (avg_log2FC 排序)
 fgsea_sc_res <- run_and_plot_fgsea(
-  deg_dt = degs_dt, stat_col = "avg_log2FC",
-  pathway_list = fgsea_pathways, out_dir = file.path(OUT_DIR, "07_fgsea"),
-  prefix = "sc_celltype", padj_cut = 0.05, top_n = 10, show_plot = SHOW_PLOTS
+  deg_dt       = degs_dt,
+  stat_col     = "avg_log2FC",
+  pathway_list = fgsea_pathways,
+  out_dir      = file.path(OUT_DIR, "07_fgsea"),
+  prefix       = "sc_celltype",
+  padj_cut     = 0.05,
+  top_n        = 10,
+  show_plot    = SHOW_PLOTS
 )
 
-# 8.2 基于 Pseudo-bulk 分组对比结果 (limma moderated t 排序)
+# 8.2 基于 Pseudo-bulk 分组对比结果（改用 edgeR 的 signed -log10(PValue) 排序）
 fgsea_pb_res <- list()
 for (cname in names(pb_contrast_res)) {
-  limma_dt <- pb_contrast_res[[cname]]$limma
-  if (!is.null(limma_dt) && nrow(limma_dt) > 0) {
+  edger_dt <- pb_contrast_res[[cname]]$edger
+  if (!is.null(edger_dt) && nrow(edger_dt) > 0) {
     fgsea_pb_res[[cname]] <- run_and_plot_fgsea(
-      deg_dt = limma_dt, stat_col = "stat",
-      pathway_list = fgsea_pathways, out_dir = file.path(OUT_DIR, "07_fgsea"),
-      prefix = paste0("PB_", sanitize_filename(cname)),
-      padj_cut = 0.05, top_n = 10, show_plot = SHOW_PLOTS
+      deg_dt       = edger_dt,
+      stat_col     = "stat",
+      pathway_list = fgsea_pathways,
+      out_dir      = file.path(OUT_DIR, "07_fgsea"),
+      prefix       = paste0("PB_edgeR_", sanitize_filename(cname)),
+      padj_cut     = 0.05,
+      top_n        = 10,
+      show_plot    = SHOW_PLOTS
     )
   }
 }
 
 # ==============================================================================
-# 9. 单细胞 vs Pseudo-bulk 一致性交叉验证（log2FC 相关性散点图 + 共有基因标注） ----
+# 9. 单细胞 vs Pseudo-bulk (edgeR) 一致性交叉验证 ----
 # ==============================================================================
 consistency_dir <- file.path(OUT_DIR, "08_SC_vs_PB_Consistency")
 
-# 9.1 细胞类型 Marker 一致性（SC FindAllMarkers vs PB limma-voom / edgeR）
-cons_ct_limma <- plot_sc_vs_pb_consistency(
-  sc_dt        = degs_dt,
-  pb_dt        = pb_celltype_res$limma,
-  pb_label     = "limma-voom",
-  sc_logfc_cut = 0.5,
-  pb_logfc_cut = 0.5,
-  padj_cut     = 0.05,
-  top_label_n  = 5,
-  out_dir      = consistency_dir,
-  prefix       = "CellType_Markers",
-  show_plot    = SHOW_PLOTS
-)
-
-cons_ct_edger <- plot_sc_vs_pb_consistency(
-  sc_dt        = degs_dt,
-  pb_dt        = pb_celltype_res$edger,
-  pb_label     = "edgeR",
-  sc_logfc_cut = 0.5,
-  pb_logfc_cut = 0.5,
-  padj_cut     = 0.05,
-  top_label_n  = 5,
-  out_dir      = consistency_dir,
-  prefix       = "CellType_Markers",
-  show_plot    = SHOW_PLOTS
-)
-
-# 【检查点 5】控制台查看各细胞类型的相关性汇总与高置信共有基因
-if (!is.null(cons_ct_limma)) {
-  print(cons_ct_limma$stats[, .(cell_type, n_genes, pearson_r, spearman_r, n_both_up, n_both_down)])
-  # View(cons_ct_limma$concordant)
+# 9.1 细胞类型 Marker 一致性（SC FindAllMarkers vs PB edgeR）
+cons_ct_edger <- NULL
+if (exists("pb_celltype_res") && !is.null(pb_celltype_res$edger) && nrow(pb_celltype_res$edger) > 0) {
+  cons_ct_edger <- plot_sc_vs_pb_consistency(
+    sc_dt        = degs_dt,
+    pb_dt        = pb_celltype_res$edger,
+    pb_label     = "edgeR",
+    sc_logfc_cut = 0.5,
+    pb_logfc_cut = 0.5,
+    padj_cut     = 0.05,
+    top_label_n  = 5,
+    out_dir      = consistency_dir,
+    prefix       = "CellType_Markers",
+    show_plot    = SHOW_PLOTS
+  )
+  if (!is.null(cons_ct_edger)) {
+    print(cons_ct_edger$stats[, .(cell_type, n_genes, pearson_r, spearman_r, n_both_up, n_both_down)])
+  }
 }
 
-# 9.2 分组对比一致性（SC FindMarkers vs PB limma-voom / edgeR）
-cons_contrast_res <- list()
+# 9.2 分组对比一致性（SC FindMarkers vs PB edgeR）
+cons_contrast_edger <- list()
 for (cname in intersect(names(contrast_res), names(pb_contrast_res))) {
-  cons_contrast_res[[cname]] <- list(
-    limma = plot_sc_vs_pb_consistency(
-      sc_dt        = contrast_res[[cname]]$all,
-      pb_dt        = pb_contrast_res[[cname]]$limma,
-      pb_label     = "limma-voom",
-      sc_logfc_cut = 0.25,
-      pb_logfc_cut = 0.5,
-      padj_cut     = 0.05,
-      top_label_n  = 6,
-      out_dir      = consistency_dir,
-      prefix       = paste0("Contrast_", cname),
-      show_plot    = SHOW_PLOTS
-    ),
-    edger = plot_sc_vs_pb_consistency(
-      sc_dt        = contrast_res[[cname]]$all,
-      pb_dt        = pb_contrast_res[[cname]]$edger,
+  sc_c_dt <- if (is.list(contrast_res[[cname]]) && "all" %in% names(contrast_res[[cname]])) {
+    contrast_res[[cname]]$all
+  } else {
+    contrast_res[[cname]]
+  }
+  pb_c_dt <- pb_contrast_res[[cname]]$edger
+  
+  if (!is.null(pb_c_dt) && nrow(pb_c_dt) > 0) {
+    cons_contrast_edger[[cname]] <- plot_sc_vs_pb_consistency(
+      sc_dt        = sc_c_dt,
+      pb_dt        = pb_c_dt,
       pb_label     = "edgeR",
       sc_logfc_cut = 0.25,
       pb_logfc_cut = 0.5,
@@ -1426,5 +1415,315 @@ for (cname in intersect(names(contrast_res), names(pb_contrast_res))) {
       prefix       = paste0("Contrast_", cname),
       show_plot    = SHOW_PLOTS
     )
+  }
+}
+
+# 【检查点 5】控制台查看分组对比的单细胞 vs edgeR 相关性与共有显著基因统计
+if (!is.null(cons_contrast_edger[[first_contrast]])) {
+  print(cons_contrast_edger[[first_contrast]]$stats[, .(cell_type, n_genes, pearson_r, spearman_r, n_both_up, n_both_down)])
+  # View(cons_contrast_edger[[first_contrast]]$concordant)
+}
+# ==============================================================================
+# 10. CNS 风格经典 GSEA Running Enrichment Score 曲线图（直接接末尾运行） ----
+# ==============================================================================
+
+# --- 10.0 参数设置 ---
+GSEA_PADJ_CUT        <- 0.05   # 自动挑通路时的 padj 阈值
+GSEA_TOP_UP          <- 3      # 每个细胞类型自动叠画 Top N 条显著上调通路 (NES > 0)
+GSEA_TOP_DOWN        <- 3      # 每个细胞类型自动叠画 Top N 条显著下调通路 (NES < 0)
+GSEA_SETS_TO_PLOT    <- NULL   # 指定要画的基因集名，如 c("Hallmark", "KEGG")；留 NULL 画全部已有基因集
+CUSTOM_GSEA_PATHWAYS <- NULL   # 可选：手动指定想叠画的通路原名，如 c("HALLMARK_HYPOXIA", "HALLMARK_MYC_TARGETS_V1")
+PLOT_SINGLE_PATHWAYS <- FALSE  # TRUE = 除了多通路叠画总图，还为每条显著通路单独导出单页图
+
+gsea_curve_dir <- file.path(if (exists("OUT_DIR")) OUT_DIR else "./DEG_Interactive_Results", "09_GSEA_Curves")
+dir.create(gsea_curve_dir, recursive = TRUE, showWarnings = FALSE)
+show_gsea_plots <- if (exists("SHOW_PLOTS")) SHOW_PLOTS else TRUE
+
+if (!exists("sanitize_filename")) {
+  sanitize_filename <- function(x) gsub("[^A-Za-z0-9._-]", "_", as.character(x))
+}
+
+# --- 10.1 核心计算与 CNS 三联图绘制函数 ---
+
+#' 精确计算单条通路的 GSEA Running Enrichment Score 曲线（矢量顶点优化版）
+calc_gsea_res_curve <- function(ranks, pathway_genes, gsea_param = 1) {
+  n_total <- length(ranks)
+  hits    <- names(ranks) %in% pathway_genes
+  hit_idx <- which(hits)
+  n_hit   <- length(hit_idx)
+  if (n_hit == 0 || n_hit >= n_total) return(NULL)
+  
+  w <- abs(ranks[hit_idx])^gsea_param
+  if (sum(w) == 0) w <- rep(1, n_hit)
+  p_hit  <- w / sum(w)
+  p_miss <- 1 / (n_total - n_hit)
+  
+  step <- rep(-p_miss, n_total)
+  step[hit_idx] <- p_hit
+  es_full <- c(0, cumsum(step)) # 对应坐标 x = 0..n_total
+  
+  # 仅保留起止点与每个 hit 前后的转折点：几何上与全点曲线 100% 等价，大幅降低 PDF 锚点数
+  keep_x  <- sort(unique(c(0L, hit_idx - 1L, hit_idx, n_total)))
+  peak_i  <- which.max(abs(es_full))
+  
+  list(
+    curve = data.table::data.table(x = keep_x, y = es_full[keep_x + 1L]),
+    hits  = hit_idx,
+    peak  = data.table::data.table(x = peak_i - 1L, y = es_full[peak_i])
   )
 }
+
+#' 绘制单细胞类型、多通路叠画的 CNS 风格 GSEA Running ES 三联图
+plot_cns_gsea_overlay <- function(ranks, fg_sub, pathways_db,
+                                  title_text = "",
+                                  ident1 = "Group1", ident2 = "Group2",
+                                  out_pdf = NULL, show_plot = TRUE) {
+  if (nrow(fg_sub) == 0 || length(ranks) < 20) return(invisible(NULL))
+  
+  # 按 NES 从高到低排列：上方暖色为上调，下方冷色为下调
+  fg_sub <- data.table::copy(fg_sub)[order(-NES)]
+  
+  # 分配 CNS 方向性配色（上调暖红橙，下调冷蓝青）
+  n_up <- sum(fg_sub$NES >= 0)
+  n_dn <- sum(fg_sub$NES < 0)
+  warm_base <- c("#B2182B", "#E64B35", "#D95F02", "#E09F3E", "#8C2D04")
+  cool_base <- c("#2166AC", "#00A087", "#3C5488", "#4DBBD5", "#6A4C93")
+  
+  up_cols <- if (n_up == 0) character(0) else if (n_up <= length(warm_base)) warm_base[seq_len(n_up)] else grDevices::colorRampPalette(warm_base)(n_up)
+  dn_cols <- if (n_dn == 0) character(0) else if (n_dn <= length(cool_base)) cool_base[seq_len(n_dn)] else grDevices::colorRampPalette(cool_base)(n_dn)
+  
+  curve_list <- list(); hits_list <- list(); peak_list <- list()
+  valid_labels <- character(0)
+  pw_colors    <- character(0)
+  u_idx <- 0L; d_idx <- 0L
+  
+  for (k in seq_len(nrow(fg_sub))) {
+    pw_raw <- fg_sub$pathway[k]
+    genes  <- pathways_db[[pw_raw]]
+    if (is.null(genes)) next
+    
+    res_obj <- calc_gsea_res_curve(ranks, genes, gsea_param = 1)
+    if (is.null(res_obj)) next
+    
+    pw_clean <- stringr::str_to_title(gsub("_", " ", gsub("^(HALLMARK_|KEGG_|REACTOME_)", "", pw_raw)))
+    pw_clean <- stringr::str_trunc(pw_clean, width = 46)
+    p_str    <- if (is.na(fg_sub$padj[k])) "NA" else if (fg_sub$padj[k] < 1e-3) sprintf("%.1e", fg_sub$padj[k]) else sprintf("%.3f", fg_sub$padj[k])
+    lbl      <- sprintf("%s  (NES = %+.2f, padj = %s)", pw_clean, fg_sub$NES[k], p_str)
+    
+    if (fg_sub$NES[k] >= 0) {
+      u_idx <- u_idx + 1L; col_k <- up_cols[u_idx]
+    } else {
+      d_idx <- d_idx + 1L; col_k <- dn_cols[d_idx]
+    }
+    
+    valid_labels <- c(valid_labels, lbl)
+    pw_colors    <- c(pw_colors, stats::setNames(col_k, lbl))
+    
+    res_obj$curve[, pw_label := lbl]
+    res_obj$peak[,  pw_label := lbl]
+    curve_list[[lbl]] <- res_obj$curve
+    peak_list[[lbl]]  <- res_obj$peak
+    hits_list[[lbl]]  <- data.table::data.table(x = res_obj$hits, pw_label = lbl)
+  }
+  
+  n_pw <- length(valid_labels)
+  if (n_pw == 0) return(invisible(NULL))
+  
+  curve_dt <- data.table::rbindlist(curve_list)
+  hits_dt  <- data.table::rbindlist(hits_list)
+  peak_dt  <- data.table::rbindlist(peak_list)
+  
+  curve_dt[, pw_label := factor(pw_label, levels = valid_labels)]
+  hits_dt[,  pw_label := factor(pw_label, levels = valid_labels)]
+  peak_dt[,  pw_label := factor(pw_label, levels = valid_labels)]
+  
+  # 为中层条形码分配轨道 Y 坐标（从上到下与图例顺序严格一致）
+  hits_dt[, y_track := n_pw + 1L - as.integer(pw_label)]
+  
+  n_total <- length(ranks)
+  zero_x  <- which.min(abs(ranks))
+  
+  # 1) 上层：Running Enrichment Score 曲线
+  p_top <- ggplot2::ggplot(curve_dt, ggplot2::aes(x = x, y = y, color = pw_label)) +
+    ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey45", linewidth = 0.4) +
+    ggplot2::geom_line(linewidth = 0.85, alpha = 0.95) +
+    ggplot2::geom_point(data = peak_dt, ggplot2::aes(fill = pw_label),
+                        shape = 21, color = "black", size = 1.9, stroke = 0.35, show.legend = FALSE) +
+    ggplot2::scale_color_manual(values = pw_colors, name = NULL) +
+    ggplot2::scale_fill_manual(values = pw_colors, guide = "none") +
+    ggplot2::scale_x_continuous(limits = c(0, n_total), expand = c(0.01, 0.01)) +
+    ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0.08, 0.08))) +
+    ggplot2::labs(title = title_text, x = NULL, y = "Enrichment Score (ES)") +
+    ggplot2::theme_classic(base_size = 9.5) +
+    ggplot2::theme(
+      plot.title       = ggplot2::element_text(face = "bold", size = 10.5, hjust = 0, color = "black"),
+      axis.line.x      = ggplot2::element_blank(),
+      axis.ticks.x     = ggplot2::element_blank(),
+      axis.text.x      = ggplot2::element_blank(),
+      axis.line.y      = ggplot2::element_line(color = "black", linewidth = 0.5),
+      axis.ticks.y     = ggplot2::element_line(color = "black", linewidth = 0.45),
+      axis.text.y      = ggplot2::element_text(color = "black", size = 8.5),
+      axis.title.y     = ggplot2::element_text(face = "bold", size = 9.5, color = "black"),
+      panel.border     = ggplot2::element_rect(color = "black", fill = NA, linewidth = 0.55),
+      legend.position  = "top",
+      legend.justification = "left",
+      legend.text      = ggplot2::element_text(size = 8.0, color = "black"),
+      legend.key.width = grid::unit(0.55, "cm"),
+      legend.key.height = grid::unit(0.32, "cm"),
+      legend.margin    = ggplot2::margin(0, 0, 2, 0),
+      plot.margin      = ggplot2::margin(6, 8, 0, 8)
+    ) +
+    ggplot2::guides(color = ggplot2::guide_legend(ncol = 1, override.aes = list(linewidth = 1.3)))
+  
+  # 2) 中层：基因命中位置条形码 (Hits Barcode)
+  p_mid <- ggplot2::ggplot(hits_dt, ggplot2::aes(x = x, xend = x, y = y_track - 0.44, yend = y_track + 0.44, color = pw_label)) +
+    ggplot2::geom_segment(linewidth = 0.32, alpha = 0.85, show.legend = FALSE) +
+    ggplot2::scale_color_manual(values = pw_colors) +
+    ggplot2::scale_x_continuous(limits = c(0, n_total), expand = c(0.01, 0.01)) +
+    ggplot2::scale_y_continuous(limits = c(0.45, n_pw + 0.55), expand = c(0, 0)) +
+    ggplot2::labs(x = NULL, y = NULL) +
+    ggplot2::theme_void() +
+    ggplot2::theme(
+      panel.border = ggplot2::element_rect(color = "black", fill = NA, linewidth = 0.55),
+      plot.margin  = ggplot2::margin(0, 8, 0, 8)
+    )
+  
+  # 3) 底层：全基因排序指标分布 (edgeR signed -log10 P) —— 等距抽稀加速矢量渲染
+  grid_idx  <- sort(unique(c(1L, round(seq(1, n_total, length.out = min(700L, n_total))), zero_x, n_total)))
+  stat_cap  <- max(4, stats::quantile(abs(ranks), 0.99, na.rm = TRUE))
+  stat_vis  <- pmax(pmin(ranks[grid_idx], stat_cap), -stat_cap)
+  metric_dt <- data.table::data.table(x = grid_idx, y = stat_vis)
+  
+  p_bot <- ggplot2::ggplot(metric_dt, ggplot2::aes(x = x, y = y)) +
+    ggplot2::geom_area(fill = "#D9D9D9", color = "#525252", linewidth = 0.35) +
+    ggplot2::geom_hline(yintercept = 0, color = "black", linewidth = 0.35) +
+    ggplot2::geom_vline(xintercept = zero_x, linetype = "dashed", color = "grey35", linewidth = 0.4) +
+    ggplot2::annotate("text", x = n_total * 0.02, y = stat_cap * 0.86,
+                      label = paste0("Enriched in ", ident1),
+                      hjust = 0, vjust = 1, size = 2.8, fontface = "bold", color = "#B2182B") +
+    ggplot2::annotate("text", x = n_total * 0.98, y = -stat_cap * 0.86,
+                      label = paste0("Enriched in ", ident2),
+                      hjust = 1, vjust = 0, size = 2.8, fontface = "bold", color = "#2166AC") +
+    ggplot2::annotate("text", x = zero_x, y = -stat_cap * 0.86,
+                      label = paste0("Zero cross: ", zero_x),
+                      hjust = if (zero_x > n_total * 0.75) 1.05 else -0.05,
+                      vjust = 0, size = 2.4, color = "grey30") +
+    ggplot2::scale_x_continuous(limits = c(0, n_total), expand = c(0.01, 0.01)) +
+    ggplot2::scale_y_continuous(limits = c(-stat_cap * 1.05, stat_cap * 1.05),
+                                breaks = scales::pretty_breaks(n = 3)) +
+    ggplot2::labs(x = "Rank in Ordered Gene List", y = "Ranked Metric") +
+    ggplot2::theme_classic(base_size = 9.5) +
+    ggplot2::theme(
+      panel.border = ggplot2::element_rect(color = "black", fill = NA, linewidth = 0.55),
+      axis.line    = ggplot2::element_blank(),
+      axis.ticks   = ggplot2::element_line(color = "black", linewidth = 0.45),
+      axis.text    = ggplot2::element_text(color = "black", size = 8.0),
+      axis.title   = ggplot2::element_text(face = "bold", size = 9.0, color = "black"),
+      plot.margin  = ggplot2::margin(0, 8, 6, 8)
+    )
+  
+  # 垂直拼接三联图
+  mid_h   <- max(0.32, min(1.35, n_pw * 0.19))
+  p_combo <- patchwork::wrap_plots(p_top, p_mid, p_bot, ncol = 1, heights = c(2.6, mid_h, 0.95))
+  
+  if (isTRUE(show_plot)) print(p_combo)
+  
+  if (!is.null(out_pdf)) {
+    dir.create(dirname(out_pdf), recursive = TRUE, showWarnings = FALSE)
+    pdf_h <- 4.5 + n_pw * 0.28
+    ggplot2::ggsave(
+      filename = out_pdf, plot = p_combo, device = "pdf",
+      width = 6.6, height = pdf_h, useDingbats = FALSE
+    )
+  }
+  invisible(p_combo)
+}
+
+# --- 10.2 批量读取环境中的 pb_contrast_res (edgeR) 与 fgsea_pb_res 绘图 ---
+stopifnot(
+  "未找到 pb_contrast_res，请先运行第 7.2 节" = exists("pb_contrast_res") && length(pb_contrast_res) > 0,
+  "未找到 fgsea_pb_res，请先运行第 8.2 节"    = exists("fgsea_pb_res") && length(fgsea_pb_res) > 0,
+  "未找到 fgsea_pathways，请先运行第 8 节"     = exists("fgsea_pathways") && length(fgsea_pathways) > 0
+)
+
+gsea_curve_plots <- list()
+
+for (cname in intersect(names(pb_contrast_res), names(fgsea_pb_res))) {
+  edger_dt <- pb_contrast_res[[cname]]$edger
+  fg_sets  <- fgsea_pb_res[[cname]]
+  if (is.null(edger_dt) || nrow(edger_dt) == 0 || length(fg_sets) == 0) next
+  
+  ident1 <- if ("ident.1" %in% names(edger_dt)) unique(edger_dt$ident.1)[1] else sub("_vs_.*", "", cname)
+  ident2 <- if ("ident.2" %in% names(edger_dt)) unique(edger_dt$ident.2)[1] else sub(".*_vs_", "", cname)
+  
+  sets_run <- if (is.null(GSEA_SETS_TO_PLOT)) names(fg_sets) else intersect(GSEA_SETS_TO_PLOT, names(fg_sets))
+  
+  for (set_name in sets_run) {
+    fg_dt       <- fg_sets[[set_name]]
+    pathways_db <- fgsea_pathways[[set_name]]
+    if (is.null(fg_dt) || nrow(fg_dt) == 0 || is.null(pathways_db)) next
+    
+    sub_out_dir <- file.path(gsea_curve_dir, paste0(sanitize_filename(cname), "_", sanitize_filename(set_name)))
+    dir.create(sub_out_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    for (ct in unique(fg_dt$cell_type)) {
+      # 1) 按与第 8.2 节完全一致的规则重建该细胞类型的排序基因向量
+      sub_deg <- edger_dt[cell_type == ct & !is.na(stat) & is.finite(stat)]
+      if (nrow(sub_deg) < 20) next
+      sub_deg <- sub_deg[, .(rank_val = stat[which.max(abs(stat))]), by = gene]
+      ranks   <- sort(stats::setNames(sub_deg$rank_val, sub_deg$gene), decreasing = TRUE)
+      
+      # 2) 筛选待绘制的通路（自定义优先；否则自动选 Top 上调 + Top 下调显著通路）
+      fg_ct <- fg_dt[cell_type == ct]
+      if (!is.null(CUSTOM_GSEA_PATHWAYS)) {
+        sel_fg <- fg_ct[pathway %in% CUSTOM_GSEA_PATHWAYS]
+      } else {
+        sig_ct <- fg_ct[!is.na(padj) & padj < GSEA_PADJ_CUT]
+        if (nrow(sig_ct) == 0) {
+          message("  [GSEA Curve] ", cname, " | ", set_name, " | ", ct, " 无 padj < ", GSEA_PADJ_CUT, " 的显著通路，跳过。")
+          next
+        }
+        up_fg  <- utils::head(sig_ct[NES > 0][order(-NES, padj)], GSEA_TOP_UP)
+        dn_fg  <- utils::head(sig_ct[NES < 0][order( NES, padj)], GSEA_TOP_DOWN)
+        sel_fg <- data.table::rbindlist(list(up_fg, dn_fg))
+      }
+      if (nrow(sel_fg) == 0) next
+      
+      ct_safe <- sanitize_filename(ct)
+      out_pdf <- file.path(sub_out_dir, paste0("GSEA_Overlay_", ct_safe, ".pdf"))
+      ttl     <- sprintf("%s (%s vs %s) | %s - %s", ct, ident1, ident2, set_name, "PB edgeR")
+      
+      p_ov <- plot_cns_gsea_overlay(
+        ranks       = ranks,
+        fg_sub      = sel_fg,
+        pathways_db = pathways_db,
+        title_text  = ttl,
+        ident1      = ident1,
+        ident2      = ident2,
+        out_pdf     = out_pdf,
+        show_plot   = show_gsea_plots
+      )
+      gsea_curve_plots[[paste(cname, set_name, ct, sep = "__")]] <- p_ov
+      
+      # 3) 可选：为选中的每条通路单独绘制单通路细节图
+      if (isTRUE(PLOT_SINGLE_PATHWAYS)) {
+        single_dir <- file.path(sub_out_dir, paste0("Single_", ct_safe))
+        for (i_pw in seq_len(nrow(sel_fg))) {
+          pw_i <- sel_fg[i_pw]
+          plot_cns_gsea_overlay(
+            ranks       = ranks,
+            fg_sub      = pw_i,
+            pathways_db = pathways_db,
+            title_text  = sprintf("%s | %s (%s vs %s)", ct, pw_i$pathway, ident1, ident2),
+            ident1      = ident1,
+            ident2      = ident2,
+            out_pdf     = file.path(single_dir, paste0(sanitize_filename(pw_i$pathway), ".pdf")),
+            show_plot   = FALSE
+          )
+        }
+      }
+    }
+  }
+}
+
+message(">>> CNS 风格 GSEA 曲线图已全部导出至: ", normalizePath(gsea_curve_dir, mustWork = FALSE))
