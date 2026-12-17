@@ -1,0 +1,575 @@
+.libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
+
+# ==============================================================================
+# 1. 环境设置、参数指定与全量数据准备（运行完本节即可自由运行第 2-7 节） ####
+# ==============================================================================
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(ggplot2)
+  library(ggthemes)
+  library(ggrepel)
+  library(ggpubr)
+  library(rstatix)
+  library(patchwork)
+  library(scales)
+})
+
+# --- 手动指定本次要分析的列名（每次换分组只需改这里） ---
+cluster_col <- "level4"      # 细胞类型列名，如 "level1" / "level4"
+group_col   <- "snNMFclass"    # 分组列名
+sample_col  <- "orig.ident"  # 样本/患者 ID 列名
+
+# 可选：手动固定分组顺序（不指定设为 NULL）
+group_order <- NULL          # 例如 c("NC", "EXP") 或 c("NMF1", "NMF2", "NMF3")
+
+# 输出目录
+out_dir <- "./plot_out"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# 兼容已有环境中的 theme_science() 和 color_mapping / color_maping
+if (!exists("theme_science")) {
+  theme_science <- function() {
+    theme_classic(base_size = 12) +
+      theme(strip.background = element_blank(), axis.text = element_text(color = "black"))
+  }
+}
+
+raw_palette <- if (exists("color_mapping")) {
+  color_mapping
+} else if (exists("color_maping")) {
+  color_maping
+} else {
+  c("#3C5488", "#E64B35", "#00A087", "#4DBBD5", "#F39B7F",
+    "#8491B4", "#91D1C2", "#B09C85", "#7E6148", "#6A4C93")
+}
+
+get_safe_colors <- function(lvls, pal) {
+  lvls <- as.character(unique(lvls))
+  if (!is.null(names(pal)) && all(lvls %in% names(pal))) return(pal[lvls])
+  base_cols <- unname(pal)
+  cols <- if (length(lvls) <= length(base_cols)) base_cols[seq_along(lvls)] else colorRampPalette(base_cols)(length(lvls))
+  setNames(cols, lvls)
+}
+
+# --- 以下自动基于 scdata 完成数据清洗、补零与下游表格构建，无需手动修改 ---
+stopifnot(
+  "当前环境中未找到 scdata 对象，请先载入。" = exists("scdata"),
+  "cluster_col 不存在于 scdata@meta.data 中" = cluster_col %in% colnames(scdata@meta.data),
+  "group_col 不存在于 scdata@meta.data 中"   = group_col   %in% colnames(scdata@meta.data),
+  "sample_col 不存在于 scdata@meta.data 中"  = sample_col  %in% colnames(scdata@meta.data)
+)
+
+# 1.1 提取无缺失的核心元数据并锁定因子顺序与配色
+raw_sid  <- trimws(as.character(scdata@meta.data[[sample_col]]))
+raw_grp  <- trimws(as.character(scdata@meta.data[[group_col]]))
+raw_cell <- trimws(as.character(scdata@meta.data[[cluster_col]]))
+keep_idx <- !is.na(raw_sid) & nzchar(raw_sid) &
+  !is.na(raw_grp) & nzchar(raw_grp) &
+  !is.na(raw_cell) & nzchar(raw_cell)
+stopifnot("过滤缺失值后无有效细胞，请检查列名。" = any(keep_idx))
+
+avail_grps <- unique(raw_grp[keep_idx])
+group_levels <- if (!is.null(group_order)) {
+  c(intersect(group_order, avail_grps), setdiff(avail_grps, group_order))
+} else if (is.factor(scdata@meta.data[[group_col]])) {
+  intersect(levels(scdata@meta.data[[group_col]]), avail_grps)
+} else {
+  sort(avail_grps)
+}
+
+avail_cells <- unique(raw_cell[keep_idx])
+cell_levels <- if (is.factor(scdata@meta.data[[cluster_col]])) {
+  intersect(levels(scdata@meta.data[[cluster_col]]), avail_cells)
+} else {
+  sort(avail_cells)
+}
+
+group_colors <- get_safe_colors(group_levels, raw_palette)
+cell_colors  <- get_safe_colors(cell_levels,  raw_palette)
+
+meta_df <- data.frame(
+  Patient_ID = raw_sid[keep_idx],
+  Group      = factor(raw_grp[keep_idx],  levels = group_levels),
+  cell       = factor(raw_cell[keep_idx], levels = cell_levels),
+  row.names  = colnames(scdata)[keep_idx],
+  stringsAsFactors = FALSE
+)
+
+# 若同一样本跨多个分组（如配对样本），自动生成复合 Unit_ID 防止合并冲突
+pair_check <- dplyr::distinct(meta_df, Patient_ID, Group)
+meta_df$Unit_ID <- if (any(duplicated(pair_check$Patient_ID))) {
+  message("[提示] 检测到同一 ", sample_col, " 跨多个 ", group_col, "，已按 '样本__分组' 独立计算比例。")
+  paste(meta_df$Patient_ID, meta_df$Group, sep = "__")
+} else {
+  meta_df$Patient_ID
+}
+
+# 1.2 构建整体分组比例表 tab.1（缺失细胞严格补 0，附 Wilson 95% CI）
+z_val <- qnorm(0.975)
+tab.1 <- meta_df %>%
+  dplyr::count(Group, cell, name = "n") %>%
+  tidyr::complete(Group, cell, fill = list(n = 0)) %>%
+  dplyr::group_by(Group) %>%
+  dplyr::mutate(
+    total    = sum(n),
+    p        = ifelse(total > 0, n / total, 0),
+    denom    = 1 + z_val^2 / pmax(total, 1),
+    center   = (p + z_val^2 / (2 * pmax(total, 1))) / denom,
+    half     = (z_val * sqrt((p * (1 - p) + z_val^2 / (4 * pmax(total, 1))) / pmax(total, 1))) / denom,
+    Estimate = p * 100,
+    lower    = pmax(0, (center - half) * 100),
+    upper    = pmin(100, (center + half) * 100)
+  ) %>%
+  dplyr::ungroup()
+
+# 1.3 构建样本级比例表 table.plot（某个样本缺失某种细胞严格补 n = 0, Estimate = 0%）
+cell_count_df <- meta_df %>%
+  dplyr::count(Unit_ID, Group, name = "Total_Cells") %>%
+  dplyr::arrange(Group, desc(Total_Cells))
+
+unit_order <- unique(cell_count_df$Unit_ID)
+
+table.plot <- meta_df %>%
+  dplyr::count(Unit_ID, Group, cell, name = "n") %>%
+  tidyr::complete(tidyr::nesting(Unit_ID, Group), cell, fill = list(n = 0)) %>%
+  dplyr::group_by(Unit_ID, Group) %>%
+  dplyr::mutate(
+    Total_Cells = sum(n),
+    Estimate    = ifelse(Total_Cells > 0, n / Total_Cells * 100, 0)
+  ) %>%
+  dplyr::ungroup()
+
+# 强制校验每个样本都包含全部细胞类型（缺失者为 0%）
+stopifnot(nrow(table.plot) == length(unit_order) * length(cell_levels))
+
+table.plot$Unit_ID    <- factor(table.plot$Unit_ID,    levels = rev(unit_order))
+cell_count_df$Unit_ID <- factor(cell_count_df$Unit_ID, levels = rev(unit_order))
+
+# 1.4 识别样本数 >= 2 的有效分组与两两比较列表
+valid_groups <- cell_count_df %>%
+  dplyr::count(Group) %>%
+  dplyr::filter(n >= 2) %>%
+  dplyr::pull(Group) %>%
+  as.character()
+valid_groups <- intersect(group_levels, valid_groups)
+comparison_list <- if (length(valid_groups) >= 2) combn(valid_groups, 2, simplify = FALSE) else list()
+
+# 打印准备状态摘要
+message(sprintf(
+  ">>> 数据准备完成：有效细胞 %d | 样本单元 %d | 细胞类型 %d | 样本缺失细胞已补 0 共 %d 项",
+  nrow(meta_df), length(unit_order), length(cell_levels), sum(table.plot$n == 0)
+))
+print(table(Sample_Group = cell_count_df$Group))
+print(table(CellType = meta_df$cell, Group = meta_df$Group))
+
+
+# ==============================================================================
+# 2. 整体细胞比例（分面柱状图 + 100% 堆叠图） ####
+# ==============================================================================
+# 2.1 分面柱状图
+p_group1 <- ggplot(tab.1, aes(x = Group, y = Estimate, fill = Group)) +
+  geom_bar(stat = "identity", width = 0.75) +
+  facet_grid(cols = vars(cell)) +
+  labs(x = NULL, y = "Cell Prop (%)") +
+  scale_fill_manual(values = group_colors) +
+  theme_science() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+print(p_group1)
+ggsave(file.path(out_dir, "Group_celltype1.pdf"), p_group1,
+       width = max(10, length(cell_levels) * 1.1), height = 5, useDingbats = FALSE)
+
+# 2.2 100% 堆叠比例图
+p_group2 <- ggplot(tab.1, aes(x = Group, y = Estimate, fill = cell)) +
+  geom_bar(stat = "identity", position = "fill", width = 0.7, color = "white", linewidth = 0.1) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Relative Proportion", fill = "Cell Type") +
+  scale_fill_manual(values = cell_colors) +
+  theme_science() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+print(p_group2)
+ggsave(file.path(out_dir, "Group_celltype2.pdf"), p_group2,
+       width = max(4.5, length(group_levels) * 0.9 + 2.5), height = 5, useDingbats = FALSE)
+
+
+# ==============================================================================
+# 3. 样本水平比例拼接图与 Wilcoxon 箱线图 ####
+# ==============================================================================
+# 3.1 样本组成与总细胞数拼接图
+p1_stacked_flip <- ggplot(table.plot, aes(y = Unit_ID, x = Estimate, fill = cell)) +
+  geom_bar(stat = "identity", position = "fill", linewidth = 0.2, color = "white") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = cell_colors) +
+  labs(title = "", y = "Patient ID (Ordered by Group)", x = "Cell Type Proportion", fill = "Cell Type") +
+  theme_science() +
+  theme(plot.margin = unit(c(0.5, 0, 0.5, 0.5), "cm"), legend.position = "bottom")
+
+p2_count_flip <- ggplot(cell_count_df, aes(y = Unit_ID, x = Total_Cells, fill = Group)) +
+  geom_bar(stat = "identity", color = "gray20", linewidth = 0.3) +
+  scale_fill_manual(values = group_colors) +
+  labs(title = "Sample Cell Count and Composition", y = "", x = "Total Cells (N)", fill = "Group") +
+  theme_science() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.text.y = element_blank(), axis.ticks.y = element_blank(), axis.line.y = element_blank(),
+    plot.margin = unit(c(0.5, 0.5, 0.5, 0), "cm"), legend.position = "bottom"
+  )
+
+combined_plot_flip <- p1_stacked_flip + p2_count_flip +
+  patchwork::plot_layout(widths = c(3, 1), guides = "collect")
+print(combined_plot_flip)
+
+pdf(file.path(out_dir, "celltype_group.pdf"), width = 12,
+    height = max(6, min(24, length(unit_order) * 0.28 + 3)), useDingbats = FALSE)
+print(combined_plot_flip)
+dev.off()
+
+# 3.2 全亚群汇总箱线图（Wilcoxon 检验，含 0% 样本）
+stat.test <- table.plot %>%
+  dplyr::filter(as.character(Group) %in% valid_groups) %>%
+  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+  dplyr::group_by(cell) %>%
+  rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
+  rstatix::adjust_pvalue(method = "none") %>%
+  rstatix::add_xy_position(x = "cell", dodge = 0.75) %>%
+  dplyr::mutate(label = ifelse(is.na(p), "NA", format.pval(replace(p, is.na(p), 1), digits = 3, eps = 0.001)))
+
+p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
+  geom_boxplot(aes(color = Group), outlier.colour = NA, width = 0.6, position = position_dodge(0.75)) +
+  geom_jitter(aes(color = Group), size = 1.5, position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75)) +
+  stat_pvalue_manual(stat.test, label = "label", tip.length = 0.01, bracket.size = 0.4,
+                     size = 3.2, vjust = -0.2, hide.ns = FALSE) +
+  scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.18))) +
+  scale_color_manual(name = "Group", values = group_colors) +
+  theme_science() +
+  xlab("") + ylab("Cellular fraction (%) of all cells") +
+  theme(axis.title.y = element_text(size = 14), axis.text.x = element_text(angle = 45, hjust = 1))
+print(p_final_manual)
+
+pdf(file.path(out_dir, "celltype_group_pvalue.pdf"),
+    width = max(7, length(cell_levels) * 1.1 + 1.5), height = 5.5, useDingbats = FALSE)
+print(p_final_manual)
+dev.off()
+
+# 3.3 每个细胞类型单独箱线图（多页 PDF）
+stat.test.all <- table.plot %>%
+  dplyr::filter(as.character(Group) %in% valid_groups) %>%
+  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+  dplyr::group_by(cell) %>%
+  rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
+  rstatix::adjust_pvalue(method = "none") %>%
+  rstatix::add_xy_position(x = "Group", dodge = 0.8) %>%
+  dplyr::mutate(label = ifelse(is.na(p), "NA", format.pval(replace(p, is.na(p), 1), digits = 3, eps = 0.001)))
+
+pdf(file.path(out_dir, "all_cell_fraction_each_celltype.pdf"), height = 5, width = 4.5, useDingbats = FALSE)
+for (ct_i in levels(table.plot$cell)) {
+  stat.temp <- subset(stat.test.all, cell == ct_i)
+  p_ct <- ggplot(subset(table.plot, cell == ct_i), aes(x = Group, y = Estimate, color = Group)) +
+    geom_boxplot(width = 0.5, position = position_dodge(0.75), outlier.colour = NA) +
+    geom_jitter(size = 1.5, width = 0.15) +
+    stat_pvalue_manual(stat.temp, label = "label", tip.length = 0.01, bracket.size = 0.4,
+                       size = 3, vjust = -0.2, hide.ns = FALSE) +
+    scale_color_manual(name = "Group", values = group_colors) +
+    scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.18))) +
+    theme_science() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = "", y = "Cellular fraction (%) of all cells", title = ct_i)
+  print(p_ct)
+}
+dev.off()
+
+# 3.4 无 P 值标记宽版箱线图
+p3 <- ggplot(table.plot, aes(x = cell, y = Estimate, color = Group)) +
+  geom_boxplot(outlier.colour = NA, width = 0.6, position = position_dodge(0.75)) +
+  geom_jitter(size = 1.5, position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75)) +
+  scale_color_manual(name = "Group", values = group_colors) +
+  scale_y_continuous(labels = scales::label_percent(scale = 1)) +
+  theme_science() +
+  theme(axis.text.x = element_text(size = 12, angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 12), axis.ticks.length = unit(0.25, "cm")) +
+  xlab("") + ylab("Cellular fraction (%) of all cells")
+print(p3)
+ggsave(file.path(out_dir, "all_cell_across_treatment2.pdf"), p3,
+       width = max(12, length(cell_levels) * 1.1 + 2), height = 6, useDingbats = FALSE)
+
+
+# ==============================================================================
+# 4. Ro/e 组织/分组偏好性热图 ####
+# ==============================================================================
+ct_tab <- table(meta_df$cell, meta_df$Group)
+ct_tab <- ct_tab[rowSums(ct_tab) > 0, colSums(ct_tab) > 0, drop = FALSE]
+chisq_res <- suppressWarnings(chisq.test(ct_tab))
+
+roe_df <- as.data.frame(as.table(chisq_res$observed / chisq_res$expected))
+colnames(roe_df) <- c("cell", "Group", "Roe")
+roe_df <- roe_df %>%
+  dplyr::mutate(
+    symbol = dplyr::case_when(
+      Roe == 0 ~ "-",
+      Roe > 0 & Roe < 0.8 ~ "+/-",
+      Roe >= 0.8 & Roe <= 1.2 ~ "+",
+      Roe > 1.2 & Roe <= 2 ~ "++",
+      Roe > 2 ~ "+++"
+    ),
+    label = sprintf("%.2f\n(%s)", Roe, symbol)
+  )
+write.csv(roe_df, file.path(out_dir, "celltype_Roe_results.csv"), row.names = FALSE)
+
+roe_cap <- max(2.5, min(3.5, quantile(roe_df$Roe, 0.98, na.rm = TRUE)))
+p_roe <- ggplot(roe_df, aes(x = Group, y = cell, fill = Roe)) +
+  geom_tile(color = "white", linewidth = 0.6) +
+  geom_text(aes(label = label), size = 3.2, color = "black") +
+  scale_fill_gradient2(low = "#4575B4", mid = "white", high = "#D73027",
+                       midpoint = 1, limits = c(0, roe_cap), oob = scales::squish, name = "Ro/e") +
+  labs(x = NULL, y = NULL, title = "Cell Subtype Enrichment (Ro/e)") +
+  theme_science() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1), panel.grid = element_blank())
+print(p_roe)
+ggsave(file.path(out_dir, "celltype_Roe_heatmap.pdf"), p_roe,
+       width = max(5.5, length(group_levels) * 1.0 + 2.5),
+       height = max(5.5, length(cell_levels) * 0.45 + 1.8), useDingbats = FALSE)
+
+
+# ==============================================================================
+# 5. propeller 差异比例分析（若未重装 limma 可直接跳过本节跑第 6、7 节） ####
+# ==============================================================================
+library(speckle)
+library(limma)
+
+prop_meta <- meta_df %>%
+  dplyr::filter(as.character(Group) %in% valid_groups) %>%
+  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups))
+
+# 注：propeller 底层通过 table(clusters, sample) 建表，样本缺失某种细胞时自动计为 0
+prop_res <- propeller(
+  clusters  = as.character(prop_meta$cell),
+  sample    = prop_meta$Unit_ID,
+  group     = as.character(prop_meta$Group),
+  transform = "logit"
+)
+write.csv(prop_res, file.path(out_dir, "propeller_overall_results.csv"), row.names = TRUE)
+print(prop_res)
+
+prop_plot_df <- prop_res %>%
+  tibble::rownames_to_column(var = "cell") %>%
+  dplyr::mutate(
+    neg_log10_FDR = -log10(pmax(FDR, 1e-300)),
+    Sig = factor(
+      dplyr::case_when(FDR < 0.05 ~ "FDR < 0.05", P.Value < 0.05 ~ "P < 0.05", TRUE ~ "NS"),
+      levels = c("FDR < 0.05", "P < 0.05", "NS")
+    )
+  )
+
+if ("Fstatistic" %in% colnames(prop_plot_df)) {
+  p_prop <- ggplot(prop_plot_df, aes(x = reorder(cell, neg_log10_FDR), y = neg_log10_FDR, fill = Sig)) +
+    geom_bar(stat = "identity", width = 0.65, color = "black", linewidth = 0.3) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "firebrick", linewidth = 0.5) +
+    coord_flip() +
+    scale_fill_manual(values = c("FDR < 0.05" = "#D73027", "P < 0.05" = "#FC8D59", "NS" = "grey80")) +
+    labs(x = NULL, y = expression(-log[10](FDR)), title = "Differential Cell Proportion (propeller ANOVA)", fill = "Significance") +
+    theme_science() + theme(legend.position = "top")
+} else {
+  prop_plot_df <- prop_plot_df %>% dplyr::mutate(log2_PropRatio = log2(pmin(pmax(PropRatio, 1e-4), 1e4)))
+  p_prop <- ggplot(prop_plot_df, aes(x = log2_PropRatio, y = neg_log10_FDR, color = Sig)) +
+    geom_point(aes(size = abs(Tstatistic)), alpha = 0.85) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "firebrick") +
+    geom_text_repel(aes(label = cell), size = 3.5, max.overlaps = 20, show.legend = FALSE) +
+    scale_color_manual(values = c("FDR < 0.05" = "#D73027", "P < 0.05" = "#FC8D59", "NS" = "grey60")) +
+    labs(x = expression(log[2]("Proportion Ratio")), y = expression(-log[10](FDR)),
+         title = "Differential Cell Proportion (propeller)", color = "Significance", size = "|T-stat|") +
+    theme_science()
+}
+print(p_prop)
+ggsave(file.path(out_dir, "celltype_propeller_overall.pdf"), p_prop, width = 7, height = 5, useDingbats = FALSE)
+
+# 5.2 两两对比 + 带 propeller FDR 标注箱线图
+props <- getTransformedProps(
+  clusters  = as.character(prop_meta$cell),
+  sample    = prop_meta$Unit_ID,
+  transform = "logit"
+)
+sample_meta <- prop_meta %>% dplyr::select(Unit_ID, Group) %>% dplyr::distinct() %>% as.data.frame()
+rownames(sample_meta) <- sample_meta$Unit_ID
+sample_meta <- sample_meta[colnames(props$Proportions), , drop = FALSE]
+
+clean_groups <- make.names(valid_groups)
+name_map     <- setNames(valid_groups, clean_groups)
+group_factor <- factor(make.names(as.character(sample_meta$Group)), levels = clean_groups)
+design <- model.matrix(~ 0 + group_factor)
+colnames(design) <- clean_groups
+
+pair_mat <- combn(clean_groups, 2)
+prop_pairwise_df <- dplyr::bind_rows(lapply(seq_len(ncol(pair_mat)), function(k) {
+  g_a <- pair_mat[1, k]; g_b <- pair_mat[2, k]
+  con_mat <- makeContrasts(contrasts = paste0(g_a, " - ", g_b), levels = design)
+  propeller.ttest(props, design = design, contrasts = con_mat[, 1], robust = TRUE, trend = FALSE, sort = FALSE) %>%
+    tibble::rownames_to_column(var = "cell") %>%
+    dplyr::mutate(
+      group1     = unname(name_map[g_a]),
+      group2     = unname(name_map[g_b]),
+      comparison = paste0(unname(name_map[g_a]), "_vs_", unname(name_map[g_b]))
+    )
+}))
+write.csv(prop_pairwise_df, file.path(out_dir, "propeller_pairwise_results.csv"), row.names = FALSE)
+
+# 独立计算括号位置（即便跳过第 3 节也能直接画图）
+stat.pos <- table.plot %>%
+  dplyr::filter(as.character(Group) %in% valid_groups) %>%
+  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+  dplyr::group_by(cell) %>%
+  rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
+  rstatix::add_xy_position(x = "cell", dodge = 0.75)
+
+prop_key <- prop_pairwise_df %>%
+  dplyr::mutate(pair_key = paste(pmin(group1, group2), pmax(group1, group2), sep = "__")) %>%
+  dplyr::select(cell, pair_key, prop_p = P.Value, prop_fdr = FDR)
+
+stat.propeller <- stat.pos %>%
+  dplyr::mutate(
+    cell     = as.character(cell),
+    pair_key = paste(pmin(as.character(group1), as.character(group2)),
+                     pmax(as.character(group1), as.character(group2)), sep = "__")
+  ) %>%
+  dplyr::left_join(prop_key, by = c("cell", "pair_key")) %>%
+  dplyr::mutate(
+    cell  = factor(cell, levels = cell_levels),
+    label = paste0("FDR=", ifelse(is.na(prop_fdr), "NA", format.pval(replace(prop_fdr, is.na(prop_fdr), 1), digits = 2, eps = 0.001)))
+  )
+
+p_final_propeller <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
+  geom_boxplot(aes(color = Group), outlier.colour = NA, width = 0.6, position = position_dodge(0.75)) +
+  geom_jitter(aes(color = Group), size = 1.5, position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75)) +
+  stat_pvalue_manual(stat.propeller, label = "label", tip.length = 0.01, bracket.size = 0.4,
+                     size = 3.0, vjust = -0.2, hide.ns = FALSE) +
+  scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.22))) +
+  scale_color_manual(name = "Group", values = group_colors) +
+  theme_science() +
+  xlab("") + ylab("Cellular fraction (%) of all cells") +
+  theme(axis.title.y = element_text(size = 14), axis.text.x = element_text(angle = 45, hjust = 1))
+print(p_final_propeller)
+
+pdf(file.path(out_dir, "celltype_group_propeller_FDR.pdf"),
+    width = max(8, length(cell_levels) * 1.15 + 1.5), height = 5.8, useDingbats = FALSE)
+print(p_final_propeller)
+dev.off()
+
+
+# ==============================================================================
+# 6. 细胞亚群比例差异火山图（手选任意两组 g1 / g2 逐步出图） ####
+# ==============================================================================
+print(valid_groups)
+g1 <- valid_groups[2]   # 分子/实验组（右侧珊瑚红 Up in g1）
+g2 <- valid_groups[1]   # 分母/对照组（左侧天蓝色 Up in g2）
+
+use_propeller_p <- exists("prop_pairwise_df") && nrow(prop_pairwise_df) > 0
+p_cutoff <- 0.05
+
+# 基于已补零的 table.plot 计算各组样本均值与 Wilcoxon 检验（缺细胞样本按 0% 参与计算）
+volcano_df <- table.plot %>%
+  dplyr::filter(as.character(Group) %in% c(g1, g2)) %>%
+  dplyr::mutate(cell = as.character(cell)) %>%
+  dplyr::group_by(cell) %>%
+  dplyr::summarise(
+    mean_g1  = mean(Estimate[Group == g1], na.rm = TRUE),
+    mean_g2  = mean(Estimate[Group == g2], na.rm = TRUE),
+    p_wilcox = tryCatch(wilcox.test(Estimate[Group == g1], Estimate[Group == g2], exact = FALSE)$p.value,
+                        error = function(e) NA_real_),
+    .groups  = "drop"
+  ) %>%
+  dplyr::mutate(
+    log2FC = ifelse(mean_g1 > 0 & mean_g2 > 0,
+                    log2(mean_g1 / mean_g2),
+                    log2((mean_g1 + 0.01) / (mean_g2 + 0.01)))
+  )
+
+if (isTRUE(use_propeller_p)) {
+  target_key <- paste(min(g1, g2), max(g1, g2), sep = "__")
+  prop_sub <- prop_pairwise_df %>%
+    dplyr::mutate(pair_key = paste(pmin(group1, group2), pmax(group1, group2), sep = "__")) %>%
+    dplyr::filter(pair_key == target_key) %>%
+    dplyr::select(cell, p_prop = P.Value)
+  volcano_df <- volcano_df %>%
+    dplyr::left_join(prop_sub, by = "cell") %>%
+    dplyr::mutate(p_val = ifelse(is.na(p_prop), p_wilcox, p_prop))
+} else {
+  volcano_df <- volcano_df %>% dplyr::mutate(p_val = p_wilcox)
+}
+
+up_lbl <- paste0("Up in ", g1)
+dn_lbl <- paste0("Up in ", g2)
+
+volcano_df <- volcano_df %>%
+  dplyr::mutate(
+    p_val      = ifelse(is.na(p_val), 1, p_val),
+    neg_log10P = -log10(pmax(p_val, 1e-300)),
+    direction  = factor(ifelse(log2FC >= 0, up_lbl, dn_lbl), levels = c(up_lbl, dn_lbl)),
+    is_sig     = p_val < p_cutoff,
+    p_txt      = ifelse(p_val < 1e-4, formatC(p_val, format = "e", digits = 1), as.character(signif(p_val, 2))),
+    pt_label   = paste0(cell, "\nP = ", p_txt)
+  )
+
+print(volcano_df[, c("cell", "mean_g1", "mean_g2", "log2FC", "p_val", "direction")])
+
+y_cut <- -log10(p_cutoff)
+p_vol <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10P)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey65", linewidth = 0.5) +
+  geom_hline(yintercept = y_cut, linetype = "dashed", color = "grey65", linewidth = 0.5) +
+  annotate("text", x = -Inf, y = y_cut, label = paste0("P = ", p_cutoff, " (uncorrected)"),
+           hjust = -0.04, vjust = -0.45, size = 3.3, color = "grey50") +
+  geom_point(aes(color = direction, size = is_sig, alpha = is_sig), stroke = 0) +
+  scale_color_manual(values = setNames(c("#E64B35", "#4DBBD5"), c(up_lbl, dn_lbl)), name = NULL, drop = FALSE) +
+  scale_size_manual(values = c(`FALSE` = 3.0, `TRUE` = 4.6), guide = "none") +
+  scale_alpha_manual(values = c(`FALSE` = 0.50, `TRUE` = 1.00), guide = "none") +
+  geom_text_repel(
+    aes(label = pt_label),
+    color = "black", size = 3.2, lineheight = 1.08,
+    segment.color = "black", segment.size = 0.35, min.segment.length = 0,
+    box.padding = 0.50, point.padding = 0.20, max.overlaps = Inf, seed = 42
+  ) +
+  expand_limits(y = y_cut * 1.15) +
+  scale_x_continuous(expand = expansion(mult = c(0.14, 0.14))) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0.03, 0.12))) +
+  coord_cartesian(clip = "off") +
+  labs(x = paste0("log2(Fold change, ", g1, " / ", g2, ")"), y = "-log10(P value)") +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.line        = element_line(color = "black", linewidth = 0.7),
+    axis.ticks       = element_line(color = "black", linewidth = 0.6),
+    axis.text        = element_text(color = "black", size = 11),
+    axis.title       = element_text(color = "black", size = 13),
+    legend.position  = "top",
+    legend.direction = "horizontal",
+    legend.text      = element_text(size = 11, color = "black"),
+    legend.key       = element_blank(),
+    plot.margin      = margin(10, 16, 10, 10)
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 3.2, alpha = 1)))
+
+print(p_vol)
+ggsave(file.path(out_dir, paste0("celltype_prop_volcano_", g1, "_vs_", g2, ".pdf")),
+       p_vol, width = 7.8, height = 6.2, useDingbats = FALSE)
+write.csv(volcano_df, file.path(out_dir, paste0("celltype_prop_volcano_", g1, "_vs_", g2, ".csv")),
+          row.names = FALSE)
+
+
+# ==============================================================================
+# 7. UMAP 按分组拆分展示 ####
+# ==============================================================================
+if ("umap" %in% Reductions(scdata)) {
+  sc_umap <- if (nrow(meta_df) < ncol(scdata)) subset(scdata, cells = rownames(meta_df)) else scdata
+  sc_umap@meta.data[[group_col]]   <- factor(as.character(sc_umap@meta.data[[group_col]]),   levels = group_levels)
+  sc_umap@meta.data[[cluster_col]] <- factor(as.character(sc_umap@meta.data[[cluster_col]]), levels = cell_levels)
+  
+  p_umap <- DimPlot(
+    sc_umap, reduction = "umap", label = FALSE,
+    group.by = cluster_col, split.by = group_col, cols = cell_colors
+  ) + NoLegend()
+  print(p_umap)
+  ggsave(file.path(out_dir, "all_cell_group_split.png"), p_umap,
+         width = max(6, length(group_levels) * 3.2), height = 4, dpi = 300)
+} else {
+  message("[提示] scdata 中未检测到名为 'umap' 的降维结果，跳过第 7 节 UMAP 绘图。")
+}
