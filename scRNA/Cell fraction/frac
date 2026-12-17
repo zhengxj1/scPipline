@@ -1186,3 +1186,425 @@ draw_roe_combined()
 dev.off()
 
 message(">>> 全部 1-10 节图表与统计结果均已保存至: ", normalizePath(out_dir, mustWork = FALSE))
+
+
+# ==============================================================================
+# 11. 细胞比例与总生存期（OS）分析（极简输入版：单/多因素 Cox 森林图 + KM 曲线） ####
+# ==============================================================================
+suppressPackageStartupMessages(library(survival))
+
+# --- 11.0 唯一需要修改的参数区 ---
+surv_sample_col <- "orig.ident"                  # 患者/样本 ID 列名（如 "orig.ident" / "Patient_ID"）
+os_time_col     <- "OS_time"                     # 总生存时间列名（如 "OS_time" / "OStime"）
+os_status_col   <- "OS_status"                   # 总生存结局列名（支持 0/1、Alive/Dead、FALSE/TRUE）
+os_time_unit    <- "Months"                      # 生存时间单位（用于 X 轴显示，如 "Months" / "Days"）
+
+# 多因素 Cox 校正协变量（设为 NULL 则仅运行单因素 Cox；缺失列自动跳过）
+cox_covariates  <- NULL                          # 如 c("Gender", "Stage", group_col)
+
+# 外部患者临床表（NULL = 自动从 scdata@meta.data 提取；若传入外部表则优先使用外部表并自动补齐缺失列）
+clin_df         <- NULL
+
+# 比例标化方式："clr_z"（CLR 后 Z-score）| "prop_z"（原始比例 Z-score）| "prop_10"（每升高 10%）
+SURV_VAR_MODE   <- "clr_z"
+
+# KM 截断方式："median" | "optimal" | 0~1 分位数（如 0.3 = Q30，高 30% 填 0.7）| >=1 固定百分比（如 30 = 30%）
+KM_SPLIT_METHOD <- 0.5
+
+# ==============================================================================
+# 11.1 自动提取数据（缺失细胞补 0%）+ 执行 Cox 回归与 KM 检验
+# ==============================================================================
+s_sid  <- trimws(as.character(scdata@meta.data[[surv_sample_col]]))
+s_cell <- trimws(as.character(scdata@meta.data[[cluster_col]]))
+s_keep <- !is.na(s_sid) & nzchar(s_sid) & !is.na(s_cell) & nzchar(s_cell)
+
+surv_cell_levels <- if (is.factor(scdata@meta.data[[cluster_col]])) {
+  intersect(levels(scdata@meta.data[[cluster_col]]), unique(s_cell[s_keep]))
+} else {
+  sort(unique(s_cell[s_keep]))
+}
+
+surv_prop_wide <- data.frame(
+  Sample_ID = s_sid[s_keep],
+  cell      = factor(s_cell[s_keep], levels = surv_cell_levels),
+  stringsAsFactors = FALSE
+) %>%
+  dplyr::count(Sample_ID, cell, name = "n") %>%
+  tidyr::complete(Sample_ID, cell, fill = list(n = 0)) %>%
+  dplyr::group_by(Sample_ID) %>%
+  dplyr::mutate(Estimate = n / pmax(sum(n), 1) * 100) %>%   # 修复：避免 ifelse(length-1) 截断向量
+  dplyr::ungroup() %>%
+  dplyr::select(Sample_ID, cell, Estimate) %>%
+  tidyr::pivot_wider(names_from = cell, values_from = Estimate, values_fill = 0)
+
+surv_prop_mat <- as.matrix(surv_prop_wide[, surv_cell_levels, drop = FALSE])
+rownames(surv_prop_mat) <- surv_prop_wide$Sample_ID
+
+# 核对前 6 例样本的细胞比例（每行之和应为 100）
+print(round(head(surv_prop_mat), 2))
+
+# 2) 自动从 scdata@meta.data 提取临床与生存列；若提供了 clin_df 则优先合并覆盖
+need_cols <- setdiff(unique(c(os_time_col, os_status_col, cox_covariates)), c(NA, "", surv_sample_col))
+meta_hit  <- intersect(need_cols, colnames(scdata@meta.data))
+
+surv_clin <- data.frame(Sample_ID = rownames(surv_prop_mat), stringsAsFactors = FALSE)
+if (length(meta_hit) > 0) {
+  sc_clin_sub <- scdata@meta.data[s_keep, c(surv_sample_col, meta_hit), drop = FALSE] %>%
+    dplyr::mutate(Sample_ID = trimws(as.character(.data[[surv_sample_col]]))) %>%
+    dplyr::group_by(Sample_ID) %>%
+    dplyr::summarise(
+      dplyr::across(dplyr::all_of(meta_hit), ~ {
+        v <- .x[!is.na(.x) & nzchar(trimws(as.character(.x)))]
+        if (length(v) == 0) .x[NA_integer_] else v[1]
+      }),
+      .groups = "drop"
+    )
+  surv_clin <- dplyr::left_join(surv_clin, sc_clin_sub, by = "Sample_ID")
+}
+
+if (!is.null(clin_df)) {
+  stopifnot("clin_df 需为数据框且包含 surv_sample_col 列" = is.data.frame(clin_df) && surv_sample_col %in% colnames(clin_df))
+  ext_df <- as.data.frame(clin_df)
+  ext_df$Sample_ID <- trimws(as.character(ext_df[[surv_sample_col]]))
+  ext_df <- ext_df[!duplicated(ext_df$Sample_ID), , drop = FALSE]
+  for (col_nm in intersect(need_cols, colnames(ext_df))) {
+    surv_clin[[col_nm]] <- ext_df[[col_nm]][match(surv_clin$Sample_ID, ext_df$Sample_ID)]
+  }
+}
+
+parse_os_status <- function(x) {
+  if (is.logical(x)) return(as.integer(x))
+  if (is.numeric(x) && all(stats::na.omit(x) %in% c(0, 1))) return(as.integer(x))
+  xc <- tolower(trimws(as.character(x)))
+  out <- rep(NA_integer_, length(xc))
+  out[xc %in% c("0", "alive", "living", "censored", "no", "false", "0:living")]         <- 0L
+  out[xc %in% c("1", "dead", "deceased", "death", "event", "yes", "true", "1:deceased")] <- 1L
+  out
+}
+
+surv_clin$OS_time   <- suppressWarnings(as.numeric(as.character(surv_clin[[os_time_col]])))
+surv_clin$OS_status <- parse_os_status(surv_clin[[os_status_col]])
+print(table(Raw_Status = surv_clin[[os_status_col]], Parsed_01 = surv_clin$OS_status, useNA = "ifany"))
+
+surv_clin <- surv_clin %>% dplyr::filter(!is.na(OS_time), OS_time >= 0, !is.na(OS_status))
+stopifnot("有效生存患者数不足 6 例，无法进行生存分析。" = nrow(surv_clin) >= 6)
+
+# 3) 在有效生存队列内按 SURV_VAR_MODE 标化预测矩阵
+prop_sub_mat <- surv_prop_mat[surv_clin$Sample_ID, , drop = FALSE]
+if (SURV_VAR_MODE == "clr_z") {
+  lp_tmp <- log((prop_sub_mat / 100) + 1e-4)
+  cox_pred_mat <- scale(lp_tmp - rowMeans(lp_tmp))
+  hr_unit_lbl  <- "per 1-SD (CLR)"
+} else if (SURV_VAR_MODE == "prop_z") {
+  cox_pred_mat <- scale(prop_sub_mat)
+  hr_unit_lbl  <- "per 1-SD (%)"
+} else if (SURV_VAR_MODE == "prop_10") {
+  cox_pred_mat <- prop_sub_mat / 10
+  hr_unit_lbl  <- "per 10% increase"
+} else {
+  stop("SURV_VAR_MODE 必须为 'clr_z'、'prop_z' 或 'prop_10'。")
+}
+
+# 整理可用协变量
+active_covs <- intersect(cox_covariates, colnames(surv_clin))
+if (length(setdiff(cox_covariates, active_covs)) > 0) {
+  message("[提示] 未找到以下协变量列，已跳过: ", paste(setdiff(cox_covariates, active_covs), collapse = ", "))
+}
+for (cv in active_covs) {
+  if (!is.numeric(surv_clin[[cv]])) {
+    vc <- trimws(as.character(surv_clin[[cv]]))
+    vc[!nzchar(vc) | tolower(vc) %in% c("na", "nan", "null", "unknown")] <- NA_character_
+    surv_clin[[cv]] <- factor(vc)
+  }
+}
+
+# 4) 批量计算单因素 Cox、多因素校正 Cox 与 KM 截断值
+get_km_cut <- function(x, time, status, ct, method) {
+  if (is.character(method) && method == "optimal") {
+    qs <- sort(unique(x)); best_c <- stats::median(x, na.rm = TRUE); best_x <- -Inf
+    for (cv in qs[-length(qs)]) {
+      g <- ifelse(x > cv, "High", "Low"); tb <- table(g)
+      if (length(tb) < 2 || min(tb) < ceiling(length(x) * 0.2)) next
+      chi <- tryCatch(survival::survdiff(survival::Surv(time, status) ~ g)$chisq, error = function(e) NA_real_)
+      if (is.finite(chi) && chi > best_x) { best_x <- chi; best_c <- cv }
+    }
+    return(list(val = best_c, label = "optimal"))
+  }
+  if (is.numeric(method)) {
+    v <- if (!is.null(names(method))) unname(method[ct]) else method[1]
+    if (!is.na(v)) {
+      if (v > 0 && v < 1) return(list(val = as.numeric(stats::quantile(x, probs = v, na.rm = TRUE)), label = sprintf("Q%.0f", v * 100)))
+      if (v >= 1)         return(list(val = v, label = "fixed"))
+    }
+  }
+  list(val = stats::median(x, na.rm = TRUE), label = "median")
+}
+
+get_cox_vec <- function(fit) {
+  sm <- summary(fit)
+  if (!("cell_val" %in% rownames(sm$coefficients))) return(c(hr = NA_real_, low = NA_real_, high = NA_real_, p = NA_real_))
+  c(
+    hr   = unname(sm$conf.int["cell_val", "exp(coef)"]),
+    low  = unname(sm$conf.int["cell_val", "lower .95"]),
+    high = unname(sm$conf.int["cell_val", "upper .95"]),
+    p    = unname(sm$coefficients["cell_val", "Pr(>|z|)"])
+  )
+}
+
+surv_cox_df <- dplyr::bind_rows(lapply(surv_cell_levels, function(ct) {
+  df_ct <- surv_clin
+  df_ct$cell_val  <- as.numeric(cox_pred_mat[df_ct$Sample_ID, ct])
+  df_ct$cell_prop <- as.numeric(surv_prop_mat[df_ct$Sample_ID, ct])
+  df_uni <- df_ct[is.finite(df_ct$cell_val), , drop = FALSE]
+  
+  uni <- if (nrow(df_uni) >= 6 && stats::sd(df_uni$cell_val) > 0) {
+    tryCatch(get_cox_vec(survival::coxph(survival::Surv(OS_time, OS_status) ~ cell_val, data = df_uni)),
+             error = function(e) c(hr = NA_real_, low = NA_real_, high = NA_real_, p = NA_real_))
+  } else c(hr = NA_real_, low = NA_real_, high = NA_real_, p = NA_real_)
+  
+  adj <- c(hr = NA_real_, low = NA_real_, high = NA_real_, p = NA_real_)
+  used_covs <- character(0); n_adj <- NA_integer_; ev_adj <- NA_integer_
+  if (length(active_covs) > 0) {
+    df_adj <- df_uni[stats::complete.cases(df_uni[, active_covs, drop = FALSE]), , drop = FALSE]
+    n_adj  <- nrow(df_adj); ev_adj <- sum(df_adj$OS_status == 1)
+    for (cv in active_covs) {
+      if (is.factor(df_adj[[cv]])) {
+        df_adj[[cv]] <- droplevels(df_adj[[cv]])
+        if (nlevels(df_adj[[cv]]) >= 2) used_covs <- c(used_covs, cv)
+      } else if (stats::sd(df_adj[[cv]], na.rm = TRUE) > 0) {
+        used_covs <- c(used_covs, cv)
+      }
+    }
+    if (n_adj >= 8 && ev_adj >= 3 && length(used_covs) > 0 && stats::sd(df_adj$cell_val) > 0) {
+      fml <- stats::as.formula(paste("survival::Surv(OS_time, OS_status) ~ cell_val +", paste(paste0("`", used_covs, "`"), collapse = " + ")))
+      adj <- tryCatch(get_cox_vec(survival::coxph(fml, data = df_adj)),
+                      error = function(e) c(hr = NA_real_, low = NA_real_, high = NA_real_, p = NA_real_))
+    }
+  }
+  
+  cut_info <- get_km_cut(df_uni$cell_prop, df_uni$OS_time, df_uni$OS_status, ct, KM_SPLIT_METHOD)
+  km_grp   <- ifelse(df_uni$cell_prop > cut_info$val, "High", "Low")
+  if (length(unique(km_grp)) < 2 && cut_info$label != "fixed") {
+    km_grp <- ifelse(df_uni$cell_prop >= cut_info$val & df_uni$cell_prop > 0, "High", "Low")
+  }
+  p_lr <- if (length(unique(km_grp)) == 2) {
+    tryCatch(stats::pchisq(survival::survdiff(survival::Surv(OS_time, OS_status) ~ km_grp, data = df_uni)$chisq, 1, lower.tail = FALSE),
+             error = function(e) NA_real_)
+  } else NA_real_
+  
+  data.frame(
+    cell = ct, n_uni = nrow(df_uni), events_uni = sum(df_uni$OS_status == 1),
+    Uni_HR = unname(uni["hr"]), Uni_CI_low = unname(uni["low"]), Uni_CI_high = unname(uni["high"]), Uni_P = unname(uni["p"]),
+    n_adj = n_adj, events_adj = ev_adj,
+    Adj_HR = unname(adj["hr"]), Adj_CI_low = unname(adj["low"]), Adj_CI_high = unname(adj["high"]), Adj_P = unname(adj["p"]),
+    Covariates = paste(used_covs, collapse = " + "),
+    KM_Split_Label = cut_info$label, KM_Cutoff_Pct = cut_info$val, KM_Logrank_P = p_lr,
+    stringsAsFactors = FALSE, row.names = NULL
+  )
+})) %>%
+  dplyr::mutate(Uni_FDR = stats::p.adjust(Uni_P, "BH"), Adj_FDR = stats::p.adjust(Adj_P, "BH"))
+
+print(surv_cox_df[, c("cell", "n_uni", "Uni_HR", "Uni_P", "Adj_HR", "Adj_P", "KM_Split_Label", "KM_Cutoff_Pct", "KM_Logrank_P")])
+write.csv(surv_cox_df, file.path(out_dir, "celltype_Survival_Cox_Results.csv"), row.names = FALSE)
+
+# ==============================================================================
+# 11.2 CNS 风格 Cox 森林图（与原版完全一致）
+# ==============================================================================
+has_adj       <- any(!is.na(surv_cox_df$Adj_HR))
+cov_str_title <- if (has_adj) unique(surv_cox_df$Covariates[nzchar(surv_cox_df$Covariates)])[1] else "None"
+ord_cells     <- surv_cox_df %>%
+  dplyr::mutate(sort_hr = ifelse(has_adj & !is.na(Adj_HR), Adj_HR, Uni_HR)) %>%
+  dplyr::arrange(desc(sort_hr)) %>%
+  dplyr::pull(cell)
+
+fmt_hr_ci  <- function(hr, lo, hi) ifelse(is.na(hr) | !is.finite(hr), "NA", sprintf("%.2f (%.2f–%.2f)", hr, lo, hi))
+fmt_p_surv <- function(p) ifelse(is.na(p), "NA", ifelse(p < 0.001, formatC(p, format = "e", digits = 1), sprintf("%.3f", p)))
+
+forest_long <- dplyr::bind_rows(
+  surv_cox_df %>% dplyr::transmute(cell, Model = "Univariate", HR = Uni_HR, CI_low = Uni_CI_low, CI_high = Uni_CI_high, P = Uni_P),
+  if (has_adj) surv_cox_df %>% dplyr::transmute(cell, Model = "Adjusted", HR = Adj_HR, CI_low = Adj_CI_low, CI_high = Adj_CI_high, P = Adj_P) else NULL
+) %>%
+  dplyr::filter(!is.na(HR), is.finite(HR)) %>%
+  dplyr::mutate(
+    cell   = factor(cell, levels = rev(ord_cells)),
+    Model  = factor(Model, levels = c("Adjusted", "Univariate")),
+    is_sig = !is.na(P) & P < 0.05,
+    Dir    = dplyr::case_when(is_sig & HR > 1 ~ "Risk (P < 0.05)", is_sig & HR < 1 ~ "Protective (P < 0.05)", TRUE ~ "NS")
+  )
+
+xlim_lo <- min(max(0.15, min(0.5, stats::quantile(forest_long$CI_low,  0.05, na.rm = TRUE) * 0.85)), min(forest_long$HR, na.rm = TRUE) * 0.8)
+xlim_hi <- max(min(12.0, max(2.2, stats::quantile(forest_long$CI_high, 0.95, na.rm = TRUE) * 1.15)), max(forest_long$HR, na.rm = TRUE) * 1.2)
+forest_long <- forest_long %>% dplyr::mutate(CI_low_vis = pmax(CI_low, xlim_lo), CI_high_vis = pmin(CI_high, xlim_hi))
+
+p_forest_left <- ggplot(forest_long, aes(x = HR, y = cell, color = Dir, shape = Model)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey45", linewidth = 0.55) +
+  geom_errorbarh(aes(xmin = CI_low_vis, xmax = CI_high_vis), height = 0.22, linewidth = 0.65, position = position_dodge(width = 0.52)) +
+  geom_point(aes(fill = ifelse(Model == "Adjusted" | !has_adj, Dir, "Univariate")), size = 2.8, stroke = 0.7, position = position_dodge(width = 0.52)) +
+  scale_x_log10(limits = c(xlim_lo, xlim_hi), breaks = scales::breaks_log(n = 5), labels = scales::label_number(accuracy = 0.1)) +
+  scale_color_manual(values = c("Risk (P < 0.05)" = "#B2182B", "Protective (P < 0.05)" = "#2166AC", "NS" = "grey45"), name = "Prognosis") +
+  scale_fill_manual(values = c("Risk (P < 0.05)" = "#B2182B", "Protective (P < 0.05)" = "#2166AC", "NS" = "grey55", "Univariate" = "white"), guide = "none") +
+  scale_shape_manual(values = c("Adjusted" = 21, "Univariate" = 22),
+                     labels = c("Adjusted" = paste0("Adjusted (", cov_str_title, ")"), "Univariate" = "Univariate"),
+                     name = "Cox Model", guide = if (has_adj) "legend" else "none") +
+  labs(x = paste0("Hazard Ratio (", hr_unit_lbl, ", log scale)"), y = NULL) +
+  theme_science() +
+  theme(
+    axis.text.y = element_text(size = 10, face = "bold", color = "black"),
+    axis.text.x = element_text(size = 9.5, color = "black"),
+    axis.title.x = element_text(size = 10.5, face = "bold"),
+    panel.grid.major.y = element_line(color = "grey94", linewidth = 0.35),
+    legend.position = "bottom", legend.box = "vertical", legend.margin = margin(0, 0, 0, 0),
+    plot.margin = margin(18, 4, 8, 8)
+  )
+
+tbl_df <- surv_cox_df %>%
+  dplyr::mutate(cell = factor(cell, levels = rev(ord_cells)),
+                uni_txt = fmt_hr_ci(Uni_HR, Uni_CI_low, Uni_CI_high), uni_p = fmt_p_surv(Uni_P),
+                adj_txt = fmt_hr_ci(Adj_HR, Adj_CI_low, Adj_CI_high), adj_p = fmt_p_surv(Adj_P))
+
+if (has_adj) {
+  p_forest_right <- ggplot(tbl_df, aes(y = cell)) +
+    geom_text(aes(x = 0.0, label = uni_txt), hjust = 0, size = 3.1, color = "grey30") +
+    geom_text(aes(x = 2.0, label = uni_p, fontface = ifelse(!is.na(Uni_P) & Uni_P < 0.05, "bold", "plain")), hjust = 0, size = 3.1, color = "grey30") +
+    geom_text(aes(x = 3.1, label = adj_txt), hjust = 0, size = 3.1, color = "black") +
+    geom_text(aes(x = 5.1, label = adj_p, fontface = ifelse(!is.na(Adj_P) & Adj_P < 0.05, "bold", "plain"),
+                  color = ifelse(!is.na(Adj_P) & Adj_P < 0.05, "#B2182B", "black")), hjust = 0, size = 3.1) +
+    scale_color_identity() +
+    annotate("text", x = c(0.0, 2.0, 3.1, 5.1), y = length(ord_cells) + 0.65, label = c("Uni HR (95% CI)", "Uni P", "Adj HR (95% CI)", "Adj P"), hjust = 0, fontface = "bold", size = 3.2) +
+    annotate("segment", x = 0, xend = 6.0, y = length(ord_cells) + 0.35, yend = length(ord_cells) + 0.35, linewidth = 0.45) +
+    scale_x_continuous(limits = c(0, 6.1), expand = c(0, 0)) + scale_y_discrete(drop = FALSE) +
+    coord_cartesian(clip = "off") + theme_void() + theme(plot.margin = margin(18, 8, 8, 0))
+  forest_widths <- c(1.15, 1.35); forest_pdf_w <- 10.6
+} else {
+  p_forest_right <- ggplot(tbl_df, aes(y = cell)) +
+    geom_text(aes(x = 0.0, label = uni_txt), hjust = 0, size = 3.2, color = "black") +
+    geom_text(aes(x = 2.1, label = uni_p, fontface = ifelse(!is.na(Uni_P) & Uni_P < 0.05, "bold", "plain"),
+                  color = ifelse(!is.na(Uni_P) & Uni_P < 0.05, "#B2182B", "black")), hjust = 0, size = 3.2) +
+    scale_color_identity() +
+    annotate("text", x = c(0.0, 2.1), y = length(ord_cells) + 0.65, label = c("HR (95% CI)", "P value"), hjust = 0, fontface = "bold", size = 3.3) +
+    annotate("segment", x = 0, xend = 3.0, y = length(ord_cells) + 0.35, yend = length(ord_cells) + 0.35, linewidth = 0.45) +
+    scale_x_continuous(limits = c(0, 3.1), expand = c(0, 0)) + scale_y_discrete(drop = FALSE) +
+    coord_cartesian(clip = "off") + theme_void() + theme(plot.margin = margin(18, 8, 8, 0))
+  forest_widths <- c(1.3, 0.85); forest_pdf_w <- 8.2
+}
+
+p_forest_combo <- (p_forest_left + p_forest_right + patchwork::plot_layout(widths = forest_widths)) +
+  patchwork::plot_annotation(
+    title    = paste0("Cell Proportion Association with Overall Survival (", cluster_col, ")"),
+    subtitle = if (has_adj) paste0("Multivariable Cox adjusted for: ", cov_str_title) else "Univariate Cox regression",
+    theme    = theme(plot.title = element_text(face = "bold", size = 12, hjust = 0),
+                     plot.subtitle = element_text(size = 9.5, color = "grey30", hjust = 0))
+  )
+
+print(p_forest_combo)
+ggsave(file.path(out_dir, "celltype_Survival_Cox_Forest.pdf"), p_forest_combo,
+       width = forest_pdf_w, height = max(4.2, length(ord_cells) * 0.52 + 2.2), useDingbats = FALSE)
+
+# ==============================================================================
+# 11.3 CNS 风格 Kaplan–Meier 曲线 + 风险表（与原版完全一致）
+# ==============================================================================
+plot_cns_km_single <- function(df_sub, ct_name, cox_row, time_unit = "Months") {
+  cut_v <- cox_row$KM_Cutoff_Pct
+  grp_v <- ifelse(df_sub$cell_prop > cut_v, "High", "Low")
+  if (length(unique(grp_v)) < 2 && cox_row$KM_Split_Label != "fixed") {
+    grp_v <- ifelse(df_sub$cell_prop >= cut_v & df_sub$cell_prop > 0, "High", "Low")
+  }
+  if (length(unique(grp_v)) < 2) return(NULL)
+  
+  df_sub$Strata <- factor(grp_v, levels = c("High", "Low"))
+  sf <- survival::survfit(survival::Surv(OS_time, OS_status) ~ Strata, data = df_sub)
+  
+  strata_names <- sub("^Strata=", "", names(sf$strata))
+  curve_df <- dplyr::bind_rows(
+    data.frame(time = 0, surv = 1, lower = 1, upper = 1, n.censor = 0, Strata = strata_names),
+    data.frame(time = sf$time, surv = sf$surv,
+               lower = ifelse(is.na(sf$lower), sf$surv, sf$lower),
+               upper = ifelse(is.na(sf$upper), sf$surv, sf$upper),
+               n.censor = sf$n.censor, Strata = rep(strata_names, sf$strata))
+  ) %>% dplyr::mutate(Strata = factor(Strata, levels = c("High", "Low")))
+  
+  x_max <- max(df_sub$OS_time, na.rm = TRUE); x_breaks <- pretty(c(0, x_max), n = 5); x_lim <- max(x_max, max(x_breaks))
+  stat_lines <- c(
+    sprintf("Log-rank P = %s", fmt_p_surv(cox_row$KM_Logrank_P)),
+    sprintf("Uni HR = %s, P = %s", fmt_hr_ci(cox_row$Uni_HR, cox_row$Uni_CI_low, cox_row$Uni_CI_high), fmt_p_surv(cox_row$Uni_P))
+  )
+  if (!is.na(cox_row$Adj_HR)) {
+    stat_lines <- c(stat_lines, sprintf("Adj HR = %s, P = %s", fmt_hr_ci(cox_row$Adj_HR, cox_row$Adj_CI_low, cox_row$Adj_CI_high), fmt_p_surv(cox_row$Adj_P)))
+  }
+  
+  km_cols <- c("High" = "#B2182B", "Low" = "#2166AC")
+  km_lbls <- c("High" = sprintf("High (n=%d)", sum(df_sub$Strata == "High")),
+               "Low"  = sprintf("Low (n=%d)",  sum(df_sub$Strata == "Low")))
+  sub_ttl <- sprintf("Cutpoint (%s): %.2f%%%s", cox_row$KM_Split_Label, cut_v,
+                     if (nzchar(cox_row$Covariates)) paste0(" | Adj: ", cox_row$Covariates) else "")
+  
+  p_top <- ggplot(curve_df, aes(x = time, y = surv, color = Strata, fill = Strata)) +
+    geom_ribbon(aes(ymin = lower, ymax = upper), stat = "identity", alpha = 0.12, color = NA) +
+    geom_step(linewidth = 0.9) +
+    geom_point(data = dplyr::filter(curve_df, n.censor > 0), shape = 3, size = 1.6, stroke = 0.65, show.legend = FALSE) +
+    annotate("text", x = x_lim * 0.02, y = 0.04, label = paste(stat_lines, collapse = "\n"),
+             hjust = 0, vjust = 0, size = 2.85, color = "black", lineheight = 1.15) +
+    scale_color_manual(values = km_cols, labels = km_lbls, name = NULL) +
+    scale_fill_manual(values = km_cols, guide = "none") +
+    scale_x_continuous(limits = c(0, x_lim), breaks = x_breaks, expand = c(0.02, 0.02)) +
+    scale_y_continuous(limits = c(0, 1.03), breaks = seq(0, 1, 0.25), labels = scales::percent_format(accuracy = 1), expand = c(0.02, 0)) +
+    labs(title = ct_name, subtitle = sub_ttl, x = NULL, y = "Overall Survival") +
+    theme_science() +
+    theme(
+      plot.title = element_text(face = "bold", size = 11, hjust = 0),
+      plot.subtitle = element_text(size = 8.0, color = "grey35", hjust = 0),
+      legend.position = c(0.98, 0.98), legend.justification = c(1, 1),
+      legend.background = element_rect(fill = scales::alpha("white", 0.75), color = NA),
+      legend.text = element_text(size = 8.5, face = "bold"), legend.key.width = grid::unit(0.55, "cm"),
+      plot.margin = margin(6, 10, 2, 8)
+    )
+  
+  sm_risk <- summary(sf, times = x_breaks, extend = TRUE)
+  risk_df <- data.frame(time = sm_risk$time, n.risk = sm_risk$n.risk,
+                        Strata = factor(sub("^Strata=", "", as.character(sm_risk$strata)), levels = c("Low", "High")))
+  
+  p_risk <- ggplot(risk_df, aes(x = time, y = Strata, label = n.risk, color = Strata)) +
+    geom_text(size = 3.0, fontface = "bold", show.legend = FALSE) +
+    scale_color_manual(values = km_cols) +
+    scale_x_continuous(limits = c(0, x_lim), breaks = x_breaks, expand = c(0.02, 0.02)) +
+    labs(x = paste0("Overall Survival (", time_unit, ")"), y = "At risk") +
+    theme_classic(base_size = 9.5) +
+    theme(
+      axis.line.y = element_blank(), axis.ticks.y = element_blank(),
+      axis.text.y = element_text(face = "bold", size = 8.5, color = c("#2166AC", "#B2182B")),
+      axis.text.x = element_text(size = 8.5, color = "black"),
+      axis.title.x = element_text(face = "bold", size = 9.5, color = "black"),
+      axis.title.y = element_text(face = "bold", size = 8.5, color = "grey30"),
+      plot.margin = margin(0, 10, 6, 8)
+    )
+  
+  p_top / p_risk + patchwork::plot_layout(heights = c(3.2, 1.0))
+}
+
+km_plot_list <- list()
+pdf(file.path(out_dir, "celltype_Survival_KM_All.pdf"), width = 5.4, height = 5.2, useDingbats = FALSE)
+for (ct in ord_cells) {
+  row_ct <- surv_cox_df[surv_cox_df$cell == ct, , drop = FALSE]
+  df_sub <- surv_clin
+  df_sub$cell_prop <- as.numeric(surv_prop_mat[df_sub$Sample_ID, ct])
+  p_km <- plot_cns_km_single(df_sub, ct, row_ct, time_unit = os_time_unit)
+  if (!is.null(p_km)) { km_plot_list[[ct]] <- p_km; print(p_km) }
+}
+dev.off()
+
+if (length(km_plot_list) > 0) {
+  sig_cts <- surv_cox_df %>%
+    dplyr::mutate(min_p = suppressWarnings(pmin(Uni_P, Adj_P, KM_Logrank_P, na.rm = TRUE))) %>%
+    dplyr::arrange(min_p) %>%
+    dplyr::filter(cell %in% names(km_plot_list)) %>%
+    dplyr::slice_head(n = min(6, length(km_plot_list))) %>%
+    dplyr::pull(cell)
+  
+  ncol_km <- min(3, length(sig_cts)); nrow_km <- ceiling(length(sig_cts) / ncol_km)
+  p_km_grid <- patchwork::wrap_plots(km_plot_list[sig_cts], ncol = ncol_km)
+  print(p_km_grid)
+  ggsave(file.path(out_dir, "celltype_Survival_KM_TopGrid.pdf"), p_km_grid,
+         width = ncol_km * 4.8, height = nrow_km * 4.6, useDingbats = FALSE)
+}
+
+message(">>> 第 11 节生存分析已保存至: ", normalizePath(out_dir, mustWork = FALSE))
