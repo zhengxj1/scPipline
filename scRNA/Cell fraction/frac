@@ -1,7 +1,7 @@
 .libPaths("/home/jing/anaconda3/envs/SCP/lib/R/library")
 
 # ==============================================================================
-# 1. 环境设置、参数指定与全量数据准备（运行完本节即可自由运行第 2-7 节） ####
+# 1. 环境设置、参数指定与全量数据准备（运行完本节即可自由运行第 2-10 节） ####
 # ==============================================================================
 suppressPackageStartupMessages({
   library(Seurat)
@@ -15,18 +15,24 @@ suppressPackageStartupMessages({
   library(rstatix)
   library(patchwork)
   library(scales)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(grid)
 })
+
+# 清空上一次换分组可能残留的统计结果，避免第 6、10 节误用旧表
+rm(list = intersect(c("prop_res", "prop_pairwise_df", "roe_df"), ls()))
 
 # --- 手动指定本次要分析的列名（每次换分组只需改这里） ---
 cluster_col <- "level4"      # 细胞类型列名，如 "level1" / "level4"
-group_col   <- "snNMFclass"    # 分组列名
+group_col   <- "snNMFclass"  # 分组列名
 sample_col  <- "orig.ident"  # 样本/患者 ID 列名
 
-# 可选：手动固定分组顺序（不指定设为 NULL）
-group_order <- NULL          # 例如 c("NC", "EXP") 或 c("NMF1", "NMF2", "NMF3")
+# 可选：手动固定分组顺序（不指定设为 NULL；火山图默认按“靠后组 / 靠前组”作比）
+group_order <- NULL          # 例如 c("AC", "NEC", "Stemness")
 
-# 输出目录
-out_dir <- "./plot_out"
+# 自动按参数建独立子目录，防止切换 cluster_col / group_col 互相覆盖
+out_dir <- file.path("./plot_out", paste0(cluster_col, "_by_", group_col))
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 # 兼容已有环境中的 theme_science() 和 color_mapping / color_maping
@@ -66,8 +72,8 @@ stopifnot(
 raw_sid  <- trimws(as.character(scdata@meta.data[[sample_col]]))
 raw_grp  <- trimws(as.character(scdata@meta.data[[group_col]]))
 raw_cell <- trimws(as.character(scdata@meta.data[[cluster_col]]))
-keep_idx <- !is.na(raw_sid) & nzchar(raw_sid) &
-  !is.na(raw_grp) & nzchar(raw_grp) &
+keep_idx <- !is.na(raw_sid)  & nzchar(raw_sid)  &
+  !is.na(raw_grp)  & nzchar(raw_grp)  &
   !is.na(raw_cell) & nzchar(raw_cell)
 stopifnot("过滤缺失值后无有效细胞，请检查列名。" = any(keep_idx))
 
@@ -142,7 +148,6 @@ table.plot <- meta_df %>%
   ) %>%
   dplyr::ungroup()
 
-# 强制校验每个样本都包含全部细胞类型（缺失者为 0%）
 stopifnot(nrow(table.plot) == length(unit_order) * length(cell_levels))
 
 table.plot$Unit_ID    <- factor(table.plot$Unit_ID,    levels = rev(unit_order))
@@ -157,7 +162,23 @@ valid_groups <- cell_count_df %>%
 valid_groups <- intersect(group_levels, valid_groups)
 comparison_list <- if (length(valid_groups) >= 2) combn(valid_groups, 2, simplify = FALSE) else list()
 
-# 打印准备状态摘要
+# 过滤出有效分组的箱线图子表（避免某分组 n=1 时 P 值支架 X 坐标错位）
+table.plot.valid <- table.plot %>%
+  dplyr::filter(as.character(Group) %in% valid_groups) %>%
+  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups))
+
+# 1.5 构建样本 × 细胞百分比宽矩阵 prop_mat（供第 8 节 PCA 与第 9 节共变热图复用）
+prop_wide <- table.plot %>%
+  dplyr::mutate(Unit_ID = as.character(Unit_ID), cell = as.character(cell)) %>%
+  dplyr::select(Unit_ID, cell, Estimate) %>%
+  tidyr::pivot_wider(names_from = cell, values_from = Estimate, values_fill = 0)
+prop_mat <- as.matrix(prop_wide[, cell_levels, drop = FALSE])
+rownames(prop_mat) <- prop_wide$Unit_ID
+
+# 对应每个样本单元的分组向量
+unit_group_map <- setNames(as.character(cell_count_df$Group), as.character(cell_count_df$Unit_ID))
+prop_groups    <- factor(unit_group_map[rownames(prop_mat)], levels = group_levels)
+
 message(sprintf(
   ">>> 数据准备完成：有效细胞 %d | 样本单元 %d | 细胞类型 %d | 样本缺失细胞已补 0 共 %d 项",
   nrow(meta_df), length(unit_order), length(cell_levels), sum(table.plot$n == 0)
@@ -227,22 +248,20 @@ print(combined_plot_flip)
 dev.off()
 
 # 3.2 全亚群汇总箱线图（Wilcoxon 检验，含 0% 样本）
-stat.test <- table.plot %>%
-  dplyr::filter(as.character(Group) %in% valid_groups) %>%
-  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+stat.test <- table.plot.valid %>%
   dplyr::group_by(cell) %>%
   rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
   rstatix::adjust_pvalue(method = "none") %>%
   rstatix::add_xy_position(x = "cell", dodge = 0.75) %>%
   dplyr::mutate(label = ifelse(is.na(p), "NA", format.pval(replace(p, is.na(p), 1), digits = 3, eps = 0.001)))
 
-p_final_manual <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
+p_final_manual <- ggplot(table.plot.valid, aes(x = cell, y = Estimate)) +
   geom_boxplot(aes(color = Group), outlier.colour = NA, width = 0.6, position = position_dodge(0.75)) +
   geom_jitter(aes(color = Group), size = 1.5, position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75)) +
   stat_pvalue_manual(stat.test, label = "label", tip.length = 0.01, bracket.size = 0.4,
                      size = 3.2, vjust = -0.2, hide.ns = FALSE) +
   scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.18))) +
-  scale_color_manual(name = "Group", values = group_colors) +
+  scale_color_manual(name = "Group", values = group_colors[valid_groups]) +
   theme_science() +
   xlab("") + ylab("Cellular fraction (%) of all cells") +
   theme(axis.title.y = element_text(size = 14), axis.text.x = element_text(angle = 45, hjust = 1))
@@ -254,9 +273,7 @@ print(p_final_manual)
 dev.off()
 
 # 3.3 每个细胞类型单独箱线图（多页 PDF）
-stat.test.all <- table.plot %>%
-  dplyr::filter(as.character(Group) %in% valid_groups) %>%
-  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+stat.test.all <- table.plot.valid %>%
   dplyr::group_by(cell) %>%
   rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
   rstatix::adjust_pvalue(method = "none") %>%
@@ -264,14 +281,14 @@ stat.test.all <- table.plot %>%
   dplyr::mutate(label = ifelse(is.na(p), "NA", format.pval(replace(p, is.na(p), 1), digits = 3, eps = 0.001)))
 
 pdf(file.path(out_dir, "all_cell_fraction_each_celltype.pdf"), height = 5, width = 4.5, useDingbats = FALSE)
-for (ct_i in levels(table.plot$cell)) {
+for (ct_i in levels(table.plot.valid$cell)) {
   stat.temp <- subset(stat.test.all, cell == ct_i)
-  p_ct <- ggplot(subset(table.plot, cell == ct_i), aes(x = Group, y = Estimate, color = Group)) +
+  p_ct <- ggplot(subset(table.plot.valid, cell == ct_i), aes(x = Group, y = Estimate, color = Group)) +
     geom_boxplot(width = 0.5, position = position_dodge(0.75), outlier.colour = NA) +
     geom_jitter(size = 1.5, width = 0.15) +
     stat_pvalue_manual(stat.temp, label = "label", tip.length = 0.01, bracket.size = 0.4,
                        size = 3, vjust = -0.2, hide.ns = FALSE) +
-    scale_color_manual(name = "Group", values = group_colors) +
+    scale_color_manual(name = "Group", values = group_colors[valid_groups]) +
     scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.18))) +
     theme_science() +
     theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
@@ -333,7 +350,7 @@ ggsave(file.path(out_dir, "celltype_Roe_heatmap.pdf"), p_roe,
 
 
 # ==============================================================================
-# 5. propeller 差异比例分析（若未重装 limma 可直接跳过本节跑第 6、7 节） ####
+# 5. propeller 差异比例分析 ####
 # ==============================================================================
 library(speckle)
 library(limma)
@@ -415,10 +432,7 @@ prop_pairwise_df <- dplyr::bind_rows(lapply(seq_len(ncol(pair_mat)), function(k)
 }))
 write.csv(prop_pairwise_df, file.path(out_dir, "propeller_pairwise_results.csv"), row.names = FALSE)
 
-# 独立计算括号位置（即便跳过第 3 节也能直接画图）
-stat.pos <- table.plot %>%
-  dplyr::filter(as.character(Group) %in% valid_groups) %>%
-  dplyr::mutate(Group = factor(as.character(Group), levels = valid_groups)) %>%
+stat.pos <- table.plot.valid %>%
   dplyr::group_by(cell) %>%
   rstatix::wilcox_test(Estimate ~ Group, comparisons = comparison_list) %>%
   rstatix::add_xy_position(x = "cell", dodge = 0.75)
@@ -439,13 +453,13 @@ stat.propeller <- stat.pos %>%
     label = paste0("FDR=", ifelse(is.na(prop_fdr), "NA", format.pval(replace(prop_fdr, is.na(prop_fdr), 1), digits = 2, eps = 0.001)))
   )
 
-p_final_propeller <- ggplot(table.plot, aes(x = cell, y = Estimate)) +
+p_final_propeller <- ggplot(table.plot.valid, aes(x = cell, y = Estimate)) +
   geom_boxplot(aes(color = Group), outlier.colour = NA, width = 0.6, position = position_dodge(0.75)) +
   geom_jitter(aes(color = Group), size = 1.5, position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75)) +
   stat_pvalue_manual(stat.propeller, label = "label", tip.length = 0.01, bracket.size = 0.4,
                      size = 3.0, vjust = -0.2, hide.ns = FALSE) +
   scale_y_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0.05, 0.22))) +
-  scale_color_manual(name = "Group", values = group_colors) +
+  scale_color_manual(name = "Group", values = group_colors[valid_groups]) +
   theme_science() +
   xlab("") + ylab("Cellular fraction (%) of all cells") +
   theme(axis.title.y = element_text(size = 14), axis.text.x = element_text(angle = 45, hjust = 1))
@@ -458,101 +472,139 @@ dev.off()
 
 
 # ==============================================================================
-# 6. 细胞亚群比例差异火山图（手选任意两组 g1 / g2 逐步出图） ####
+# 6. 细胞亚群比例差异火山图（自动遍历所有分组两两对比） ####
 # ==============================================================================
 print(valid_groups)
-g1 <- valid_groups[2]   # 分子/实验组（右侧珊瑚红 Up in g1）
-g2 <- valid_groups[1]   # 分母/对照组（左侧天蓝色 Up in g2）
+stopifnot("有效分组不足 2 个，无法进行两两对比。" = length(valid_groups) >= 2)
 
-use_propeller_p <- exists("prop_pairwise_df") && nrow(prop_pairwise_df) > 0
+use_propeller_p <- exists("prop_pairwise_df") && !is.null(prop_pairwise_df) && nrow(prop_pairwise_df) > 0
 p_cutoff <- 0.05
+vol_pairs <- combn(valid_groups, 2, simplify = FALSE)
 
-# 基于已补零的 table.plot 计算各组样本均值与 Wilcoxon 检验（缺细胞样本按 0% 参与计算）
-volcano_df <- table.plot %>%
-  dplyr::filter(as.character(Group) %in% c(g1, g2)) %>%
-  dplyr::mutate(cell = as.character(cell)) %>%
-  dplyr::group_by(cell) %>%
-  dplyr::summarise(
-    mean_g1  = mean(Estimate[Group == g1], na.rm = TRUE),
-    mean_g2  = mean(Estimate[Group == g2], na.rm = TRUE),
-    p_wilcox = tryCatch(wilcox.test(Estimate[Group == g1], Estimate[Group == g2], exact = FALSE)$p.value,
-                        error = function(e) NA_real_),
-    .groups  = "drop"
-  ) %>%
-  dplyr::mutate(
-    log2FC = ifelse(mean_g1 > 0 & mean_g2 > 0,
-                    log2(mean_g1 / mean_g2),
-                    log2((mean_g1 + 0.01) / (mean_g2 + 0.01)))
-  )
+volcano_tables <- list()
+volcano_plots  <- list()
 
-if (isTRUE(use_propeller_p)) {
-  target_key <- paste(min(g1, g2), max(g1, g2), sep = "__")
-  prop_sub <- prop_pairwise_df %>%
-    dplyr::mutate(pair_key = paste(pmin(group1, group2), pmax(group1, group2), sep = "__")) %>%
-    dplyr::filter(pair_key == target_key) %>%
-    dplyr::select(cell, p_prop = P.Value)
+for (pr in vol_pairs) {
+  g2 <- pr[1]  # 分母/对照组（靠前组，左侧天蓝色 Up in g2）
+  g1 <- pr[2]  # 分子/实验组（靠后组，右侧珊瑚红 Up in g1）
+  cname      <- paste0(g1, "_vs_", g2)
+  cname_safe <- gsub("[^A-Za-z0-9._-]", "_", cname)
+  
+  message("\n>>> [Volcano] 正在对比: ", g1, " / ", g2)
+  
+  volcano_df <- table.plot %>%
+    dplyr::filter(as.character(Group) %in% c(g1, g2)) %>%
+    dplyr::mutate(cell = as.character(cell), Group_chr = as.character(Group)) %>%
+    dplyr::group_by(cell) %>%
+    dplyr::summarise(
+      mean_g1  = mean(Estimate[Group_chr == g1], na.rm = TRUE),
+      mean_g2  = mean(Estimate[Group_chr == g2], na.rm = TRUE),
+      p_wilcox = tryCatch(
+        wilcox.test(Estimate[Group_chr == g1], Estimate[Group_chr == g2], exact = FALSE)$p.value,
+        error = function(e) NA_real_
+      ),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      log2FC = ifelse(
+        mean_g1 > 0 & mean_g2 > 0,
+        log2(mean_g1 / mean_g2),
+        log2((mean_g1 + 0.01) / (mean_g2 + 0.01))
+      )
+    )
+  
+  if (isTRUE(use_propeller_p)) {
+    target_key <- paste(min(g1, g2), max(g1, g2), sep = "__")
+    prop_sub <- prop_pairwise_df %>%
+      dplyr::mutate(
+        pair_key = paste(pmin(as.character(group1), as.character(group2)),
+                         pmax(as.character(group1), as.character(group2)), sep = "__")
+      ) %>%
+      dplyr::filter(pair_key == target_key) %>%
+      dplyr::select(cell, p_prop = P.Value)
+    
+    volcano_df <- volcano_df %>%
+      dplyr::left_join(prop_sub, by = "cell") %>%
+      dplyr::mutate(
+        p_val    = ifelse(is.na(p_prop), p_wilcox, p_prop),
+        p_method = ifelse(is.na(p_prop), "Wilcoxon", "propeller")
+      )
+  } else {
+    volcano_df <- volcano_df %>%
+      dplyr::mutate(p_val = p_wilcox, p_method = "Wilcoxon")
+  }
+  
+  up_lbl <- paste0("Up in ", g1)
+  dn_lbl <- paste0("Up in ", g2)
+  
   volcano_df <- volcano_df %>%
-    dplyr::left_join(prop_sub, by = "cell") %>%
-    dplyr::mutate(p_val = ifelse(is.na(p_prop), p_wilcox, p_prop))
-} else {
-  volcano_df <- volcano_df %>% dplyr::mutate(p_val = p_wilcox)
+    dplyr::mutate(
+      comparison = cname,
+      group1     = g1,
+      group2     = g2,
+      p_val      = ifelse(is.na(p_val), 1, p_val),
+      neg_log10P = -log10(pmax(p_val, 1e-300)),
+      direction  = factor(ifelse(log2FC >= 0, up_lbl, dn_lbl), levels = c(up_lbl, dn_lbl)),
+      is_sig     = p_val < p_cutoff,
+      p_txt      = vapply(p_val, function(x) {
+        if (x < 1e-4) formatC(x, format = "e", digits = 1) else as.character(signif(x, 2))
+      }, character(1)),
+      pt_label   = paste0(cell, "\nP = ", p_txt)
+    )
+  
+  print(volcano_df[, c("cell", "mean_g1", "mean_g2", "log2FC", "p_val", "p_method", "direction")])
+  
+  y_cut <- -log10(p_cutoff)
+  p_vol <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10P)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey65", linewidth = 0.5) +
+    geom_hline(yintercept = y_cut, linetype = "dashed", color = "grey65", linewidth = 0.5) +
+    annotate("text", x = -Inf, y = y_cut, label = paste0("P = ", p_cutoff, " (uncorrected)"),
+             hjust = -0.04, vjust = -0.45, size = 3.3, color = "grey50") +
+    geom_point(aes(color = direction, size = is_sig, alpha = is_sig), stroke = 0) +
+    scale_color_manual(values = setNames(c("#E64B35", "#4DBBD5"), c(up_lbl, dn_lbl)), name = NULL, drop = FALSE) +
+    scale_size_manual(values = c(`FALSE` = 3.0, `TRUE` = 4.6), guide = "none") +
+    scale_alpha_manual(values = c(`FALSE` = 0.50, `TRUE` = 1.00), guide = "none") +
+    geom_text_repel(
+      aes(label = pt_label),
+      color = "black", size = 3.2, lineheight = 1.08,
+      segment.color = "black", segment.size = 0.35, min.segment.length = 0,
+      box.padding = 0.50, point.padding = 0.20, max.overlaps = Inf, seed = 42
+    ) +
+    expand_limits(y = y_cut * 1.15) +
+    scale_x_continuous(expand = expansion(mult = c(0.14, 0.14))) +
+    scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0.03, 0.12))) +
+    coord_cartesian(clip = "off") +
+    labs(x = paste0("log2(Fold change, ", g1, " / ", g2, ")"), y = "-log10(P value)") +
+    theme_classic(base_size = 12) +
+    theme(
+      axis.line        = element_line(color = "black", linewidth = 0.7),
+      axis.ticks       = element_line(color = "black", linewidth = 0.6),
+      axis.text        = element_text(color = "black", size = 11),
+      axis.title       = element_text(color = "black", size = 13),
+      legend.position  = "top",
+      legend.direction = "horizontal",
+      legend.text      = element_text(size = 11, color = "black"),
+      legend.key       = element_blank(),
+      plot.margin      = margin(10, 16, 10, 10)
+    ) +
+    guides(color = guide_legend(override.aes = list(size = 3.2, alpha = 1)))
+  
+  print(p_vol)
+  ggsave(file.path(out_dir, paste0("celltype_prop_volcano_", cname_safe, ".pdf")),
+         p_vol, width = 7.8, height = 6.2, useDingbats = FALSE)
+  write.csv(volcano_df, file.path(out_dir, paste0("celltype_prop_volcano_", cname_safe, ".csv")),
+            row.names = FALSE)
+  
+  volcano_tables[[cname]] <- volcano_df
+  volcano_plots[[cname]]  <- p_vol
 }
 
-up_lbl <- paste0("Up in ", g1)
-dn_lbl <- paste0("Up in ", g2)
+volcano_all_df <- dplyr::bind_rows(volcano_tables)
+write.csv(volcano_all_df, file.path(out_dir, "celltype_prop_volcano_ALL_pairwise.csv"), row.names = FALSE)
 
-volcano_df <- volcano_df %>%
-  dplyr::mutate(
-    p_val      = ifelse(is.na(p_val), 1, p_val),
-    neg_log10P = -log10(pmax(p_val, 1e-300)),
-    direction  = factor(ifelse(log2FC >= 0, up_lbl, dn_lbl), levels = c(up_lbl, dn_lbl)),
-    is_sig     = p_val < p_cutoff,
-    p_txt      = ifelse(p_val < 1e-4, formatC(p_val, format = "e", digits = 1), as.character(signif(p_val, 2))),
-    pt_label   = paste0(cell, "\nP = ", p_txt)
-  )
-
-print(volcano_df[, c("cell", "mean_g1", "mean_g2", "log2FC", "p_val", "direction")])
-
-y_cut <- -log10(p_cutoff)
-p_vol <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10P)) +
-  geom_vline(xintercept = 0, linetype = "dashed", color = "grey65", linewidth = 0.5) +
-  geom_hline(yintercept = y_cut, linetype = "dashed", color = "grey65", linewidth = 0.5) +
-  annotate("text", x = -Inf, y = y_cut, label = paste0("P = ", p_cutoff, " (uncorrected)"),
-           hjust = -0.04, vjust = -0.45, size = 3.3, color = "grey50") +
-  geom_point(aes(color = direction, size = is_sig, alpha = is_sig), stroke = 0) +
-  scale_color_manual(values = setNames(c("#E64B35", "#4DBBD5"), c(up_lbl, dn_lbl)), name = NULL, drop = FALSE) +
-  scale_size_manual(values = c(`FALSE` = 3.0, `TRUE` = 4.6), guide = "none") +
-  scale_alpha_manual(values = c(`FALSE` = 0.50, `TRUE` = 1.00), guide = "none") +
-  geom_text_repel(
-    aes(label = pt_label),
-    color = "black", size = 3.2, lineheight = 1.08,
-    segment.color = "black", segment.size = 0.35, min.segment.length = 0,
-    box.padding = 0.50, point.padding = 0.20, max.overlaps = Inf, seed = 42
-  ) +
-  expand_limits(y = y_cut * 1.15) +
-  scale_x_continuous(expand = expansion(mult = c(0.14, 0.14))) +
-  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0.03, 0.12))) +
-  coord_cartesian(clip = "off") +
-  labs(x = paste0("log2(Fold change, ", g1, " / ", g2, ")"), y = "-log10(P value)") +
-  theme_classic(base_size = 12) +
-  theme(
-    axis.line        = element_line(color = "black", linewidth = 0.7),
-    axis.ticks       = element_line(color = "black", linewidth = 0.6),
-    axis.text        = element_text(color = "black", size = 11),
-    axis.title       = element_text(color = "black", size = 13),
-    legend.position  = "top",
-    legend.direction = "horizontal",
-    legend.text      = element_text(size = 11, color = "black"),
-    legend.key       = element_blank(),
-    plot.margin      = margin(10, 16, 10, 10)
-  ) +
-  guides(color = guide_legend(override.aes = list(size = 3.2, alpha = 1)))
-
-print(p_vol)
-ggsave(file.path(out_dir, paste0("celltype_prop_volcano_", g1, "_vs_", g2, ".pdf")),
-       p_vol, width = 7.8, height = 6.2, useDingbats = FALSE)
-write.csv(volcano_df, file.path(out_dir, paste0("celltype_prop_volcano_", g1, "_vs_", g2, ".csv")),
-          row.names = FALSE)
+pdf(file.path(out_dir, "celltype_prop_volcano_ALL_pairwise.pdf"), width = 7.8, height = 6.2, useDingbats = FALSE)
+for (nm in names(volcano_plots)) print(volcano_plots[[nm]])
+dev.off()
 
 
 # ==============================================================================
@@ -560,8 +612,8 @@ write.csv(volcano_df, file.path(out_dir, paste0("celltype_prop_volcano_", g1, "_
 # ==============================================================================
 if ("umap" %in% Reductions(scdata)) {
   sc_umap <- if (nrow(meta_df) < ncol(scdata)) subset(scdata, cells = rownames(meta_df)) else scdata
-  sc_umap@meta.data[[group_col]]   <- factor(as.character(sc_umap@meta.data[[group_col]]),   levels = group_levels)
-  sc_umap@meta.data[[cluster_col]] <- factor(as.character(sc_umap@meta.data[[cluster_col]]), levels = cell_levels)
+  sc_umap@meta.data[[group_col]]   <- meta_df[colnames(sc_umap), "Group"]
+  sc_umap@meta.data[[cluster_col]] <- meta_df[colnames(sc_umap), "cell"]
   
   p_umap <- DimPlot(
     sc_umap, reduction = "umap", label = FALSE,
@@ -573,3 +625,564 @@ if ("umap" %in% Reductions(scdata)) {
 } else {
   message("[提示] scdata 中未检测到名为 'umap' 的降维结果，跳过第 7 节 UMAP 绘图。")
 }
+
+
+# ==============================================================================
+# 8. 新增图 1：患者整体微环境结构 CLR-PCA + PERMANOVA 全局及两两检验 ####
+# ==============================================================================
+SHOW_PCA_LOADINGS <- TRUE   # TRUE = 在 PCA 图上叠加主要细胞亚群的驱动方向箭头 (biplot)
+PERMANOVA_PERM    <- 999    # 置换检验次数
+
+# CLR 中心对数比变换（Aitchison 几何空间，消除细胞比例总和 100% 的成分约束）
+p_pseudo <- (prop_mat / 100) + 1e-4
+log_p    <- log(p_pseudo)
+clr_mat  <- log_p - rowMeans(log_p)
+
+if (ncol(clr_mat) < 3 || nrow(clr_mat) < 4) {
+  message("[PCA 跳过] CLR-PCA 至少需要 3 种细胞类型与 4 个样本（当前：", ncol(clr_mat), " 种细胞，", nrow(clr_mat), " 个样本）。")
+} else {
+  # 纯 R 等价欧氏距离 PERMANOVA 函数（与 vegan::adonis2(dist(clr_mat) ~ Group) 数学完全一致，作兜底）
+  run_permanova_aitchison <- function(mat, grp_vec, n_perm = 999, seed = 42) {
+    set.seed(seed)
+    grp_fac <- droplevels(as.factor(grp_vec))
+    if (nlevels(grp_fac) < 2) return(list(R2 = NA_real_, F_stat = NA_real_, P = NA_real_, method = "NA"))
+    
+    if (requireNamespace("vegan", quietly = TRUE)) {
+      d_mat <- stats::dist(mat, method = "euclidean")
+      ad    <- vegan::adonis2(d_mat ~ grp_fac, permutations = n_perm)
+      return(list(R2 = ad$R2[1], F_stat = ad$F[1], P = ad$`Pr(>F)`[1], method = "vegan::adonis2"))
+    }
+    
+    # 无 vegan 包时的精确欧氏距离 PERMANOVA 置换检验
+    n <- nrow(mat); k <- nlevels(grp_fac)
+    Y_c  <- scale(mat, center = TRUE, scale = FALSE)
+    ss_t <- sum(Y_c^2)
+    calc_ssa <- function(g) {
+      sum(vapply(levels(g), function(lv) {
+        idx <- which(g == lv)
+        if (length(idx) == 0) return(0)
+        length(idx) * sum(colMeans(Y_c[idx, , drop = FALSE])^2)
+      }, numeric(1)))
+    }
+    ss_a_obs <- calc_ssa(grp_fac)
+    r2_obs   <- ss_a_obs / ss_t
+    f_obs    <- (ss_a_obs / (k - 1)) / ((ss_t - ss_a_obs) / (n - k))
+    f_perm   <- replicate(n_perm, {
+      g_p  <- sample(grp_fac)
+      ss_a <- calc_ssa(g_p)
+      (ss_a / (k - 1)) / ((ss_t - ss_a) / (n - k))
+    })
+    p_obs <- (sum(f_perm >= f_obs) + 1) / (n_perm + 1)
+    list(R2 = r2_obs, F_stat = f_obs, P = p_obs, method = "Aitchison-PERMANOVA")
+  }
+  
+  # 8.1 全局 PERMANOVA + 两两 PERMANOVA（仅纳入 valid_groups 样本）
+  keep_perm <- as.character(prop_groups) %in% valid_groups
+  perm_all  <- run_permanova_aitchison(clr_mat[keep_perm, , drop = FALSE],
+                                       droplevels(prop_groups[keep_perm]),
+                                       n_perm = PERMANOVA_PERM)
+  
+  perm_rows <- list(data.frame(
+    Comparison = "Overall (All Groups)",
+    n_samples  = sum(keep_perm),
+    R2         = round(perm_all$R2, 4),
+    F_stat     = round(perm_all$F_stat, 3),
+    P_value    = perm_all$P,
+    Method     = perm_all$method,
+    stringsAsFactors = FALSE
+  ))
+  
+  if (length(valid_groups) > 2) {
+    pw_pairs <- combn(valid_groups, 2, simplify = FALSE)
+    for (pr in pw_pairs) {
+      idx_pr <- as.character(prop_groups) %in% pr
+      res_pr <- run_permanova_aitchison(clr_mat[idx_pr, , drop = FALSE],
+                                        droplevels(prop_groups[idx_pr]),
+                                        n_perm = PERMANOVA_PERM)
+      perm_rows[[length(perm_rows) + 1]] <- data.frame(
+        Comparison = paste0(pr[2], "_vs_", pr[1]),
+        n_samples  = sum(idx_pr),
+        R2         = round(res_pr$R2, 4),
+        F_stat     = round(res_pr$F_stat, 3),
+        P_value    = res_pr$P,
+        Method     = res_pr$method,
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  permanova_df <- dplyr::bind_rows(perm_rows)
+  if (nrow(permanova_df) > 1) {
+    permanova_df$FDR <- c(NA_real_, stats::p.adjust(permanova_df$P_value[-1], method = "BH"))
+  }
+  print(permanova_df)
+  write.csv(permanova_df, file.path(out_dir, "celltype_PERMANOVA_results.csv"), row.names = FALSE)
+  
+  # 8.2 执行 CLR-PCA（不额外 scale，保持 Aitchison 几何距离）
+  col_sd  <- apply(clr_mat, 2, sd, na.rm = TRUE)
+  pca_res <- stats::prcomp(clr_mat[, col_sd > 0, drop = FALSE], center = TRUE, scale. = FALSE)
+  var_exp <- round(100 * (pca_res$sdev^2 / sum(pca_res$sdev^2)), 1)
+  
+  pca_df <- data.frame(
+    Unit_ID = rownames(pca_res$x),
+    PC1     = pca_res$x[, 1],
+    PC2     = pca_res$x[, 2],
+    Group   = prop_groups,
+    stringsAsFactors = FALSE
+  )
+  centroid_df <- pca_df %>%
+    dplyr::group_by(Group) %>%
+    dplyr::summarise(PC1 = mean(PC1), PC2 = mean(PC2), n = dplyr::n(), .groups = "drop")
+  
+  # 仅对样本数 >= 4 的分组绘制 95% 置信椭圆，防止小样本组报错或刷屏警告
+  ellip_groups <- centroid_df$Group[centroid_df$n >= 4]
+  ellip_df     <- pca_df %>% dplyr::filter(Group %in% ellip_groups)
+  
+  perm_label <- sprintf("PERMANOVA (Aitchison)\nR\u00b2 = %.3f, P = %s",
+                        perm_all$R2, format.pval(perm_all$P, digits = 3, eps = 0.001))
+  
+  p_pca <- ggplot(pca_df, aes(x = PC1, y = PC2, color = Group, fill = Group)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey75", linewidth = 0.4) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey75", linewidth = 0.4)
+  
+  if (nrow(ellip_df) > 0) {
+    p_pca <- p_pca + stat_ellipse(
+      data = ellip_df, geom = "polygon", type = "t", level = 0.95,
+      alpha = 0.12, linewidth = 0.65, show.legend = FALSE
+    )
+  }
+  
+  # 可选：叠加 Top 驱动细胞亚群载荷箭头（最多标前 10 个最长载荷，保持画面整洁）
+  if (isTRUE(SHOW_PCA_LOADINGS)) {
+    load_df <- as.data.frame(pca_res$rotation[, 1:2, drop = FALSE]) %>%
+      tibble::rownames_to_column("cell") %>%
+      dplyr::mutate(len = sqrt(PC1^2 + PC2^2)) %>%
+      dplyr::arrange(desc(len)) %>%
+      dplyr::slice_head(n = min(10, nrow(.)))
+    
+    arrow_scale <- 0.72 * min(
+      max(abs(pca_df$PC1)) / max(abs(load_df$PC1), 1e-6),
+      max(abs(pca_df$PC2)) / max(abs(load_df$PC2), 1e-6)
+    )
+    load_df <- load_df %>% dplyr::mutate(xend = PC1 * arrow_scale, yend = PC2 * arrow_scale)
+    
+    p_pca <- p_pca +
+      geom_segment(
+        data = load_df, aes(x = 0, y = 0, xend = xend, yend = yend),
+        inherit.aes = FALSE, color = "grey40", linewidth = 0.45,
+        arrow = grid::arrow(length = grid::unit(0.18, "cm"), type = "closed")
+      ) +
+      geom_text_repel(
+        data = load_df, aes(x = xend, y = yend, label = cell),
+        inherit.aes = FALSE, color = "grey20", size = 3.0, fontface = "bold",
+        box.padding = 0.25, segment.size = 0.25, segment.color = "grey55", seed = 42
+      )
+  }
+  
+  p_pca <- p_pca +
+    geom_point(shape = 21, color = "black", size = 2.6, stroke = 0.35, alpha = 0.88) +
+    geom_point(data = centroid_df, shape = 23, color = "black", size = 4.2, stroke = 0.8, show.legend = FALSE) +
+    annotate("text", x = -Inf, y = Inf, label = perm_label,
+             hjust = -0.06, vjust = 1.25, size = 3.5, fontface = "bold", color = "black") +
+    scale_color_manual(values = group_colors, name = group_col) +
+    scale_fill_manual(values = group_colors,  name = group_col) +
+    labs(
+      title = paste0("Patient TME Composition PCA (CLR) | ", group_col),
+      x     = sprintf("PC1 (%.1f%%)", var_exp[1]),
+      y     = sprintf("PC2 (%.1f%%)", var_exp[2])
+    ) +
+    theme_science() +
+    theme(
+      plot.title      = element_text(face = "bold", hjust = 0),
+      legend.position = "right",
+      panel.border    = element_rect(color = "black", fill = NA, linewidth = 0.6),
+      axis.line       = element_blank()
+    )
+  
+  print(p_pca)
+  ggsave(file.path(out_dir, "celltype_PCA_CLR_PERMANOVA.pdf"), p_pca,
+         width = 7.2, height = 5.6, useDingbats = FALSE)
+}
+
+
+# ==============================================================================
+# 9. 新增图 2：样本级细胞比例 Spearman 相关性共变热图（整体 + 分组并排对比） ####
+# ==============================================================================
+COVAR_USE_CLR     <- TRUE   # TRUE = CLR 变换后 Spearman（大类细胞 <= 8 时推荐，消除 100% 定和虚假负相关）；FALSE = 原始比例
+COVAR_STAR_BY_FDR <- FALSE  # FALSE = 按原始 P 值标星号；TRUE = 按 BH-FDR 标星号
+COVAR_SHOW_NUM    <- TRUE   # 细胞类型 <= 16 时是否在显著格子里同时显示 rho 数值
+COVAR_MIN_SAMP    <- 4      # 计算单组相关性所需最少样本数
+
+# 计算 Spearman 相关性矩阵的轻量辅助函数
+calc_spearman_mat <- function(mat, min_n = 4) {
+  cts <- colnames(mat); k <- length(cts); n_s <- nrow(mat)
+  rho <- matrix(0, k, k, dimnames = list(cts, cts)); diag(rho) <- 1
+  pv  <- matrix(1, k, k, dimnames = list(cts, cts)); diag(pv)  <- 0
+  fdr <- matrix(1, k, k, dimnames = list(cts, cts)); diag(fdr) <- 0
+  if (n_s >= min_n && k >= 2) {
+    for (i in seq_len(k - 1)) {
+      for (j in (i + 1):k) {
+        x <- mat[, i]; y <- mat[, j]
+        if (stats::sd(x) > 0 && stats::sd(y) > 0) {
+          res <- suppressWarnings(stats::cor.test(x, y, method = "spearman", exact = FALSE))
+          rho[i, j] <- rho[j, i] <- unname(res$estimate)
+          pv[i, j]  <- pv[j, i]  <- res$p.value
+        }
+      }
+    }
+    ut <- upper.tri(pv)
+    fdr[ut] <- stats::p.adjust(pv[ut], method = "BH")
+    fdr[lower.tri(fdr)] <- t(fdr)[lower.tri(fdr)]
+  }
+  list(rho = rho, p = pv, fdr = fdr, n = n_s)
+}
+
+covar_input <- if (isTRUE(COVAR_USE_CLR)) clr_mat else prop_mat
+covar_mode  <- if (isTRUE(COVAR_USE_CLR)) "CLR-Spearman" else "Spearman"
+sig_lbl     <- if (isTRUE(COVAR_STAR_BY_FDR)) "FDR" else "P"
+
+overall_cor <- calc_spearman_mat(covar_input, min_n = COVAR_MIN_SAMP)
+overall_sig <- if (isTRUE(COVAR_STAR_BY_FDR)) overall_cor$fdr else overall_cor$p
+
+# 导出全部细胞对共变统计表
+ut_i <- which(upper.tri(overall_cor$rho), arr.ind = TRUE)
+covar_pairs_df <- data.frame(
+  Cell_A     = rownames(overall_cor$rho)[ut_i[, 1]],
+  Cell_B     = colnames(overall_cor$rho)[ut_i[, 2]],
+  Spearman_r = round(overall_cor$rho[ut_i], 4),
+  P_value    = overall_cor$p[ut_i],
+  FDR        = overall_cor$fdr[ut_i],
+  Relation   = ifelse(overall_cor$rho[ut_i] > 0, "Co-enriched", "Mutually exclusive"),
+  stringsAsFactors = FALSE
+) %>% dplyr::arrange(P_value, desc(abs(Spearman_r)))
+print(head(covar_pairs_df, 10))
+write.csv(covar_pairs_df, file.path(out_dir, "celltype_Spearman_Covariation_Stats.csv"), row.names = FALSE)
+
+# 9.1 全队列共变热图（叠加右侧平均丰度柱状图）
+k_ct     <- ncol(covar_input)
+hc_covar <- if (k_ct >= 3) stats::hclust(stats::as.dist(1 - overall_cor$rho), method = "ward.D2") else FALSE
+ct_ord   <- if (inherits(hc_covar, "hclust")) colnames(covar_input)[hc_covar$order] else colnames(covar_input)
+
+plot_rho <- overall_cor$rho; diag(plot_rho) <- NA
+mean_pct <- colMeans(prop_mat[, colnames(covar_input), drop = FALSE])
+cor_col_fun <- circlize::colorRamp2(c(-1, -0.5, 0, 0.5, 1),
+                                    c("#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B"))
+
+right_mean_ha <- ComplexHeatmap::rowAnnotation(
+  `Mean (%)` = ComplexHeatmap::anno_barplot(
+    mean_pct,
+    gp = grid::gpar(fill = "#8491B4", col = "black", lwd = 0.5),
+    border = TRUE, bar_width = 0.7, width = grid::unit(2.0, "cm"),
+    axis_param = list(gp = grid::gpar(fontsize = 7.5))
+  ),
+  annotation_name_gp = grid::gpar(fontsize = 8.5, fontface = "bold")
+)
+
+ht_covar_all <- ComplexHeatmap::Heatmap(
+  plot_rho,
+  name             = "Spearman rho",
+  col              = cor_col_fun,
+  na_col           = "#EFEFEF",
+  cluster_rows     = hc_covar,
+  cluster_columns  = hc_covar,
+  show_row_dend    = inherits(hc_covar, "hclust"),
+  show_column_dend = FALSE,
+  right_annotation = right_mean_ha,
+  row_names_side   = "left",
+  row_names_gp     = grid::gpar(fontsize = 9.5, col = "black"),
+  column_names_gp  = grid::gpar(fontsize = 9.5, fontface = "bold", col = "black"),
+  column_names_rot = 45,
+  column_title     = sprintf("Cell Proportion Co-variation (All n=%d | %s)\n* %s<0.05  ** %s<0.01  *** %s<0.001",
+                             overall_cor$n, covar_mode, sig_lbl, sig_lbl, sig_lbl),
+  column_title_gp  = grid::gpar(fontsize = 10, fontface = "bold"),
+  border           = TRUE,
+  border_gp        = grid::gpar(col = "black", lwd = 0.8),
+  rect_gp          = grid::gpar(col = "white", lwd = 0.7),
+  cell_fun         = function(j, i, x, y, width, height, fill) {
+    if (i == j) return(invisible(NULL))
+    pv <- overall_sig[i, j]
+    st <- if (is.na(pv)) "" else if (pv < 0.001) "***" else if (pv < 0.01) "**" else if (pv < 0.05) "*" else ""
+    if (nzchar(st)) {
+      v <- plot_rho[i, j]
+      tc <- if (!is.na(v) && abs(v) > 0.62) "white" else "black"
+      lb <- if (isTRUE(COVAR_SHOW_NUM) && k_ct <= 16) sprintf("%.2f\n%s", v, st) else st
+      fs <- if (isTRUE(COVAR_SHOW_NUM) && k_ct <= 16) 7.5 else 9.5
+      grid::grid.text(lb, x, y, gp = grid::gpar(fontsize = fs, fontface = "bold", col = tc, lineheight = 0.85))
+    }
+  }
+)
+
+grid::grid.newpage()
+ComplexHeatmap::draw(ht_covar_all, padding = grid::unit(c(5, 5, 5, 5), "mm"))
+
+dim_covar <- max(5.4, k_ct * 0.55 + 2.8)
+pdf(file.path(out_dir, "celltype_Spearman_Covariation_Overall.pdf"),
+    width = dim_covar + 2.2, height = dim_covar, useDingbats = FALSE)
+ComplexHeatmap::draw(ht_covar_all, padding = grid::unit(c(5, 5, 5, 5), "mm"))
+dev.off()
+
+# 9.2 按分组同序并排共变热图（锁定为全队列 ct_ord，直观对比各分组模块解体或增强）
+ht_grp_list <- NULL
+n_valid_cov <- 0L
+for (g in group_levels) {
+  idx_g <- which(as.character(prop_groups) == g)
+  if (length(idx_g) < COVAR_MIN_SAMP) {
+    message("  [Co-variation] 分组 ", g, " 样本数 < ", COVAR_MIN_SAMP, "，跳过单组热图。")
+    next
+  }
+  n_valid_cov <- n_valid_cov + 1L
+  g_cor <- calc_spearman_mat(covar_input[idx_g, ct_ord, drop = FALSE], min_n = COVAR_MIN_SAMP)
+  g_sig <- if (isTRUE(COVAR_STAR_BY_FDR)) g_cor$fdr else g_cor$p
+  g_rho <- g_cor$rho; diag(g_rho) <- NA
+  
+  ht_g <- ComplexHeatmap::Heatmap(
+    g_rho,
+    name                = paste0("rho_", g),
+    col                 = cor_col_fun,
+    na_col              = "#EFEFEF",
+    cluster_rows        = FALSE,
+    cluster_columns     = FALSE,
+    show_row_names      = (n_valid_cov == 1L),
+    row_names_side      = "left",
+    row_names_gp        = grid::gpar(fontsize = 9, col = "black"),
+    column_names_gp     = grid::gpar(fontsize = 9, fontface = "bold", col = "black"),
+    column_names_rot    = 45,
+    column_title        = sprintf("%s (n=%d)", g, g_cor$n),
+    column_title_gp     = grid::gpar(fontsize = 9.5, fontface = "bold"),
+    border              = TRUE,
+    border_gp           = grid::gpar(col = "black", lwd = 0.7),
+    rect_gp             = grid::gpar(col = "white", lwd = 0.6),
+    show_heatmap_legend = (n_valid_cov == 1L),
+    heatmap_legend_param = list(title = "Spearman rho", border = "black"),
+    cell_fun            = function(j, i, x, y, width, height, fill) {
+      if (i == j) return(invisible(NULL))
+      pv <- g_sig[i, j]
+      st <- if (is.na(pv)) "" else if (pv < 0.001) "***" else if (pv < 0.01) "**" else if (pv < 0.05) "*" else ""
+      if (nzchar(st)) {
+        v <- g_rho[i, j]
+        tc <- if (!is.na(v) && abs(v) > 0.62) "white" else "black"
+        grid::grid.text(st, x, y, gp = grid::gpar(fontsize = 9.5, fontface = "bold", col = tc))
+      }
+    }
+  )
+  ht_grp_list <- if (is.null(ht_grp_list)) ht_g else (ht_grp_list + ht_g)
+}
+
+if (!is.null(ht_grp_list) && n_valid_cov >= 2L) {
+  grid::grid.newpage()
+  ComplexHeatmap::draw(
+    ht_grp_list, ht_gap = grid::unit(5, "mm"),
+    column_title = paste0("Group-stratified Cell Co-variation (", covar_mode, " | ", group_col, ")"),
+    column_title_gp = grid::gpar(fontsize = 11, fontface = "bold"),
+    padding = grid::unit(c(5, 5, 5, 5), "mm")
+  )
+  pdf(file.path(out_dir, "celltype_Spearman_Covariation_ByGroup.pdf"),
+      width  = max(7.5, n_valid_cov * (k_ct * 0.45 + 1.2) + 2.2),
+      height = max(5.0, k_ct * 0.45 + 2.4), useDingbats = FALSE)
+  ComplexHeatmap::draw(
+    ht_grp_list, ht_gap = grid::unit(5, "mm"),
+    column_title = paste0("Group-stratified Cell Co-variation (", covar_mode, " | ", group_col, ")"),
+    column_title_gp = grid::gpar(fontsize = 11, fontface = "bold"),
+    padding = grid::unit(c(5, 5, 5, 5), "mm")
+  )
+  dev.off()
+}
+
+
+# ==============================================================================
+# 10. 新增图 3：Ro/e + propeller (或样本级检验) 联合注释热图 ####
+# ==============================================================================
+ROE_SORT_DIAGONAL <- TRUE   # TRUE = 按每个亚群最富集的分组自动排成 CNS 经典对角块；FALSE = 保持 cell_levels 原顺序
+
+# 若跳过了第 4 节，自动补算 Ro/e
+if (!exists("roe_df") || is.null(roe_df)) {
+  ct_tab_10 <- table(meta_df$cell, meta_df$Group)
+  ct_tab_10 <- ct_tab_10[rowSums(ct_tab_10) > 0, colSums(ct_tab_10) > 0, drop = FALSE]
+  cq_10     <- suppressWarnings(chisq.test(ct_tab_10))
+  roe_df    <- as.data.frame(as.table(cq_10$observed / cq_10$expected))
+  colnames(roe_df) <- c("cell", "Group", "Roe")
+  roe_df <- roe_df %>%
+    dplyr::mutate(
+      symbol = dplyr::case_when(
+        Roe == 0 ~ "-", Roe > 0 & Roe < 0.8 ~ "+/-",
+        Roe >= 0.8 & Roe <= 1.2 ~ "+", Roe > 1.2 & Roe <= 2 ~ "++", Roe > 2 ~ "+++"
+      )
+    )
+}
+
+# 构建 Ro/e 数值矩阵与符号矩阵
+roe_wide <- roe_df %>%
+  dplyr::mutate(cell = as.character(cell), Group = as.character(Group)) %>%
+  dplyr::select(cell, Group, Roe) %>%
+  tidyr::pivot_wider(names_from = Group, values_from = Roe, values_fill = 0)
+roe_mat <- as.matrix(roe_wide[, intersect(group_levels, colnames(roe_wide)), drop = FALSE])
+rownames(roe_mat) <- roe_wide$cell
+
+# 优先读取第 5 节 propeller 整体显著性；若跳过了第 5 节，自动在样本级计算 Kruskal-Wallis / Wilcoxon 兜底
+if (exists("prop_res") && !is.null(prop_res) && nrow(prop_res) > 0) {
+  stat_comb <- prop_res %>%
+    tibble::rownames_to_column("cell") %>%
+    dplyr::select(cell, P_val = P.Value, FDR = FDR)
+  stat_method_lbl <- "Propeller"
+} else {
+  stat_comb <- table.plot.valid %>%
+    dplyr::mutate(cell = as.character(cell)) %>%
+    dplyr::group_by(cell) %>%
+    dplyr::summarise(
+      P_val = tryCatch(
+        if (length(valid_groups) > 2) {
+          stats::kruskal.test(Estimate ~ Group)$p.value
+        } else {
+          stats::wilcox.test(Estimate ~ Group, exact = FALSE)$p.value
+        },
+        error = function(e) 1
+      ),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      P_val = ifelse(is.na(P_val), 1, P_val),
+      FDR   = stats::p.adjust(P_val, method = "BH")
+    )
+  stat_method_lbl <- if (length(valid_groups) > 2) "Kruskal-Wallis" else "Wilcoxon"
+  message("[提示] 第 10 节未检测到第 5 节 propeller 结果，右侧显著性条已自动采用样本级 ", stat_method_lbl, " 检验。")
+}
+
+# 汇总联合表并按对角块规则排序
+comb_stat_df <- data.frame(
+  cell          = rownames(roe_mat),
+  Mean_Prop_Pct = colMeans(prop_mat[, rownames(roe_mat), drop = FALSE]),
+  Max_Grp_Idx   = apply(roe_mat, 1, which.max),
+  Max_Roe       = apply(roe_mat, 1, max, na.rm = TRUE),
+  stringsAsFactors = FALSE
+) %>%
+  dplyr::left_join(stat_comb, by = "cell") %>%
+  dplyr::mutate(
+    P_val         = ifelse(is.na(P_val), 1, P_val),
+    FDR           = ifelse(is.na(FDR),   1, FDR),
+    neg_log10_FDR = -log10(pmax(FDR, 1e-300)),
+    Sig_Tier      = dplyr::case_when(FDR < 0.05 ~ "FDR < 0.05", P_val < 0.05 ~ "P < 0.05", TRUE ~ "NS"),
+    Sig_Star      = dplyr::case_when(
+      FDR < 0.001 ~ "***",
+      FDR < 0.01  ~ "**",
+      FDR < 0.05  ~ "*",
+      P_val < 0.05 ~ "\u2020",  # 原始 P < 0.05 但 FDR >= 0.05 用剑号标记
+      TRUE        ~ "ns"
+    ),
+    Stat_Method   = stat_method_lbl
+  )
+
+row_ord_10 <- if (isTRUE(ROE_SORT_DIAGONAL)) {
+  comb_stat_df %>% dplyr::arrange(Max_Grp_Idx, desc(Max_Roe)) %>% dplyr::pull(cell)
+} else {
+  intersect(cell_levels, rownames(roe_mat))
+}
+
+roe_mat_ord  <- roe_mat[row_ord_10, , drop = FALSE]
+comb_stat_df <- comb_stat_df[match(row_ord_10, comb_stat_df$cell), , drop = FALSE]
+
+# 导出合并统计表
+comb_export <- cbind(
+  comb_stat_df[, c("cell", "Mean_Prop_Pct", "P_val", "FDR", "Sig_Star", "Stat_Method")],
+  round(roe_mat_ord, 3)
+)
+write.csv(comb_export, file.path(out_dir, "celltype_Roe_Propeller_Combined_Stats.csv"), row.names = FALSE)
+
+# 绘制 CNS 级联合注释热图（左 Ro/e 富集度 + 右侧 -log10(FDR) 柱状图 & 星号 & 平均占比）
+roe_cap_10 <- max(2.5, min(3.5, stats::quantile(roe_mat_ord, 0.98, na.rm = TRUE)))
+roe_col_10 <- circlize::colorRamp2(c(0, 1, roe_cap_10), c("#4575B4", "white", "#D73027"))
+bar_cols   <- ifelse(comb_stat_df$FDR < 0.05, "#D73027",
+                     ifelse(comb_stat_df$P_val < 0.05, "#FC8D59", "grey78"))
+fdr_ylim   <- c(0, max(2.0, max(comb_stat_df$neg_log10_FDR, na.rm = TRUE) * 1.15))
+
+top_grp_ha <- ComplexHeatmap::HeatmapAnnotation(
+  Group = colnames(roe_mat_ord),
+  col   = list(Group = group_colors[colnames(roe_mat_ord)]),
+  simple_anno_size = grid::unit(0.32, "cm"),
+  border = TRUE, show_annotation_name = FALSE, show_legend = FALSE
+)
+
+right_comb_ha <- ComplexHeatmap::rowAnnotation(
+  Sig = ComplexHeatmap::anno_text(
+    comb_stat_df$Sig_Star,
+    just = "center", location = 0.5,
+    gp = grid::gpar(
+      fontsize = 9.5,
+      fontface = ifelse(comb_stat_df$Sig_Star %in% c("*", "**", "***"), "bold", "plain"),
+      col      = ifelse(comb_stat_df$FDR < 0.05, "#B2182B",
+                        ifelse(comb_stat_df$P_val < 0.05, "#D95F02", "grey45"))
+    ),
+    width = grid::unit(0.85, "cm")
+  ),
+  negLog10FDR = ComplexHeatmap::anno_barplot(
+    comb_stat_df$neg_log10_FDR,
+    ylim      = fdr_ylim,
+    gp        = grid::gpar(fill = bar_cols, col = "black", lwd = 0.45),
+    border    = TRUE, bar_width = 0.68, width = grid::unit(2.6, "cm"),
+    axis_param = list(gp = grid::gpar(fontsize = 7.5))
+  ),
+  `Mean (%)` = ComplexHeatmap::anno_barplot(
+    comb_stat_df$Mean_Prop_Pct,
+    gp        = grid::gpar(fill = "#8491B4", col = "black", lwd = 0.45),
+    border    = TRUE, bar_width = 0.68, width = grid::unit(2.0, "cm"),
+    axis_param = list(gp = grid::gpar(fontsize = 7.5))
+  ),
+  annotation_label = c("Sig", paste0(stat_method_lbl, "\n-log10(FDR)"), "Mean (%)"),
+  annotation_name_gp = grid::gpar(fontsize = 8.2, fontface = "bold"),
+  annotation_name_rot = 0,
+  gap = grid::unit(2.5, "mm")
+)
+
+ht_roe_comb <- ComplexHeatmap::Heatmap(
+  roe_mat_ord,
+  name             = "Ro/e",
+  col              = roe_col_10,
+  top_annotation   = top_grp_ha,
+  right_annotation = right_comb_ha,
+  cluster_rows     = FALSE,
+  cluster_columns  = FALSE,
+  row_names_side   = "left",
+  row_names_gp     = grid::gpar(fontsize = 9.5, col = "black"),
+  column_names_gp  = grid::gpar(fontsize = 10, fontface = "bold", col = "black"),
+  column_names_rot = 45,
+  column_title     = sprintf("Ro/e Enrichment + Sample-level %s Test (%s)\n* FDR<0.05  ** <0.01  *** <0.001  \u2020 raw P<0.05",
+                             stat_method_lbl, group_col),
+  column_title_gp  = grid::gpar(fontsize = 10, fontface = "bold"),
+  border           = TRUE,
+  border_gp        = grid::gpar(col = "black", lwd = 0.8),
+  rect_gp          = grid::gpar(col = "white", lwd = 0.7),
+  cell_fun         = function(j, i, x, y, width, height, fill) {
+    v   <- roe_mat_ord[i, j]
+    sym <- if (v == 0) "-" else if (v < 0.8) "+/-" else if (v <= 1.2) "+" else if (v <= 2) "++" else "+++"
+    tc  <- if (v > roe_cap_10 * 0.78 || v < 0.18) "white" else "black"
+    grid::grid.text(sprintf("%.2f\n(%s)", v, sym), x, y,
+                    gp = grid::gpar(fontsize = 8.2, col = tc, lineheight = 0.9))
+  },
+  heatmap_legend_param = list(
+    title = "Ro/e", title_gp = grid::gpar(fontsize = 9, fontface = "bold"),
+    labels_gp = grid::gpar(fontsize = 8), legend_height = grid::unit(3.0, "cm"),
+    grid_width = grid::unit(0.35, "cm"), border = "black"
+  )
+)
+
+# 屏幕实时绘图 + 添加 FDR = 0.05 红色虚线参考线
+draw_roe_combined <- function() {
+  ComplexHeatmap::draw(ht_roe_comb, padding = grid::unit(c(5, 5, 6, 5), "mm"))
+  ComplexHeatmap::decorate_annotation("negLog10FDR", {
+    grid::grid.lines(
+      x  = grid::unit(c(-log10(0.05), -log10(0.05)), "native"),
+      y  = grid::unit(c(0, 1), "npc"),
+      gp = grid::gpar(lty = 2, col = "firebrick", lwd = 1.0)
+    )
+  })
+}
+
+grid::grid.newpage()
+draw_roe_combined()
+
+pdf(file.path(out_dir, "celltype_Roe_Propeller_Combined_Heatmap.pdf"),
+    width  = max(7.6, ncol(roe_mat_ord) * 0.95 + 6.4),
+    height = max(4.8, nrow(roe_mat_ord) * 0.52 + 2.2),
+    useDingbats = FALSE)
+draw_roe_combined()
+dev.off()
+
+message(">>> 全部 1-10 节图表与统计结果均已保存至: ", normalizePath(out_dir, mustWork = FALSE))
