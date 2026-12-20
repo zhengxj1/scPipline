@@ -1,0 +1,685 @@
+# %% 0. 只需要 Python 3.10+、numpy、pandas、scipy 和 matplotlib。无需载入 adata 或执行 01 / 02。
+from pathlib import Path
+from itertools import combinations
+import json, sys, re, warnings
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from scipy.optimize import minimize
+from scipy.special import expit, logsumexp, roots_hermitenorm, gammaln
+from scipy.stats import chi2, norm
+
+# 改成 02 生成的 GNEC_tumor_boundary 文件夹，也可直接指向 unit_bands.csv。
+RESULTS_DIR = Path(globals().get("DISTANCE_OUT", ".")) / "GNEC_tumor_boundary"
+OUTPUT_DIR = None         # 默认在输入目录中新建 CAF_02b，重复运行会另建带编号的子目录
+ANNOTATION_KEY = None     # None 自动选 02 的细注释；同名多层时可指定 "cellanno_l2" 等
+SUBTYPE_KEY = None        # None 自动读索引表的 group_key，旧版默认 "class"
+SUBTYPES = ("AC", "NEC", "Stemness")
+MIN_CAF = 10              # 每个分析单位每带至少 10 个 myoCAF + iCAF，描述图与模型共用
+MIN_UNITS = 3             # 每亚型每带最低有效单位数，用于判断是否支持交互推断
+REF_BAND = (50., 100.)    # 从肿瘤边界向外 50–100 μm，距离带作分类变量
+SHOW_PLOTS = True
+
+def _color(label):
+    key = str(label).strip()
+    return color_maping.get(key, next((v for k,v in color_maping.items()
+                                        if k.casefold() == key.casefold()), color_maping["Unknown"]))
+
+
+def _csv(file, **kwargs):
+    # 先按原始字符串读取。保留患者编号 001、002 和确实名为 NA 的分组。
+    return pd.read_csv(file, dtype=str, keep_default_na=False, encoding="utf-8-sig", **kwargs)
+
+
+def _band_label(lo,hi):
+    return f"{lo:g}..{hi:g}"
+
+
+def _resolve_caf_columns(idx, columns, annotation):
+    names = ["myoCAF", "iCAF"]
+    if idx is None:
+        if annotation is not None:
+            raise ValueError("旧版目录没有 celltype_index.csv，无法核实指定的注释层级。请核对原始列后用 annotation=None。")
+        lookup = {c.casefold():c for c in columns}
+        counts = [lookup.get(("n_"+t).casefold()) for t in names]
+        if None in counts:
+            raise KeyError("缺少 n_myoCAF 或 n_iCAF。需要 02 输出的原始分带计数，不能用密度和分组中位数代替。")
+        return "legacy", counts
+    if idx.empty:
+        raise ValueError("02 的类型索引为空，请检查该次分析的 qc.csv。")
+    levels = list(idx.celltype_key.unique()) if annotation is None else [annotation]
+    for level in levels:
+        subset = idx.loc[idx.celltype_key == level]
+        targets = [subset.loc[subset.cell_type.str.strip().str.casefold()==t.casefold(),"target_key"] for t in names]
+        if all(len(v)==1 for v in targets):
+            counts = ["n_"+v.iloc[0] for v in targets]
+            if not set(counts).issubset(columns):
+                raise ValueError(f"索引与分带表不匹配，缺少 {set(counts)-set(columns)}。请使用同一次 02 运行的文件。")
+            return level, counts
+    raise KeyError(f"在同一注释列内未唯一匹配 myoCAF 和 iCAF。可用层级 {list(idx.celltype_key.unique())}")
+
+
+def read_caf_bands(source, annotation=None, group_key=None, subtypes=SUBTYPES, min_caf=MIN_CAF):
+    """只读 02 的保存表。已有 unit_bands 时直接使用，备用 spot 表先按患者合计。"""
+    if int(min_caf)!=min_caf or min_caf < 1:
+        raise ValueError("min_caf 需为正整数。")
+    path = Path(source).expanduser()
+    if path.is_dir() and not any((path/n).exists() for n in ("unit_bands.csv","spot_bands.csv")):
+        if (path/"GNEC_tumor_boundary").is_dir():
+            path = path/"GNEC_tumor_boundary"
+    src = path.parent if path.is_file() else path
+    table = path if path.is_file() else src/"unit_bands.csv"
+    if not table.exists() and (src/"spot_bands.csv").is_file():
+        table = src/"spot_bands.csv"
+    if not table.is_file() or table.name not in ("unit_bands.csv","spot_bands.csv"):
+        raise FileNotFoundError(f"找不到 02 的 unit_bands.csv 或 spot_bands.csv，请核对 {src.resolve()}。")
+    is_spot = table.name=="spot_bands.csv"
+    index_path = src/"celltype_index.csv"
+    idx = _csv(index_path) if index_path.is_file() else None
+    if idx is not None:
+        flag = "has_spot" if is_spot else "has_unit"
+        if idx.empty or (flag in idx and not idx[flag].isin(["1","True","true"]).all()):
+            raise ValueError(f"02 标记 {flag}=0 或索引为空，不读取上次运行遗留的数据。")
+    settings = idx.iloc[0].to_dict() if idx is not None else {}
+    group = group_key or settings.get("group_key","class")
+    area_min = float(settings.get("min_band_area_mm2",.001))
+    names = _csv(table,nrows=0).columns
+    ann,counts = _resolve_caf_columns(idx,names,annotation)
+    id_key = "spot_id" if is_spot else "unit_id"
+    keys = [id_key,group,"lo_um","hi_um","area_mm2",*counts]
+    missing = set(keys)-set(names)
+    if missing:
+        raise KeyError(f"分带表缺少列 {sorted(missing)}。")
+    extra = [k for k in ("patient_id","band_qc_pass","n_all") if k in names and k not in keys]
+    raw = _csv(table,usecols=keys+extra)
+    if raw.empty:
+        raise ValueError("分带表为空。")
+    df = raw.rename(columns={id_key:"unit_id", group:"subtype", counts[0]:"myo", counts[1]:"ica"})
+    for c in ["unit_id","subtype"] + (["patient_id"] if "patient_id" in df else []):
+        df[c] = df[c].str.strip().replace("",pd.NA)
+    have_patient = is_spot and "patient_id" in df
+    required = ["unit_id","subtype"] + (["patient_id"] if have_patient else [])
+    excluded = df[required].isna().any(axis=1)
+    if subtypes is not None:
+        excluded |= ~df.subtype.isin(subtypes)
+    df = df.loc[~excluded].copy()
+    if df.empty:
+        raise ValueError(f"没有符合条件的分组或编号，请核对 {group}、SUBTYPES 和患者标识。")
+    for c in ["lo_um","hi_um","area_mm2","myo","ica"] + (["n_all"] if "n_all" in df else []):
+        vals = pd.to_numeric(df[c],errors="coerce")
+        missing = df[c].str.strip().str.lower().isin(["","na","nan","null"])
+        if not (np.isfinite(vals) | (missing & (c in ("myo","ica")))).all():
+            raise ValueError(f"{c} 含非法值，请核对源表。")
+        if c in ("myo","ica","n_all"):
+            if (vals<0).any() or (vals.dropna()%1!=0).any():
+                raise ValueError(f"{c} 需要非负整数原始计数。")
+            if not vals.isna().any():
+                vals = vals.astype("int64")
+        df[c]=vals
+    if "n_all" in df and (df.myo+df.ica > df.n_all).any():
+        raise ValueError("两类 CAF 合计超过总细胞数，请检查标签重叠和输入表。")
+    if (df.area_mm2<0).any() or (df.hi_um<=df.lo_um).any():
+        raise ValueError("发现无效面积或距离带。")
+    edges = df[["lo_um","hi_um"]].drop_duplicates().sort_values("lo_um").to_numpy(float)
+    if (edges[1:,0]<edges[:-1,1]).any():
+        raise ValueError("分带相互重叠。")
+    if df.duplicated(["unit_id","lo_um","hi_um"]).any():
+        raise ValueError("同一单位的同一带存在重复记录，请检查合并方式。")
+    if df.groupby("unit_id").subtype.nunique().gt(1).any():
+        raise ValueError("同一单位出现多个临床亚型。")
+    if have_patient:
+        if df.groupby("unit_id").patient_id.nunique().gt(1).any():
+            raise ValueError("一个取芯对应多个患者。")
+        # 同一患者任一取芯缺计数，整条患者×距离带均标记缺失，避免把缺失当 0。
+        df = df.groupby(["patient_id","subtype","lo_um","hi_um"],as_index=False,sort=False)[
+            ["myo","ica","area_mm2"]].agg(lambda x:x.sum(skipna=False)).rename(columns={"patient_id":"unit_id"})
+        if df.groupby("unit_id").subtype.nunique().gt(1).any():
+            raise ValueError("患者跨临床亚型，不能按独立临床组分析。")
+    area_ok = df.area_mm2.gt(0)
+    if "band_qc_pass" in df:
+        flags = df.band_qc_pass.str.strip().str.lower()
+        if not flags.isin(["true","false","0","1"]).all():
+            raise ValueError("无法解析 02 的 band_qc_pass。")
+        area_ok &= flags.isin(["true","1"])
+    else:
+        area_ok &= df.area_mm2.ge(area_min)
+    df["band"] = [_band_label(a,b) for a,b in zip(df.lo_um,df.hi_um)]
+    df["mid_um"] = (df.lo_um+df.hi_um)/2
+    df["total_caf"] = df.myo+df.ica
+    df["qc"] = np.select([df.total_caf.isna(),~area_ok,df.total_caf.eq(0),df.total_caf.lt(min_caf)],
+                         ["missing_count","area_failed","zero_caf","low_caf"],default="ok")
+    df["valid"] = df.qc.eq("ok")
+    total = df.total_caf.where(df.valid)
+    df["myo_fraction"],df["ica_fraction"] = df.myo/total,df.ica/total
+    df["ratio_raw"] = df.myo/df.ica.where(df.valid & df.ica.gt(0))
+    df["ratio_corrected"] = ((df.myo+.5)/(df.ica+.5)).where(df.valid)
+    df["log2_ratio"] = np.log2(df.ratio_corrected)
+    groups = [g for g in (subtypes if subtypes is not None else sorted(df.subtype.unique())) if g in set(df.subtype)]
+    unit = ("patient_id" if have_patient else "spot_id") if is_spot else "unit_id (as saved by 02)"
+    meta = dict(source=str(table.resolve()), unit=unit, annotation=ann, count_columns=counts, group_key=group,
+                groups=groups, min_caf=int(min_caf), excluded_input_rows=int(excluded.sum()),
+                area_qc="band_qc_pass" if "band_qc_pass" in df else f"area_mm2 >= {area_min:g}")
+    keep = ["unit_id","subtype","band","lo_um","hi_um","mid_um","area_mm2","myo","ica","total_caf",
+            "qc","valid","myo_fraction","ica_fraction","ratio_raw","ratio_corrected","log2_ratio"]
+    return df[keep].sort_values(["subtype","unit_id","lo_um"]).reset_index(drop=True),meta
+
+
+def profile_summary(df, groups, min_units=MIN_UNITS):
+    """每位患者或 02 定义的分析单位，每带只有一个值。曲线上的点是各单位中位数。"""
+    if min_units < 2:
+        raise ValueError("min_units 至少为 2。")
+    records=[]
+    for band,z in df.groupby("band",sort=False):
+        for g in groups:
+            d=z[z.subtype.eq(g)]
+            v=d[d.valid]
+            row=dict(subtype=g,band=band,lo_um=z.lo_um.iloc[0],hi_um=z.hi_um.iloc[0],
+                     mid_um=z.mid_um.iloc[0],n_rows=len(d),n_units=len(v),n_missing=int(d.qc.eq("missing_count").sum()),
+                     n_area_failed=int(d.qc.eq("area_failed").sum()),n_zero=int(d.qc.eq("zero_caf").sum()),
+                     n_low=int(d.qc.eq("low_caf").sum()),myo_count=int(v.myo.sum()),ica_count=int(v.ica.sum()))
+            for k in ("myo_fraction","ica_fraction","log2_ratio","ratio_corrected"):
+                q = np.quantile(v[k],[.25,.5,.75]) if len(v) else (np.nan,)*3
+                row.update({k+"_"+s:val for s,val in zip(("q25","median","q75"),q)})
+            row["model_qc"] = ("too_few_units" if len(v)<min_units else
+                               "one_type_absent" if min(row["myo_count"],row["ica_count"])==0 else "ok")
+            records.append(row)
+    result = pd.DataFrame(records).sort_values("lo_um",kind="stable").reset_index(drop=True)
+    result["model_supported_band"] = result.groupby("band").model_qc.transform(lambda x:x.eq("ok").all())
+    return result
+
+
+def plot_caf_profiles(summary, groups, out_dir, show_plots=False, note=""):
+    """从按组、按距离带的汇总表绘图。每组各带独立计数，缺失带留白。"""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    order = list(dict.fromkeys(groups))
+    if summary.empty or not order:
+        return {}
+    x = np.sort(summary.mid_um.unique().astype(float))
+    lo, hi = float(summary.lo_um.min()), float(summary.hi_um.max())
+    by_group = {g: summary.loc[summary.subtype.eq(g)].set_index("mid_um").reindex(x) for g in order}
+    outputs = {}
+    ink, muted = "#172F43", "#506778"
+    with mpl.rc_context({"font.family":"DejaVu Sans", "font.size":9, "pdf.fonttype":42,
+                         "text.color":ink, "axes.labelcolor":ink, "axes.edgecolor":"#9CB0BD",
+                         "xtick.color":muted, "ytick.color":muted}):
+        for kind, fields in [("fractions", ["myo_fraction","ica_fraction"]), ("log2_ratio", ["log2_ratio"])]:
+            ratio = kind == "log2_ratio"
+            width, height = (7.7 if ratio else 13.5), 5.9 + .235*len(order)
+            fig = plt.figure(figsize=(width,height))
+            title = "myoCAF to iCAF ratio" if ratio else "CAF subtype composition"
+            fig.suptitle(title + " across the tumor boundary", y=1-.17/height, fontsize=14, weight="bold")
+            fig.text(.5, 1-.54/height, "Points show group medians, shading shows the interquartile range",
+                     color=muted, fontsize=9, ha="center")
+            for j, field in enumerate(fields):
+                x0 = 1.08 + j*6.72
+                bottom = 1.16 + .235*len(order)
+                ax = fig.add_axes([x0/width, bottom/height, (6.33 if ratio else 5.38)/width, 3.23/height])
+                ax.axvline(0, ls="--", color=muted, lw=1)
+                if ratio:
+                    ax.axhline(0, ls=":", color=muted, lw=1.1)
+                    ax.set_title("Equal abundance at zero", fontsize=9, color=muted, pad=10)
+                    ax.set_ylabel("log₂[(myoCAF + 0.5) / (iCAF + 0.5)]", labelpad=7)
+                else:
+                    ct = ["myoCAF","iCAF"][j]
+                    ax.set_title(ct, color=_color(ct), weight="bold", fontsize=12, pad=10)
+                    ax.set_ylabel("Share of myoCAF + iCAF (%)", labelpad=7)
+                    ax.set_ylim(-2,102)
+                ax.set_xlim(lo,hi)
+                ax.set_xticks(x)
+                ax.set_xlabel("Signed distance to tumor boundary (μm)    ·    inside (−) / outside (+)", labelpad=6)
+                ax.grid(axis="y", color="#E4EAEF", lw=.8)
+                ax.spines[["top","right"]].set_visible(False)
+                ax.set_axisbelow(True)
+                ax.text(0, -.216, "Valid units (n)", fontsize=8.6, color=muted, transform=ax.transAxes)
+                for i,(g, tab) in enumerate(by_group.items()):
+                    color = _color(g)
+                    n = tab.n_units.fillna(0).astype(int)
+                    q = tab[[field+"_"+s for s in ("median","q25","q75")]].to_numpy(float, na_value=np.nan, copy=True)
+                    q[n.to_numpy() == 0] = np.nan
+                    med, q1, q3 = q.T * (1 if ratio else 100)
+                    ax.fill_between(x,q1,q3,color=color,alpha=.15,lw=0)
+                    ax.plot(x,med,"-o",lw=1.8,ms=5.4,color=color,label=g,markeredgecolor="white",markeredgewidth=.6)
+                    y = -(.90+i*.235)/3.23
+                    ax.text(0,y,g,ha="right",va="center",weight="bold",color=color,transform=ax.transAxes)
+                    for mid,count in zip(x,n):
+                        ax.text(mid,y,str(count),ha="center",va="center",transform=ax.get_xaxis_transform())
+            fig.legend(*ax.get_legend_handles_labels(), loc="center", bbox_to_anchor=(.5,1-.85/height),
+                       ncol=len(order), frameon=False)
+            if note:
+                fig.text(.5,.10/height,str(note),fontsize=8.5,color=muted,ha="center",style="italic")
+            outputs[kind] = out / f"CAF_boundary_{kind}.pdf"
+            fig.savefig(outputs[kind])
+            if show_plots:
+                plt.show()
+            plt.close(fig)
+    return outputs
+
+
+# %% 二项随机截距混合效应模型。逐单位积分，无须把计数展开为细胞行。
+class _RandomIntercept:
+    """logit(p_ub) = X_ub β + σ z_u, z_u ~ N(0,1)。每带一行，单位内共享 z。"""
+    def __init__(self, X, y, n, unit, nodes=25):
+        self.n_brent,self.mode_error = 0,0.
+        self.X, self.y, self.n = X, y, n
+        self.idx, self.ids = pd.factorize(unit, sort=False)
+        self.start = np.flatnonzero(np.r_[True, np.diff(self.idx)!=0])
+        if len(self.start)!=len(self.ids):
+            raise ValueError("模型输入必须先按单位排序。")
+        self.z, w = roots_hermitenorm(nodes)
+        self.logw = np.log(w) + .5*self.z**2 - .5*np.log(2*np.pi)
+        self.const = gammaln(n+1)-gammaln(y+1)-gammaln(n-y+1)
+
+    def pool(self,a):
+        return np.add.reduceat(a,self.start,axis=0)
+
+    def _mode_precision(self,eta,s):
+        """每单位的得分是严格递减的一元函数。先用受保护的牛顿法，困难项再用 Brent 求根。"""
+        from scipy.optimize import brentq
+        if not np.isfinite(eta).all() or not np.isfinite(s):
+            raise ArithmeticError("后验求根收到非有限参数。")
+        mode=np.zeros(len(self.ids))
+        if s==0:
+            return mode,np.ones_like(mode)
+        # R(z) = s Σ[y·expit(−v) − (n−y)·expit(v)] − z，R'(z) ≤ −1。
+        # 由 −(n−y) ≤ y−n·p ≤ y 可得严格夹住唯一根的区间。保留负 s 的数值微分情形。
+        y,f=self.y,self.n-self.y
+        a,b=-s*self.pool(f),s*self.pool(y)
+        left0,right0=np.minimum(a,b)-1.,np.maximum(a,b)+1.
+        left,right=left0.copy(),right0.copy()
+        def parts(z):
+            v=eta+s*z[self.idx]
+            p,q=expit(v),expit(-v)
+            return s*self.pool(y*q-f*p)-z, 1.+s*s*self.pool(self.n*p*q)
+        done=np.zeros(len(mode),bool)
+        for it in range(16):
+            score,prec=parts(mode)
+            step=score/prec
+            done |= (np.abs(step)<=2e-12*(1+np.abs(mode)))
+            if done.all():
+                break
+            left=np.where((score>0)&~done,mode,left)
+            right=np.where((score<0)&~done,mode,right)
+            candidate=mode+step
+            use=(candidate>left)&(candidate<right)&(np.abs(step)<.8*(right-left))
+            mode=np.where(done,mode,np.where(use,candidate,(left+right)*.5))
+        # 已收敛的单位保持不动，单个困难单位不再终止整个似然计算。
+        indices=np.flatnonzero(~done)
+        self.n_brent+=len(indices)
+        for i in indices:
+            sub=slice(self.start[i],self.start[i+1] if i+1<len(self.start) else len(y))
+            def score_i(z):
+                v=eta[sub]+s*z
+                return s*np.sum(y[sub]*expit(-v)-f[sub]*expit(v))-z
+            try:
+                mode[i]=brentq(score_i,left0[i],right0[i],xtol=1.e-13,rtol=1.e-14,maxiter=200)
+            except (ValueError,RuntimeError) as exc:
+                raise ArithmeticError(f"第 {i+1} 个分析单位的有界求根失败。") from exc
+        score,prec=parts(mode)
+        err=np.abs(score/prec)/(1+np.abs(mode))
+        if not np.isfinite(err).all() or err.max()>1.e-9:
+            raise ArithmeticError(f"后验求根精度不足，最大标准化步长 {err.max():.3g}。")
+        self.mode_error=max(self.mode_error,float(err.max()))
+        return mode,prec
+
+    def evaluate(self,theta,clusters=False):
+        """自适应 Gauss–Hermite 求积，使用各单位后验众数和曲率确定节点。"""
+        X,y,n = self.X,self.y,self.n
+        s = theta[-1]
+        eta = X @ theta[:-1]
+        mode,prec = self._mode_precision(eta,s)
+        scale = 1/np.sqrt(prec)
+        u = mode[:,None]+scale[:,None]*self.z
+        value = eta[:,None]+s*u[self.idx]
+        ll = self.const[:,None]-y[:,None]*np.logaddexp(0,-value)-(n-y)[:,None]*np.logaddexp(0,value)
+        logprob = self.pool(ll)-.5*u*u+self.logw+np.log(scale[:,None])
+        unit_ll = logsumexp(logprob,axis=1)
+        # 边际得分等于条件得分的后验期望。
+        weights = np.exp(logprob-unit_ll[:,None])
+        residual = y[:,None]*expit(-value)-(n-y)[:,None]*expit(value)
+        dr = (weights[self.idx]*residual).sum(axis=1)
+        ds = (weights*u*self.pool(residual)).sum(axis=1)
+        if clusters:
+            return np.column_stack((self.pool(X*dr[:,None]),ds))
+        return -float(unit_ll.sum()), -np.r_[X.T @ dr,ds.sum()]
+
+
+def _fit_glmm(X, y, n, unit, nodes=25):
+    """最大边际似然拟合。同时检查零方差边界和多个初值。"""
+    if np.linalg.matrix_rank(X)<X.shape[1]:
+        raise ArithmeticError("固定效应设计矩阵秩不足。")
+    model = _RandomIntercept(X,y,n,unit,nodes)
+    initial = np.linalg.lstsq(X,np.log((y+.5)/(n-y+.5)),rcond=None)[0]  # 只用于初值
+    def fixed(beta):
+        v=X@beta
+        return ((y*np.logaddexp(0,-v)+(n-y)*np.logaddexp(0,v)).sum(), X.T@(n*expit(v)-y))
+    base = minimize(fixed,initial,jac=True,method="BFGS",options={"gtol":1e-7,"maxiter":300})
+    # 每个初值独立优化，保留通过有限值、梯度与加密求积复核的候选。
+    errors, fits=[],[]
+    check = _RandomIntercept(X,y,n,unit,nodes+16)
+    fixed_par=np.r_[base.x,0.]
+    base_nll=model.evaluate(fixed_par)[0]
+    for start in (.4,1.3,.08,2.5):
+        if start in (.08,2.5) and fits:
+            break
+        try:
+            fit = minimize(model.evaluate,np.r_[base.x,start],jac=True,method="L-BFGS-B",
+                           bounds=[(-35.,35.)]*len(initial)+[(0.,12.)],
+                           options={"ftol":1.e-14,"gtol":1.e-7,"maxiter":700,"maxls":60,"maxcor":24})
+            nll,par=fit.fun,fit.x
+            if not np.isfinite(nll) or not np.isfinite(par).all():
+                raise ArithmeticError("似然或参数非有限。")
+            # 仅在优化本身支持零方差时选取边界解，不能因为某个初值失败就强制退回固定效应。
+            if par[-1]<1.e-5 and abs(nll-base_nll)<1.e-7:
+                nll,par=base_nll,fixed_par
+            nll_check, gradient = check.evaluate(par)
+            error = abs(nll-nll_check)
+            grad = float(np.max(np.abs(gradient)))
+            if not np.isfinite([error,grad]).all() or error>1e-4 or grad>.005:
+                raise ArithmeticError(f"加密求积误差 {error:.3g}，最大梯度 {grad:.3g}。")
+            if max(abs(par[:-1]))>34.9 or par[-1]>11.99:
+                raise ArithmeticError("参数达到界限，请检查分离或极端计数。")
+            if nll_check>base_nll+1.e-5:
+                raise ArithmeticError("未达到零方差模型的似然。")
+            if par[-1]<1.e-5:
+                # σ=0 时一阶导恒为 0，另查沿方差正方向的得分，避免把局部极小值当成极大值。
+                v=X@par[:-1]
+                p,q=expit(v),expit(-v)
+                r=model.pool(y*q-(n-y)*p)
+                if r@r - np.sum(n*p*q) > 1.e-5*max(1.,np.sum(n*p*q)):
+                    raise ArithmeticError("零方差解不满足单侧最优性条件。")
+            fits.append((nll_check,par,error,grad,start))
+        except (ArithmeticError,ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+            errors.append(f"σ0={start:g} {exc}")
+    if not fits:
+        if nodes<105:
+            return _fit_glmm(X,y,n,unit,57 if nodes<57 else 105)
+        raise ArithmeticError("各初值均未通过数值复核。" + " | ".join(errors))
+    nll_check,par,error,grad,start=min(fits,key=lambda t:t[0])
+    summary=dict(loglik=-nll_check,sigma=par[-1],nodes=nodes+16,quadrature_abs_change=error,
+                 max_abs_gradient=grad,random_effect_at_zero=bool(par[-1]<1e-5),
+                 sigma_start=start,valid_starts=len(fits),failed_starts=len(errors),
+                 brent_solves=model.n_brent+check.n_brent,
+                 max_mode_step=max(model.mode_error,check.mode_error),diagnostic=" | ".join(errors))
+    return par,check,summary
+
+
+def _covariances(par,model):
+    """使用观测信息矩阵，并额外给出以 02 分析单位聚类的 sandwich 协方差。"""
+    p=len(par)-1
+    k=p if par[-1]<1e-5 else p+1
+    h=np.zeros((k,k))
+    for j in range(k):
+        step=2e-5*max(abs(par[j]),1.)
+        dv=np.zeros_like(par)
+        dv[j]=step
+        h[:,j]=(model.evaluate(par+dv)[1][:k]-model.evaluate(par-dv)[1][:k])/(2*step)
+    h=(h+h.T)/2
+    if np.linalg.eigvalsh(h).min() <= 1e-8 or np.linalg.cond(h)>1e10:
+        raise ArithmeticError("信息矩阵不稳定，不报告局部效应标准误。")
+    bread = np.linalg.inv(h)
+    scores = model.evaluate(par,clusters=True)[:,:k]
+    m = len(scores)
+    robust = bread @ (scores.T @ scores) @ bread * m/(m-1)
+    return bread[:p,:p],robust[:p,:p]
+
+
+def _bh(p):
+    p=np.asarray(p,float)
+    result=np.full(p.size,np.nan)
+    ix=np.flatnonzero(np.isfinite(p))
+    order=ix[np.argsort(p[ix])]
+    if len(order):
+        scaled=p[order]*len(order)/np.arange(1,len(order)+1)
+        result[order]=np.minimum(1.,np.minimum.accumulate(scaled[::-1])[::-1])
+    return result
+
+
+def _wald(C,beta,cov):
+    effects = C@beta
+    V=C@cov@C.T
+    if np.linalg.matrix_rank(V)<len(C) or np.linalg.eigvalsh(V).min()<=1e-12:
+        return np.nan,np.nan
+    stat=float(effects@np.linalg.solve(V,effects))
+    return stat,float(chi2.sf(stat,len(C)))
+
+
+def _effect(c,beta,cov,robust):
+    log_est=float(c@beta)
+    row=dict(estimate=np.exp(log_est),log_estimate=log_est)
+    for matrix,tag in [(cov,""),(robust,"_cluster")]:
+        se=np.sqrt(max(float(c@matrix@c),0.))
+        if se<1e-9:
+            se=np.nan
+        row.update({"se_log"+tag:se,"ci_low"+tag:np.exp(log_est-1.96*se),
+                    "ci_high"+tag:np.exp(log_est+1.96*se),"p"+tag:2*norm.sf(abs(log_est)/se)})
+    return row
+
+
+def interaction_test(df,summary,groups,reference=REF_BAND,min_units=MIN_UNITS):
+    """总体 LRT，再给出每对亚型的联合交互、各带 OR、相对于远端带的交互 OR 比。"""
+    available = list(summary.band.unique())
+    bands = list(summary.loc[summary.model_supported_band,"band"].unique())
+    omitted = [b for b in available if b not in bands]
+    base = dict(status="not_tested",reason="",effective_bands=" | ".join(bands),
+                excluded_bands=" | ".join(omitted),groups=" | ".join(groups),
+                reference_band=_band_label(*reference),n_units=0,n_unit_bands=0,df=np.nan,
+                LR=np.nan,p_LRT=np.nan,p_cluster_Wald=np.nan)
+    result={"interaction":base,"fit":pd.DataFrame(),"pairwise":pd.DataFrame(),
+            "band_OR":pd.DataFrame(),"interaction_ROR":pd.DataFrame()}
+    d=df[df.valid & df.band.isin(bands)].sort_values(["unit_id","lo_um"]).reset_index(drop=True)
+    base.update(n_units=d.unit_id.nunique(),n_unit_bands=len(d))
+    if len(groups)<2 or len(bands)<2:
+        base["reason"]="至少需要两个亚型和两个共同可估计的距离带。"
+        return result
+    for group in groups:
+        repeated=d.loc[d.subtype.eq(group)].groupby("unit_id").size().ge(2).sum()
+        if repeated < min_units:
+            base["reason"]=f"{group} 有至少两个有效距离带的单位少于 {min_units} 个。"
+            return result
+    G,B=len(groups),len(bands)
+    # 完整模型为每个亚型 × 距离带一个 logit，等价于 subtype * band。
+    gi=pd.Categorical(d.subtype,categories=groups).codes.astype(int)
+    bi=pd.Categorical(d.band,categories=bands).codes.astype(int)
+    unit=d.unit_id.to_numpy()
+    y,n=d.myo.to_numpy(float),d.total_caf.to_numpy(float)
+    X0=np.column_stack([np.ones(len(d)),np.eye(G)[gi,1:],np.eye(B)[bi,1:]])
+    X1=np.eye(G*B)[gi*B+bi]
+    try:
+        stage="简化模型"
+        _,_,null=_fit_glmm(X0,y,n,unit)
+        result["fit"]=pd.DataFrame([dict(model="subtype + band",**null)])
+        stage="完整模型"
+        par,model,full=_fit_glmm(X1,y,n,unit)
+        result["fit"]=pd.DataFrame([dict(model="subtype + band",**null),dict(model="subtype * band",**full)])
+        lr=2*(full["loglik"]-null["loglik"])
+        if lr < -1e-5:
+            raise ArithmeticError("完整模型似然小于简化模型，请核对数值拟合。")
+        df_test=(G-1)*(B-1)
+        base.update(status="restricted_bands" if omitted else "ok",df=df_test,LR=max(0.,lr),
+                    p_LRT=chi2.sf(max(0.,lr),df_test),sigma_full=par[-1],sigma_null=null["sigma"])
+        if full["random_effect_at_zero"] or null["random_effect_at_zero"]:
+            base["reason"]="至少一个随机截距方差估计在零边界，模型检验须谨慎解释。"
+        stage="置信区间与对比"
+        cov,robust=_covariances(par,model)
+    except (ArithmeticError,np.linalg.LinAlgError) as exc:
+        if not np.isfinite(base["p_LRT"]):
+            base["status"]="fit_failed"
+        base["reason"]=f"{stage}未通过数值检查。{exc}"
+        return result
+    beta=par[:-1]
+    ref=base["reference_band"]
+    if ref not in bands:
+        ref=bands[-1]
+        base.update(reference_band=ref,reason=(base["reason"]+f" 指定参照带不可估计，改用最外侧可估计带 {ref}。").strip())
+    j0=bands.index(ref)
+    basis=np.eye(G*B).reshape(G,B,G*B)
+    omnibus,bandwise,local,stack=[],[],[],[]
+    for i,j in combinations(range(G),2):
+        contrast=basis[j]-basis[i]
+        C=np.delete(contrast-contrast[j0],j0,axis=0)
+        if i==0:
+            stack.extend(C)
+        pair=dict(group=groups[j],comparator=groups[i])
+        stat,p=_wald(C,beta,cov)
+        _,pr=_wald(C,beta,robust)
+        omnibus.append({**pair,"df":B-1,"Wald":stat,"p":p,"p_cluster":pr})
+        for b,label in enumerate(bands):
+            desc={**pair,"band":label}
+            bandwise.append({**desc,**_effect(contrast[b],beta,cov,robust)})
+            if b==j0:
+                continue
+            matching=d[d.band.isin([ref,label])].groupby(["subtype","unit_id"]).size()
+            matched=matching[matching.eq(2)].groupby(level=0).size()
+            local.append({**desc,"reference_band":ref,"n_both_group":int(matched.get(groups[j],0)),
+                          "n_both_comparator":int(matched.get(groups[i],0)),
+                          **_effect(contrast[b]-contrast[j0],beta,cov,robust)})
+    _,base["p_cluster_Wald"]=_wald(np.array(stack),beta,robust)
+    for key,rows in [("pairwise",omnibus),("band_OR",bandwise),("interaction_ROR",local)]:
+        tab=pd.DataFrame(rows)
+        for tag in ("","_cluster"):
+            tab["q_BH"+tag]=_bh(tab["p"+tag])
+        result[key]=tab
+    return result
+
+
+def plot_interaction(result, out_dir, show_plots=False, note=""):
+    """每对亚型一栏。点是条件优势比之比，线为模型 95% CI，虚线 1 表示无交互。"""
+    info, pairs, tab = result["interaction"],result["pairwise"],result["interaction_ROR"]
+    if tab.empty:
+        return None
+    def pval(x):
+        return "NA" if not np.isfinite(x) else ("<0.001" if x<.001 else f"{x:.3f}")
+    def band_text(x):
+        return x.replace(".."," to ").replace("-","−")
+    path=Path(out_dir)/"CAF_interaction.pdf"
+    rows=len(pairs)
+    ink,muted="#172F43","#506778"
+    bcount=tab.band.nunique()
+    step=1.07+.31*bcount
+    height=1.40+rows*step+.68
+    with mpl.rc_context({"pdf.fonttype":42,"font.size":9.5,"axes.labelcolor":ink,"text.color":ink}):
+        fig=plt.figure(figsize=(10.4,height))
+        def yy(v):
+            return 1-v/height
+        fig.text(.063,yy(.32),"Subtype × distance    |    myoCAF relative to iCAF",weight="bold",fontsize=15)
+        text=f"Reference band   {band_text(info['reference_band'])} μm       Overall interaction P   {pval(info['p_LRT'])}"
+        if info["excluded_bands"]:
+            text+="       Supported bands only"
+        fig.text(.063,yy(.63),text,fontsize=10,color=muted)
+        fig.text(.063,yy(.96),"Distance (μm)",weight="bold",fontsize=9)
+        fig.text(.41,yy(.96),"Ratio of odds ratios",ha="center",weight="bold",fontsize=9)
+        fig.text(.655,yy(.96),"Estimate   [95% CI]",weight="bold",fontsize=9)
+        fig.text(.94,yy(.96),"BH q",ha="right",weight="bold",fontsize=9)
+        half=max(.55,np.max(np.abs(tab.log_estimate)+1.96*tab.se_log)/np.log(2)*1.1)
+        tick=max(.5,np.ceil(half/2*2)/2)
+        for i,pair in pairs.iterrows():
+            sub=tab[(tab.group==pair.group)&(tab.comparator==pair.comparator)].reset_index(drop=True)
+            y=1.34+step*i
+            fig.text(.063,yy(y),pair.group,fontsize=11,weight="bold",color=_color(pair.group))
+            fig.text(.165,yy(y),"vs",fontsize=9,color=muted)
+            fig.text(.20,yy(y),pair.comparator,fontsize=11,weight="bold",color=_color(pair.comparator))
+            fig.text(.94,yy(y),f"Joint interaction q   {pval(pair.q_BH)}",ha="right",fontsize=9,color=muted)
+            ax=fig.add_axes([.198,yy(y+.14+.31*bcount),.425,.31*bcount/height])
+            ax.set(xlim=(-half,half),ylim=(bcount-.5,-.5),yticks=[])
+            ax.spines[:].set_visible(False)
+            ax.axvline(0,ls="--",lw=1,color=muted)
+            ticks=np.arange(-2,3)*tick
+            ticks=ticks[np.abs(ticks)<=half]
+            ax.set_xticks(ticks,[f"{2.**t:.3g}" for t in ticks],fontsize=8)
+            ax.tick_params(axis="x",length=0,pad=3,colors=muted)
+            for j,r in sub.iterrows():
+                t=ax.get_yaxis_transform()
+                ax.axhline(j,color="#E5EBEF",zorder=0,lw=.7)
+                ax.errorbar(r.log_estimate/np.log(2),j,xerr=1.96*r.se_log/np.log(2),fmt="o",ms=6.5,
+                            color=_color(pair.group),mec=ink,mew=.6,capsize=2.8,elinewidth=1.6)
+                ax.text(-.318,j,band_text(r.band),va="center",transform=t)
+                ax.text(1.075,j,f"{r.estimate:.3g}   [{r.ci_low:.3g}, {r.ci_high:.3g}]",va="center",transform=t)
+                ax.text(1.746,j,pval(r.q_BH),va="center",ha="right",transform=t,
+                        weight="bold" if r.q_BH<.05 else "normal")
+        fig.text(.063,.61/height,"Values above 1 indicate a higher between-subtype odds ratio at this band than at the reference band.",
+                 fontsize=9,color=muted)
+        fig.text(.063,.39/height,"Model-based 95% intervals. Joint and band-specific interactions use separate BH adjustments.",fontsize=9,color=muted)
+        if note:
+            fig.text(.063,.14/height,note,color=muted,style="italic",fontsize=9)
+        fig.savefig(path)
+        if show_plots:
+            plt.show()
+        plt.close(fig)
+    return path
+
+
+# %% 运行与导出。不会覆盖 02 的文件。若 02b 结果已存在，则创建新的编号目录。
+def run_caf_profiles(results_dir=RESULTS_DIR, output_dir=None, annotation=ANNOTATION_KEY,
+                     group_key=SUBTYPE_KEY, subtypes=SUBTYPES, min_caf=MIN_CAF,
+                     min_units=MIN_UNITS, reference=REF_BAND, show_plots=False, note=""):
+    df,meta=read_caf_bands(results_dir,annotation,group_key,subtypes,min_caf)
+    groups=meta["groups"]
+    summary=profile_summary(df,groups,min_units)
+    source=Path(meta["source"])
+    root=Path(output_dir).expanduser() if output_dir else source.parent/"CAF_02b"
+    out=root
+    ix=1
+    while out.exists() and (not out.is_dir() or any(out.iterdir())):
+        ix+=1
+        out=root.with_name(root.name+f"_{ix:02d}")
+    out.mkdir(parents=True,exist_ok=True)
+    print("读入",source)
+    print("分析单位",meta["unit"],"  注释",meta["annotation"],"  两类计数",meta["count_columns"])
+    print("有效单位数（按距离带）")
+    print(summary.pivot(index="subtype",columns="band",values="n_units").reindex(
+          index=groups,columns=summary.band.unique()).to_string())
+    df.to_csv(out/"CAF_unit_bands.csv",index=False)
+    summary.to_csv(out/"CAF_profile_summary.csv",index=False)
+    files=plot_caf_profiles(summary,groups,out,show_plots,note)
+    model=interaction_test(df,summary,groups,reference,min_units)
+    info=model["interaction"]
+    pd.DataFrame([info]).to_csv(out/"CAF_interaction_global.csv",index=False)
+    for key in ("fit","pairwise","band_OR","interaction_ROR"):
+        if not model[key].empty:
+            model[key].to_csv(out/f"CAF_{key}.csv",index=False)
+    files["interaction"]=plot_interaction(model,out,show_plots,note)
+    meta.update(solver="safeguarded_newton_brent_v2", min_units_per_subtype_band=int(min_units),reference_requested=_band_label(*reference),
+                reference_used=info["reference_band"],status=info["status"],note=note,
+                distance_type="categorical",distribution="binomial logit",random_intercept="unit_id",
+                pseudocount_ratio_only=.5,versions=dict(pandas=pd.__version__,numpy=np.__version__,
+                scipy=__import__("scipy").__version__,matplotlib=mpl.__version__))
+    (out/"CAF_settings.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding="utf-8")
+    print("交互检验",info["status"],"  参照带",info["reference_band"])
+    if np.isfinite(info["p_LRT"]):
+        print("检验所用距离带",info["effective_bands"])
+        print("自由度",info["df"],"  P (LRT)",info["p_LRT"],"  P (cluster Wald)",info["p_cluster_Wald"])
+    else:
+        print("没有可报告的交互检验 P 值。")
+    if info["excluded_bands"]:
+        print("未进入模型的带",info["excluded_bands"],"。各组原因见 CAF_profile_summary.csv 中的 model_qc。")
+    if info["reason"]:
+        print(info["reason"])
+    if meta["excluded_input_rows"]:
+        print("组别或标识缺失、未纳入分析的行数",meta["excluded_input_rows"])
+    if meta["unit"]=="spot_id":
+        print("缺少患者编号，按取芯分析。重复取芯的患者内相关性未校正。")
+    if not model["interaction_ROR"].empty:
+        t=model["interaction_ROR"]
+        near=t[(t.group=="NEC") & (t.comparator=="AC") & (t.band=="0..20")]
+        if len(near):
+            print("NEC vs AC，边界外侧 0–20 μm 相对参照带的交互 ROR")
+            print(near[["reference_band","estimate","ci_low","ci_high","p","q_BH","q_BH_cluster"]].to_string(index=False))
+    print("输出目录",out.resolve())
+    return dict(unit_bands=df,summary=summary,model=model,files=files,out_dir=out,settings=meta)
+
+
+if __name__=="__main__":
+    source,destination,show=RESULTS_DIR,OUTPUT_DIR,SHOW_PLOTS
+    if "__file__" in globals() and "ipykernel" not in sys.modules:
+        import argparse
+        parser=argparse.ArgumentParser(description="读取 02 已有的分带计数，分析两类 CAF 的空间组成与交互。")
+        parser.add_argument("results_dir",nargs="?",default=source,help="02 输出目录或 unit_bands.csv 路径")
+        parser.add_argument("--out",default=destination,help="可选的输出文件夹")
+        parser.add_argument("--show",action="store_true",help="交互显示图形，默认只保存文件")
+        args=parser.parse_args()
+        source,destination,show=args.results_dir,args.out,args.show
+    caf02b = run_caf_profiles(source,destination,show_plots=show)
+
+
