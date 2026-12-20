@@ -1214,7 +1214,7 @@ if __name__ == "__main__":
         celltype_key=VLN_ANNOTATION, group_key=VLN_GROUP, stratify_key=VLN_STRATIFY,
         show_points=False, log1p=False, show_plots=True,
     )
-    print(vln_result["summary"].head(12).to_string(index=False))
+    print(vln_result["summary"].head(100).to_string(index=False))
 
 
 # %% 按需重画，取消以下示例注释即可，不重新计算距离。
