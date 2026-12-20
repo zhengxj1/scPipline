@@ -5,6 +5,16 @@ from contextlib import nullcontext
 import re, warnings, json, sys
 import numpy as np
 import pandas as pd
+from pathlib import Path
+from hashlib import sha256
+import re
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.ticker import FuncFormatter, MaxNLocator
+from scipy.stats import gaussian_kde
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
@@ -988,4 +998,228 @@ if __name__ == "__main__":
 # view_all = plot_cell_distances(adata, "distance_to_EPITHELIAL_k3_mean_um",
 #                                celltype_key=CELLTYPE_KEY, cell_types="all", show_plots=True)
 
+_VLN_TITLES = {
+    "distance_to_EPITHELIAL_um": "Distance to the nearest tumor cell",
+    "distance_to_EPITHELIAL_k3_mean_um": "Mean distance to the three nearest tumor cells",
+    "distance_to_EPITHELIAL_k3_mean_dbscan_um": "Mean distance to the three nearest DBSCAN-retained tumor cells",
+}
+VLN_ROOT = Path(globals().get("DISTANCE_OUT", globals().get("OUT","."))) / "Distance_results"
+VLN_CSV = VLN_ROOT / "01_cell_distance_all_cells.csv.gz"
+
+def _vln_draw(ax, x, values, color, show_points, max_points, rng, log1p):
+    if not len(values):
+        return
+    y = np.log1p(values) if log1p else values
+    if len(y) > 1 and y.max() > y.min():
+        # 与 cut=0 一致。每把琴按自己的最大密度归一化宽度，保留真实观察范围。
+        grid = np.linspace(y.min(), y.max(), 256)
+        density = gaussian_kde(y)(grid)
+        width = .385 * density / density.max()
+        ax.fill_betweenx(grid, x-width, x+width, color=color, alpha=.93, lw=0)
+        ax.plot(np.r_[x-width, (x+width)[::-1], x-width[0]], np.r_[grid,grid[::-1],grid[0]],
+                lw=.68, color="#314454", alpha=.84)
+        if show_points:
+            dots = y if max_points is None or len(y)<=max_points else rng.choice(y, max_points, replace=False)
+            jitter = rng.uniform(-.88, .88, len(dots)) * np.interp(dots,grid,width)
+            ax.scatter(x+jitter, dots, s=3, alpha=.22, linewidths=0, c="#142135", rasterized=True, zorder=2)
+    else:
+        ax.plot([x-.14,x+.14],[y[0],y[0]],lw=4,color=color,solid_capstyle="round",clip_on=False)
+    q = np.quantile(values,[.25,.5,.75])
+    lo,mid,hi = np.log1p(q) if log1p else q
+    ax.plot([x,x],[lo,hi],lw=2.9,color="#1B2C40",solid_capstyle="round",zorder=4)
+    ax.scatter([x],[mid],color="white",s=27,edgecolor="#1B2C40",linewidth=1.2,zorder=5,clip_on=False)
+
+
+def plot_cell_distance_vln(
+    adata=None, cell_types="all", distance_col="distance_to_EPITHELIAL_um",
+    celltype_key=None, group_key="class", group_order=("AC","NEC","Stemness"),
+    stratify_key=None, niches=None, sample_key="orig.ident", patient_key="patient_id",
+    tech_key="tech", show_points=False, max_points=800, log1p=False,
+    out_dir=None, show_plots=True, seed=42, figure_note=None,
+):
+    """输入 AnnData、obs DataFrame 或 01 的逐细胞 CSV 路径。返回 pdf、summary 和 csv。
+    按细胞等权绘图，不筛掉细胞数较少的取芯，也不要求患者编号。每组独立归一化琴宽。
+    group_key=None 时合并临床组，横轴为细胞类型。按 NICHES 分页时不改变距离参照。
+    """
+    if niches is not None and not stratify_key:
+        stratify_key = "NICHES"
+    if max_points is not None and (not isinstance(max_points, (int, np.integer)) or max_points < 1):
+        raise ValueError("max_points 需为正整数或 None。")
+    source = VLN_CSV if adata is None else adata
+    file = Path(source) if isinstance(source, (str,Path)) else None
+    if file is not None:
+        if not file.is_file():
+            raise FileNotFoundError(f"未找到 {file}。请传入包含逐细胞距离的 adata 或指定 01 的逐细胞表。")
+        cols = pd.read_csv(file,nrows=0).columns
+    else:
+        obs = source if isinstance(source,pd.DataFrame) else source.obs
+        cols = obs.columns
+    if celltype_key is None:
+        celltype_key = next((k for k in (globals().get("DISPLAY_KEY"),"cellanno_l2",
+                             globals().get("CELLTYPE_KEY"),"celltype","leiden2_l1") if k in cols),None)
+    if not celltype_key:
+        raise KeyError("请指定细胞注释列 celltype_key。")
+    for key in [celltype_key,distance_col,group_key,stratify_key]:
+        if key is not None and key not in cols:
+            raise KeyError(f"缺少 {key!r}。请核对 01 的逐细胞表和列名。合并临床组可传 group_key=None。")
+    if file is not None:
+        keys = list(dict.fromkeys(k for k in [celltype_key,distance_col,group_key,stratify_key,
+                                              sample_key,tech_key,patient_key] if k and k in cols))
+        obs = pd.read_csv(file, usecols=keys, dtype={k:"string" for k in keys if k!=distance_col},
+                          keep_default_na=False, na_values=["", "NA"])
+    if pd.api.types.is_bool_dtype(obs[distance_col]) or distance_col.endswith("_mask"):
+        raise TypeError("请选择逐细胞的距离数值列。")
+    def clean(key):
+        return obs[key].astype("string").str.strip().replace("",pd.NA).reset_index(drop=True)
+    def match(s, chosen, label):
+        lut = {v.casefold():v for v in reversed(s.dropna().unique())}
+        s = s.str.casefold().map(lut)
+        if chosen is None or (isinstance(chosen,str) and chosen.casefold()=="all"):
+            return s, sorted(lut.values(),key=str.casefold)
+        chosen = [chosen] if isinstance(chosen,str) else list(chosen)
+        missing = [v for v in chosen if str(v).strip().casefold() not in lut]
+        if missing or not chosen:
+            raise ValueError(f"请核对 {label} 的选项 {missing}。可选 {list(lut.values())}")
+        return s, list(dict.fromkeys(lut[str(v).strip().casefold()] for v in chosen))
+
+    ct, types = match(clean(celltype_key).fillna("Unknown"),cell_types,celltype_key)
+    if stratify_key:
+        strata, pages = match(clean(stratify_key),niches,stratify_key)
+    else:
+        strata, pages = "ALL", ["ALL"]
+    distance = pd.to_numeric(obs[distance_col], errors="coerce").to_numpy(dtype=float,na_value=np.nan)
+    d = pd.DataFrame({"celltype":ct, "group":clean(group_key) if group_key else "ALL",
+                      "niche":strata,"distance_um":distance})
+    # 这些 ID 只用于报告有多少取芯和患者，缺失也保留有效距离。
+    if sample_key and sample_key in cols:
+        d["spot"] = clean(sample_key)
+        if tech_key and tech_key in cols:
+            d["spot"] = clean(tech_key).fillna("") + "__" + d.spot
+    if patient_key and patient_key in cols:
+        d["patient"] = clean(patient_key)
+    d = d.loc[d.celltype.isin(types) & d.niche.isin(pages) & d.group.notna()]
+    source_sizes = d.groupby(["niche","celltype","group"],observed=True,sort=False).size()
+    d = d[np.isfinite(d.distance_um)]
+    if d.empty:
+        raise ValueError("所选细胞没有有效距离或分组，请检查距离列、类型及 Niche。")
+    if d.distance_um.min() < 0:
+        raise ValueError("01 的距离应为非负值，请核对所选距离列。")
+    present = sorted(d.group.unique())
+    order = list(dict.fromkeys([g for g in (group_order or []) if g in present]+present))
+    grouped = d.groupby(["niche","celltype","group"],observed=True,sort=False)
+    # 中位数和四分位数在各临床组的原始细胞距离上计算，仅用于标注与导出。
+    summary = grouped.distance_um.agg(n_cells="size",median_um="median",mean_um="mean")
+    summary["q25_um"],summary["q75_um"] = grouped.distance_um.quantile(.25),grouped.distance_um.quantile(.75)
+    for k, field in [("spot","n_spots"),("patient","n_patients")]:
+        if k in d:
+            summary[field] = grouped[k].nunique()
+    summary = source_sizes.rename("n_source").to_frame().join(summary)
+    for col in ("n_cells","n_spots","n_patients"):
+        if col in summary:
+            summary[col] = summary[col].fillna(0).astype(int)
+    summary["distance_col"] = distance_col
+    summary = summary.reset_index()
+
+    folder = Path(out_dir) if out_dir is not None else (file.parent if file else VLN_ROOT) / "cell_violins"
+    folder.mkdir(parents=True,exist_ok=True)
+    tag = sha256(repr((types,pages,group_key,stratify_key,order,log1p,show_points,max_points)).encode()).hexdigest()[:8]
+    slug = re.sub(r"[^\w.-]+","_",f"{distance_col}_{celltype_key}_{stratify_key or 'overall'}")[:110]
+    pdf_path = folder / f"Vln_{slug}_{tag}.pdf"
+    csv = pdf_path.with_suffix(".csv")
+    summary.to_csv(csv,index=False)
+    rng = np.random.default_rng(seed)
+    colors = {k.casefold():v for k,v in color_maping.items()}
+    def color(x):
+        return color_maping.get(x, colors.get(x.casefold(),color_maping["Unknown"]))
+    ink = "#182D41"
+    panels = min(3, max(1, 12 // len(order))) if group_key else 7
+    title = _VLN_TITLES.get(distance_col,distance_col)
+    with mpl.rc_context({"pdf.fonttype":42, "font.size":10, "text.parse_math":False}), PdfPages(pdf_path) as pdf:
+        for niche in pages:
+            seen = set(d.loc[d.niche.eq(niche),"celltype"])
+            visible = [t for t in types if t in seen]
+            for start in range(0,len(visible),panels):
+                page = visible[start:start+panels]
+                count = len(page) if group_key else 1
+                cols_n = len(order) if group_key else len(page)
+                width = max(7.3, count*max(3.65,1.12*cols_n)+.8)
+                fig, axes = plt.subplots(1,count,figsize=(width,5.85),squeeze=False,sharey=True)
+                fig.subplots_adjust(left=.81/width,right=1-.25/width,bottom=.225,top=.765,wspace=.16)
+                fig.text(.81/width,.93,title,fontsize=15,weight="bold",color=ink)
+                context = f"{celltype_key}    /    {group_key or 'All groups'}"
+                if stratify_key:
+                    context += f"    /    {stratify_key}  {niche}"
+                if figure_note:
+                    context += f"    /    {figure_note}"
+                fig.text(.81/width,.873,context,fontsize=10,color="#516779")
+                for i, ax in enumerate(axes.flat):
+                    entries = [(page[i],g,g) for g in order] if group_key else [(t,"ALL",t) for t in page]
+                    ticks = []
+                    if group_key:
+                        ax.set_title(page[i],fontsize=11,weight="bold",color=color(page[i]),pad=9)
+                    for pos,(ct,g,tick) in enumerate(entries):
+                        key = (niche,ct,g)
+                        values = grouped.get_group(key).distance_um.to_numpy() if key in grouped.indices else np.array([])
+                        _vln_draw(ax,pos,values,color(tick),show_points,max_points,rng,log1p)
+                        ticks.append(f"{tick}\nn={len(values):,}")
+                    ax.set_xticks(range(len(entries)),ticks,fontsize=9)
+                    ax.tick_params(axis="x",length=0,pad=8,labelcolor=ink)
+                    ax.set_xlim(-.55,len(entries)-.45)
+                    ax.grid(axis="y",color="#DBE4EC",linewidth=.75)
+                    ax.set_axisbelow(True)
+                    ax.spines[["left","right","top"]].set_visible(False)
+                    ax.spines["bottom"].set_color("#B4C3CF")
+                    ax.tick_params(axis="y",length=0,labelcolor="#516779")
+                left = axes[0,0]
+                left.set_ylabel("Distance (μm)" + ("  ·  log1p scale" if log1p else ""),labelpad=9,color=ink)
+                top = left.get_ylim()[1]
+                left.set_ylim(0,top if top>0 else 1)
+                if log1p:
+                    limit = np.expm1(left.get_ylim()[1])
+                    ticks = [0]+[m*10.**i for i in range(max(1,int(np.log10(max(1,limit)))+1))
+                                 for m in (1,2,5) if m*10.**i<=limit]
+                    if len(ticks)>1:
+                        left.set_yticks(np.log1p(ticks),[f"{t:g}" for t in ticks])
+                    else:
+                        left.yaxis.set_major_formatter(FuncFormatter(lambda x,p:f"{np.expm1(x):.2g}"))
+                else:
+                    left.yaxis.set_major_locator(MaxNLocator(nbins=6))
+                fig.text(.81/width,.052,"Pooled cells    ·    n = cells    ·    White dot = median    ·    Bar = 25th–75th percentile",
+                         size=9,color="#475F73")
+                if show_points and max_points is not None:
+                    fig.text(.81/width,.015,f"Up to {max_points:,} points shown per violin. Density and quartiles use all valid cells.",
+                             size=8.5,color="#516779")
+                pdf.savefig(fig,dpi=250,bbox_inches="tight",pad_inches=.23)
+                if show_plots:
+                    plt.show()
+                plt.close(fig)
+    print("逐细胞分布",pdf_path)
+    return {"pdf":pdf_path,"csv":csv,"summary":summary}
+
+
+# %% 运行一次 01b。根据需要改成名单，例如 ["iCAF", "myoCAF", "CD8+ Tex"]。
+if __name__ == "__main__":
+    VLN_DISTANCE = "distance_to_EPITHELIAL_um"
+    VLN_TYPES = "all"
+    VLN_ANNOTATION = None       # 可写 "cellanno_l2" 或 "celltype"
+    VLN_GROUP = "class"         # 合并所有临床分组并按细胞类型画图时，改为 None
+    VLN_STRATIFY = None         # 按生态位分页改为 "NICHES"
+    VLN_INPUT = globals().get("adata")  # 也可直接填写 01 的 CSV 路径
+    if VLN_INPUT is None:
+        VLN_INPUT = VLN_CSV
+    if hasattr(VLN_INPUT,"obs") and VLN_DISTANCE not in VLN_INPUT.obs:
+        raise KeyError(f"当前 adata 没有 {VLN_DISTANCE}。如有 01 的导出结果，请改用 VLN_INPUT = VLN_CSV。")
+    vln_result = plot_cell_distance_vln(
+        VLN_INPUT, cell_types=VLN_TYPES, distance_col=VLN_DISTANCE,
+        celltype_key=VLN_ANNOTATION, group_key=VLN_GROUP, stratify_key=VLN_STRATIFY,
+        show_points=False, log1p=False, show_plots=True,
+    )
+    print(vln_result["summary"].head(12).to_string(index=False))
+
+
+# %% 按需重画，取消以下示例注释即可，不重新计算距离。
+# selected = plot_cell_distance_vln(VLN_INPUT, cell_types=["iCAF","myoCAF"], celltype_key="cellanno_l2")
+# k3 = plot_cell_distance_vln(VLN_INPUT, cell_types=["CD8+ Tex","Tregs"],
+#      distance_col="distance_to_EPITHELIAL_k3_mean_um", stratify_key="NICHES", niches=["CN_04","CN_06"])
+# pooled = plot_cell_distance_vln(VLN_INPUT, celltype_key="celltype", group_key=None, show_points=True)
 
