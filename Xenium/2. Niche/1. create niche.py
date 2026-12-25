@@ -266,6 +266,56 @@ K_evaluation = pd.DataFrame(K_results, columns=["K", "inertia", "silhouette"]).s
 adata_sp.uns["niche_k_evaluation"] = K_evaluation.copy()
 print(K_evaluation.to_string(index=False))
 
+# %% 2.4c  Elbow 图。接 2.4b，仅读取已经计算的训练集 inertia
+# 没有运行第 01 部分时，尝试从同目录导入公用绘图函数。
+if "save_figure" not in globals():
+    try:
+        from GNEC_01_common import new_figure, save_figure, set_publication_style, style_ax
+    except ModuleNotFoundError as exc:
+        if exc.name != "GNEC_01_common":
+            raise
+
+# 只检查绘图列。K=1 的 silhouette 未定义，仍需保留该点。
+elbow_data = (K_evaluation[["K", "inertia"]].replace([np.inf, -np.inf], np.nan)
+              .dropna().drop_duplicates("K").sort_values("K").copy())
+
+if len(elbow_data) < 3:
+    print("不足 3 个有效 K，跳过 Elbow 图，不影响 2.5。")
+elif "save_figure" not in globals():
+    print("未加载第 01 部分的绘图函数。可运行 01 后单独重跑 2.4c 补图。")
+else:
+    import matplotlib as mpl
+
+    with mpl.rc_context():
+        elbow_font = set_publication_style()
+        elbow_draft = elbow_font not in ("Arial", "Helvetica")
+        elbow_dir = OUT_NICHE / ("figures_draft" if elbow_draft else "figures")
+
+        # 快调：宽高 mm、曲线颜色、线宽和点径。原样保留各 K 的数值，不平滑、不自动选 K。
+        fig_elbow, ax_elbow = new_figure(89, 55)
+        style_ax(ax_elbow)
+        ax_elbow.plot(elbow_data["K"], elbow_data["inertia"], "-o",
+                      color=color_maping.get("Elbow", "#1B5BA4"),
+                      lw=0.9, ms=3.4, mec="white", mew=0.45)
+        ax_elbow.set(xlabel="Number of niches (K)", ylabel="Inertia (WCSS)")
+        ax_elbow.margins(x=0.035, y=0.075)
+        if len(elbow_data) <= 20 and elbow_data["K"].max() - elbow_data["K"].min() < 20:
+            ax_elbow.set_xticks(elbow_data["K"])
+        else:
+            ax_elbow.xaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=10, integer=True))
+        ax_elbow.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=5))
+        if np.ptp(elbow_data["inertia"].to_numpy()) >= 10:
+            ax_elbow.yaxis.set_major_formatter("{x:,.0f}")
+
+        elbow_qc = save_figure(
+            fig_elbow, elbow_dir / "NICHES_K_elbow", elbow_data,
+            method="MiniBatchKMeans 训练集簇内平方和，未做假设检验",
+            notes={"train_n": len(train), "seed": RANDOM_SEED, "n_init": 3,
+                   "missing": "仅剔除 K 或 inertia 非有限的记录，重复 K 保留首条",
+                   "outlier_removal": "none", "auto_select_k": False},
+            allow_draft_font=elbow_draft, close=True,
+        )
+        print("Elbow 图已保存至", elbow_dir)
 
 # %% 2.5  在全部有效中心上生成 NICHES。仅调整 K 时从本段开始重跑
 K_ALL = 8
