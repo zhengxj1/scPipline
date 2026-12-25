@@ -1,0 +1,719 @@
+# %% 9.1  接续第八部分完整对象，核对版本、分带和患者，不使用单细胞或芯充当独立患者
+from pathlib import Path
+from itertools import combinations
+from importlib import metadata
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+import json
+import warnings
+import platform
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+from scipy import stats
+from statsmodels.regression.linear_model import OLS
+from statsmodels.stats.multitest import multipletests
+
+# 重启内核可读回第八部分。真实项目请保留自己的 color_maping 和 OUT。
+# adata_sp = ad.read_h5ad(".../tumor_spatial_nn_regions.h5ad")
+if "adata_sp" not in globals():
+    raise NameError("请载入第八部分完整的 adata_sp")
+adata_sp = globals()["adata_sp"]
+s4, s5, s6, s7, s8 = [adata_sp.uns[k] for k in
+    ["spatial_grid", "spatial_regions", "spatial_distance", "spatial_nn", "spatial_nn_regions"]]
+demo9 = bool(adata_sp.uns.get("demo9", False))
+if (adata_sp.is_view or adata_sp.isbacked or not np.array_equal(s7["cell_ids"], adata_sp.obs_names.to_numpy())
+        or any(s["grid_id"] != s4["grid_id"] for s in (s5, s6, s7, s8))
+        or any(s["region_run_id"] != s5["run_id"] for s in (s6, s7, s8))
+        or any(s["distance_run_id"] != s6["run_id"] for s in (s7, s8))
+        or s8["nn_run_id"] != s7["run_id"]):
+    raise ValueError("上游版本、对象状态或细胞行序不匹配，请读回第八部分完整对象")
+if demo9:
+    warnings.warn("当前仅为人工模拟的患者汇总表，不能作生物学推断")
+groups9 = ["AC", "NEC", "Stemness"]
+caf9 = ["myoCAF", "iCAF"]
+endpoints9 = [*caf9, "paired"]  # paired 为同一患者同一带的 myoCAF − iCAF
+uk9 = ["tech_std", "patient_id"]
+pk9 = [*uk9, "band_id"]
+patients9 = s7["patient_qc"].reset_index(drop=True).copy()
+defs9 = s8["pair_definitions"].reset_index(drop=True).copy()
+bands9 = s6["bands"].loc[s6["bands"].main_band].sort_values("band_id").reset_index(drop=True).copy()
+for tab9 in (patients9, defs9, bands9):
+    for col9 in tab9.select_dtypes(include="category"):
+        tab9[col9] = tab9[col9].astype(object)
+if (patients9.empty or patients9.duplicated(uk9).any()
+        or any(patients9[k].astype("string").fillna("").str.strip().eq("").any() for k in uk9)):
+    raise ValueError("缺少有效患者或患者主键重复。请核对第七部分 patient_qc，不自动降级为 core 分析")
+if (not bands9.band_id.is_unique or not np.isfinite(bands9.mid_um).all()
+        or not np.allclose(bands9.lo_um.iloc[1:], bands9.hi_um.iloc[:-1])
+        or not bands9.hi_um.eq(0).any() or not bands9.lo_um.eq(0).any()):
+    raise ValueError("第六部分的主距离带或零边界异常")
+print("所有已登记的患者。仅 AC、NEC、Stemness 进入下文")
+print(pd.crosstab(patients9.tech_std, patients9.group, dropna=False))
+print(defs9.loc[defs9.focus, ["pair_id", "center_type", "center_key", "center_members",
+                              "target_type", "target_key", "target_members"]].to_string(index=False))
+print(bands9[["band_id", "band", "mid_um"]].to_string(index=False))
+
+
+# %% 9.2  根据真实成员确认两条方向。编号跨运行可能变化，默认不硬编码 D001 等
+PAIR_IDS9 = None    # 自定义 T 亚型集合时，核对上表后可改成 {"myoCAF":"D003", "iCAF":"D008"}
+T_MEMBERS9 = None   # 如第八部分采用多种 T 亚型并集，须在此逐个填入核实的真实标签，如 ["CD4_T", "CD8_T"]
+SEARCH9 = "partition"   # 主分析。可另改 "same_band" 从这里重跑，目标也必须在同带
+MIN_VALID9 = int(s8["min_valid"])                  # 承接 8.7。可改 3 或 5 检查稀疏中心的影响
+MIN_AREA9 = float(s8["min_band_area_mm2"])         # 单位 mm²；零面积始终排除
+if (SEARCH9 not in ("partition", "same_band") or not isinstance(MIN_VALID9, int)
+        or MIN_VALID9 < 1 or not 0 <= MIN_AREA9 < np.inf):
+    raise ValueError("核对检索范围、最少有效中心数和最小面积")
+if PAIR_IDS9 is not None and set(PAIR_IDS9) != set(caf9):
+    raise ValueError("请同时指定 myoCAF 和 iCAF 方向")
+t_names9 = {"t", "tcell", "tcells", "t_cell", "t_cells", "t cell", "t cells"}
+selection9 = []
+for caf in caf9:
+    choices = []
+    for r in defs9.loc[defs9.focus].itertuples():
+        cm = [str(x).strip().casefold() for x in json.loads(r.center_members)]
+        tm = [str(x).strip().casefold() for x in json.loads(r.target_members)]
+        if cm != [caf.casefold()] or not tm:
+            continue
+        if T_MEMBERS9 is None and (len(tm) != 1 or tm[0] not in t_names9):
+            continue
+        if T_MEMBERS9 is not None and sorted(tm) != sorted(str(x).strip().casefold() for x in T_MEMBERS9):
+            continue
+        if PAIR_IDS9 is not None and r.pair_id != PAIR_IDS9[caf]:
+            continue
+        if any(x.replace(" ", "").replace("_", "") in ("tnk", "t/nk", "nk", "nkcell") for x in tm):
+            raise ValueError("请明确区分 T 与 NK，不能选用混合 T/NK 集合")
+        choices.append(r.Index)
+    if len(choices) != 1:
+        raise ValueError(f"{caf} → T 未唯一匹配。先核对 T_MEMBERS9 和 PAIR_IDS9。若仅有 Fibroblast 或合并 CAF，"
+            "请在第八部分 8.2 分别指定 myoCAF 和 iCAF 为重点中心，使用同一 T 集合，运行到 8.8。")
+    selection9.append(choices[0])
+pairs9 = defs9.loc[selection9].copy().reset_index(drop=True)
+pairs9["endpoint"] = caf9
+if any(pairs9[k].nunique() != 1 for k in ["center_key", "target_key", "target_members"]):
+    raise ValueError("两种 CAF 请用同一互斥注释列，且两条方向须有完全相同的 T 目标定义")
+print(pairs9[["pair_id", "endpoint", "center_key", "target_key", "target_members"]].to_string(index=False))
+patients9["included_group"] = patients9.group.isin(groups9)
+cohort9 = patients9.loc[patients9.included_group, [*uk9, "group", "n_cores"]].copy()
+if cohort9.empty:
+    raise ValueError("未发现三组的具名患者，检查 patient_qc 的 group")
+techs9 = sorted(cohort9.tech_std.unique())
+ncol9, ycol9 = ("n_valid", "median_um") if SEARCH9 == "partition" else ("within_n_valid", "within_median_um")
+
+
+# %% 9.3  逐患者逐带核对组织面积与 T 细胞数。即使该带没有 CAF，也保留有面积的密度观测
+pa = s8["patient_area"]
+pp = s8["patient_pairs"]
+m = pa.scope.eq("band") & pa.main_band
+areas = pa.loc[m, [*pk9, "group", "n_pixels", "area_mm2", "mid_um", "band"]].copy()
+m = pp.scope.eq("band") & pp.main_band & pp.pair_id.isin(pairs9.pair_id)
+values = pp.loc[m, [*pk9, "pair_id", "group", "n_cores", "n_center", "n_valid", "within_n_valid",
+    "median_um", "within_median_um", "area_mm2", "n_target", "target_density_mm2", "status", "within_status"]].copy()
+for frame in [areas, values]:
+    for col in frame.select_dtypes(include="category"):
+        frame[col] = frame[col].astype(object)
+grid9 = cohort9.merge(bands9[["band_id", "lo_um", "hi_um", "mid_um", "band"]], how="cross")
+density9 = grid9.merge(areas, on=[*pk9, "group", "mid_um", "band"], how="left", validate="one_to_one", indicator=True)
+if (density9._merge.ne("both").any() or density9.area_mm2.lt(0).any()
+        or not np.allclose(density9.n_pixels * float(s4["pixel_mm2"]), density9.area_mm2, equal_nan=True)):
+    raise ValueError("患者面积表不完整或像素分母不一致")
+density9 = density9.drop(columns="_merge")
+panel9 = density9.merge(pairs9[["pair_id", "endpoint"]], how="cross").merge(
+    values, on=[*pk9, "pair_id", "group", "n_cores"], how="left", suffixes=("", "_pair"),
+    validate="one_to_one", indicator=True)
+if (panel9._merge.ne("both").any() or not np.allclose(panel9.area_mm2, panel9.area_mm2_pair, equal_nan=True)
+        or panel9.groupby(pk9, observed=True).n_target.nunique(dropna=False).gt(1).any()
+        or panel9.n_target.lt(0).any() or panel9.n_center.lt(0).any() or panel9.n_valid.lt(0).any()
+        or panel9.within_n_valid.lt(0).any() or (panel9.n_target.eq(0) & panel9.within_n_valid.gt(0)).any()
+        or panel9.n_valid.gt(panel9.n_center).any()
+        or panel9.within_n_valid.gt(panel9.n_valid).any() or panel9[ycol9].lt(0).any()
+        or panel9.loc[panel9.area_mm2.gt(0), ["n_target", "n_valid", "n_center", "within_n_valid"]].isna().any().any()
+        or not np.array_equal(panel9[ncol9].gt(0), np.isfinite(panel9[ycol9]))):
+    raise ValueError("方向、分组、面积、目标数或匹配状态不一致，请重新检查 8.2–8.8")
+panel9 = panel9.drop(columns=["_merge", "area_mm2_pair"])
+density9 = density9.merge(panel9.loc[panel9.endpoint.eq("myoCAF"), [*pk9, "n_target"]], on=pk9, validate="one_to_one")
+density9["t_density_mm2"] = density9.n_target / density9.area_mm2.where(density9.area_mm2.gt(0))
+density9["area_ok"] = density9.area_mm2.gt(0) & density9.area_mm2.ge(MIN_AREA9)
+density9["log_t"] = np.log2(1 + density9.t_density_mm2.where(density9.area_ok))
+# 先计算与 CAF 是否存在无关的患者平均 log 密度。每个有面积的合格主带等权，每名患者仅贡献一次参考值。
+density9["mean_log_t"] = density9.groupby(uk9, observed=True).log_t.transform("mean")
+density9["n_density_bands"] = density9.groupby(uk9, observed=True).log_t.transform("count")
+ref9 = density9.drop_duplicates(uk9).groupby("tech_std", observed=True).mean_log_t.median()
+density9["ref_log_t"] = density9.tech_std.map(ref9)
+density9["t_between"] = density9.mean_log_t - density9.ref_log_t
+density9["t_within"] = density9.log_t - density9.mean_log_t
+panel9 = panel9.merge(density9[[*pk9, "t_density_mm2", "area_ok", "log_t", "mean_log_t", "ref_log_t",
+                              "t_between", "t_within", "n_density_bands"]], on=pk9, validate="many_to_one")
+if not np.allclose(panel9.target_density_mm2, panel9.t_density_mm2, equal_nan=True):
+    raise ValueError("T 细胞密度与第八部分不符")
+print("每个平台共同参考 T 密度，cells/mm²", (2 ** ref9 - 1).round(2).to_dict())
+print("正面积、零 T 的合格患者带数", int((density9.area_ok & density9.n_target.eq(0)).sum()))
+
+
+# %% 9.4  一位患者、一个主距离带、一个亚型只有一个结局。另算同一患者同一带内的亚型差
+panel9["n_used"] = panel9[ncol9]
+panel9["reason"] = np.select([panel9.area_mm2.isna(), panel9.area_mm2.eq(0), ~panel9.area_ok,
+    panel9.n_center.eq(0), panel9.n_used.eq(0), panel9.n_used.lt(MIN_VALID9)],
+    ["unmeasured", "zero_area", "small_area", "no_center", "no_match", "few_centers"], default="ok")
+panel9["value_um"] = panel9[ycol9].where(panel9.reason.eq("ok"))
+if panel9.loc[panel9.value_um.notna(), ["t_between", "t_within"]].isna().any().any():
+    raise ValueError("可用结局的密度项缺失")
+wide9 = panel9.pivot(index=pk9, columns="endpoint", values="value_um").reset_index()
+paired9 = density9.merge(wide9, on=pk9, validate="one_to_one")
+paired9["value_um"] = paired9.myoCAF - paired9.iCAF
+paired9["endpoint"] = "paired"
+paired9["reason"] = np.where(paired9.value_um.notna(), "ok", "unpaired")
+row_cols9 = [*pk9, "group", "endpoint", "band", "mid_um", "area_mm2", "n_target",
+             "t_density_mm2", "ref_log_t", "t_between", "t_within", "value_um", "reason"]
+rows9 = pd.concat([panel9[row_cols9], paired9[row_cols9]], ignore_index=True)
+rows9 = rows9.sort_values(["tech_std", "endpoint", "group", "patient_id", "band_id"]).reset_index(drop=True)
+# 只配对紧挨 0 的两带，外侧减内侧。患者在任一侧缺失就不做差，不替换成更远的带。
+inner9 = int(bands9.loc[bands9.hi_um.eq(0), "band_id"].item())
+outer9 = int(bands9.loc[bands9.lo_um.eq(0), "band_id"].item())
+ecols = [*uk9, "group", "endpoint", "band", "value_um", "t_density_mm2"]
+edge9 = rows9.loc[rows9.band_id.eq(inner9), ecols].merge(rows9.loc[rows9.band_id.eq(outer9), ecols],
+    on=[*uk9, "group", "endpoint"], suffixes=("_inside", "_outside"), validate="one_to_one")
+edge9["delta_um"] = edge9.value_um_outside - edge9.value_um_inside
+print(pd.crosstab(panel9.endpoint, panel9.reason))
+print("可直接配对的跨界患者数")
+print(edge9.groupby(["tech_std", "endpoint", "group"], observed=True).delta_um.count().unstack(fill_value=0))
+
+
+# %% 9.5  描述统计和三组共同可估计的距离带。以下是本次建议的分析门槛，可在看效应前按方案修改
+MIN_N9 = 10      # 每组每带至少多少名患者。低于门槛仍显示原始观测
+MIN_TOTAL9 = 30  # 每个平台每个模型至少多少个独立患者簇；不是通用的样本量保证
+MIN_LINK9 = 5    # 每组两个相邻入模距离带至少有多少位相同患者
+if any(not isinstance(v, int) or v < 2 for v in [MIN_N9, MIN_TOTAL9, MIN_LINK9]):
+    raise ValueError("检查患者门槛")
+band_ids9 = bands9.band_id.tolist()
+strata9 = ["tech_std", "endpoint", "group", "band_id"]
+idx = pd.MultiIndex.from_product([techs9, endpoints9, groups9, band_ids9], names=strata9)
+g9 = rows9.groupby(strata9, observed=True).value_um
+summary9 = g9.agg(n="count", mean_um="mean", median_um="median").reindex(idx)
+summary9["q25_um"] = g9.quantile(.25)
+summary9["q75_um"] = g9.quantile(.75)
+summary9["n"] = summary9.n.fillna(0).astype(int)
+summary9.loc[summary9.n.lt(2), ["q25_um", "q75_um"]] = np.nan
+summary9["common"] = summary9.groupby(level=["tech_std", "endpoint", "band_id"]).n.transform("min").ge(MIN_N9)
+summary9 = summary9.reset_index().merge(bands9, on="band_id", validate="many_to_one")
+rows9 = rows9.drop(columns=["common", "in_model", "in_adjusted"], errors="ignore").merge(
+    summary9[strata9 + ["common"]], on=strata9, how="left", validate="many_to_one")
+rows9["in_model"] = False
+rows9["in_adjusted"] = False
+print("有效患者数。三组均达标的带才进入模型")
+print(summary9.pivot(index=strata9[:-1], columns="band_id", values="n").to_string())
+
+
+# %% 9.6  按平台和结局拟合。同一患者的重复观测使用患者聚类稳健协方差，未调整和调整使用相同观测
+# 每组每带一个均值项，等价于组别 × 分类带的饱和模型；不假定距离随中点线性变化。
+fits9, qc_list9, bridges9 = {}, [], []
+rows9[["in_model", "in_adjusted"]] = False
+for tech in techs9:
+    for ep in endpoints9:
+        part = rows9.loc[rows9.tech_std.eq(tech) & rows9.endpoint.eq(ep)]
+        dat = part.loc[part.common & part.value_um.notna()].copy()
+        b = sorted(dat.band_id.unique().tolist())
+        n_pat = dat.patient_id.nunique()
+        rep = dat.groupby(["group", "patient_id"], observed=True).size().ge(2)
+        counts = rep.groupby(level=0).sum().reindex(groups9, fill_value=0)
+        link_n = []
+        for g in groups9:
+            one = dat.loc[dat.group.eq(g)]
+            for left, right in zip(b[:-1], b[1:]):
+                ids = set(one.loc[one.band_id.eq(left), "patient_id"]) & set(one.loc[one.band_id.eq(right), "patient_id"])
+                link_n.append(len(ids))
+                bridges9.append([tech, ep, g, left, right, len(ids)])
+        reason = "ok"
+        if len(b) < 2:
+            reason = "fewer_than_two_common_bands"
+        elif n_pat < MIN_TOTAL9 or counts.min() < MIN_N9:
+            reason = "too_few_independent_or_repeated_patients"
+        elif min(link_n) < MIN_LINK9:
+            reason = "too_few_paired_patients_across_bands"
+        # label 只描述进入本次模型的实际范围，不能用只有间质的带推论癌巢内部。
+        span = "none" if not b else ("nest" if max(b) <= inner9 else "stroma" if min(b) >= outer9 else "both_sides")
+        cells = [(g, j) for g in groups9 for j in b]
+        for model in ["raw", "adjusted"]:
+            qc = dict(tech_std=tech, endpoint=ep, model=model, status=reason, n_patients=n_pat,
+                n_rows=len(dat), n_bands=len(b), band_ids=json.dumps(b), span=span,
+                min_repeated=int(counts.min()), min_bridge=min(link_n, default=0),
+                ref_density_mm2=2 ** ref9.loc[tech] - 1, rank=np.nan, n_parameters=np.nan,
+                condition_number=np.nan, max_leverage=np.nan)
+            qc_list9.append(qc)
+            if reason != "ok":
+                continue
+            cell_index = pd.MultiIndex.from_tuples(cells).get_indexer(pd.MultiIndex.from_frame(dat[["group", "band_id"]]))
+            if (cell_index < 0).any():
+                raise ValueError("三组带编码失败")
+            X = np.eye(len(cells))[cell_index]
+            if model == "adjusted":
+                X = np.column_stack([X, dat.t_between, dat.t_within])
+            y = dat.value_um.to_numpy(float)
+            k = X.shape[1]
+            qc.update(rank=int(np.linalg.matrix_rank(X)), n_parameters=k, condition_number=float(np.linalg.cond(X)))
+            if qc["rank"] < k or len(dat) <= k or qc["condition_number"] > 1e8:
+                qc["status"] = "rank_or_condition_failure"
+                continue
+            # CR1 小样本因子。t 检验和 Wald F 的分母自由度按患者簇数减一。
+            codes = pd.factorize(dat.patient_id)[0]
+            fit = OLS(y, X).fit(cov_type="cluster", cov_kwds=dict(groups=codes,
+                                  use_correction=True, df_correction=True), use_t=True)
+            beta, cov = np.asarray(fit.params), np.asarray(fit.cov_params())
+            qc["max_leverage"] = float(np.square(np.linalg.qr(X, mode="reduced")[0]).sum(axis=1).max())
+            if (not np.isfinite(cov).all() or not np.isfinite(beta).all()
+                    or np.any(np.diag(cov) <= 0) or qc["max_leverage"] > 1 - 1e-9
+                    or np.linalg.norm(fit.resid) <= 1e-10 * max(1., np.linalg.norm(y))):
+                qc["status"] = "degenerate_fit"
+                continue
+            if qc["max_leverage"] > .5:
+                warnings.warn(f"{tech} {ep} {model} 有高杠杆患者带。保留原始观测并检查密度与系数稳定性")
+            fits9[tech, ep, model] = (dat, b, cells, beta, cov, n_pat - 1)
+            rows9.loc[dat.index, "in_model" if model == "raw" else "in_adjusted"] = True
+qc9 = pd.DataFrame(qc_list9)
+bridges_table9 = pd.DataFrame(bridges9, columns=["tech_std", "endpoint", "group", "left_band", "right_band", "n_paired"])
+print(qc9[["tech_std", "endpoint", "model", "n_patients", "band_ids", "span", "status"]].to_string(index=False))
+
+
+# %% 9.7  模型均值、逐带差异、三组曲线形状检验及组内变化。所有方向明确为前者减后者
+# 主要检验 interaction。检验每组相对第一个可估带的变化量是否相同，不强加固定斜率。
+pred_list9, test_list9, contrast_list9, coef_list9 = [], [], [], []
+for (tech, ep, model), (dat, b, cells, beta, cov, df) in fits9.items():
+    k = len(beta)
+    design = np.eye(k)
+    vec = {(g, j): design[i] for i, (g, j) in enumerate(cells)}
+    key = [tech, ep, model]
+    critical = stats.t.ppf(.975, df)
+    # 将患者间平均密度固定到平台共同参考值，带内密度偏差取 0。CI 是逐点置信区间。
+    for i, (g, j) in enumerate(cells):
+        sample = dat.loc[dat.group.eq(g) & dat.band_id.eq(j)]
+        outside = model == "adjusted" and any(
+            sample[col].min() > 0 or sample[col].max() < 0 for col in ["t_between", "t_within"])
+        se = np.sqrt(cov[i, i])
+        pred_list9.append([*key, g, j, len(sample), beta[i], se, beta[i] - critical * se,
+                           beta[i] + critical * se, outside])
+    if model == "adjusted":
+        for i, term in [(-2, "t_between"), (-1, "t_within")]:
+            se = np.sqrt(cov[i, i])
+            coef_list9.append([*key, term, beta[i], se, beta[i] - critical * se, beta[i] + critical * se])
+    # 组间形状、跨所有共同带等权的平均水平、各组内变化是不同假设。
+    changes = {g: np.stack([vec[g, j] - vec[g, b[0]] for j in b[1:]]) for g in groups9}
+    means = {g: np.mean([vec[g, j] for j in b], axis=0) for g in groups9}
+    hypotheses = [
+        ("interaction", "all", np.vstack([changes[g] - changes["AC"] for g in groups9[1:]])),
+        ("mean_level", "all", np.stack([means[g] - means["AC"] for g in groups9[1:]])),
+    ]
+    for g in groups9:
+        hypotheses.append(("within_group", g, changes[g]))
+    for a, c in combinations(groups9, 2):
+        hypotheses.append(("pair_shape", a + " vs " + c, changes[a] - changes[c]))
+        for j in b:
+            L = vec[a, j] - vec[c, j]
+            eff = float(L @ beta)
+            var = float(L @ cov @ L)
+            se = np.sqrt(var) if var > 0 else np.nan
+            p = 2 * stats.t.sf(abs(eff / se), df) if np.isfinite(se) else np.nan
+            contrast_list9.append([*key, j, a, c, eff, se, eff - critical * se, eff + critical * se, df, p])
+    for test, comparison, L in hypotheses:
+        v = L @ cov @ L.T
+        effect = L @ beta
+        df1 = len(L)
+        fvalue, p, status = np.nan, np.nan, "singular_contrast"
+        if (df1 < df and np.linalg.matrix_rank(v) == df1 and np.linalg.cond(v) < 1e10
+                and np.linalg.eigvalsh(v).min() > 0):
+            fvalue = float(effect @ np.linalg.solve(v, effect) / df1)
+            p, status = stats.f.sf(fvalue, df1, df), "ok"
+        test_list9.append([*key, test, comparison, df1, df, fvalue, p, status])
+head9 = ["tech_std", "endpoint", "model"]
+est9 = ["estimate_um", "se_um", "ci_low_um", "ci_high_um"]
+pred9 = pd.DataFrame(pred_list9, columns=[*head9, "group", "band_id", "n", *est9, "outside_range"])
+tests9 = pd.DataFrame(test_list9, columns=[*head9, "test", "comparison", "df1", "df2", "F", "p", "status"])
+contrasts9 = pd.DataFrame(contrast_list9, columns=[*head9, "band_id", "group_a", "group_b", *est9, "df", "p"])
+coefs9 = pd.DataFrame(coef_list9, columns=[*head9, "term", *est9])
+for tbl in [pred9, contrasts9]:
+    tbl["band"] = tbl.band_id.map(bands9.set_index("band_id").band)
+    tbl["mid_um"] = tbl.band_id.map(bands9.set_index("band_id").mid_um)
+# 每个模型口径和假设类型单独成族，跨全部平台与三个结局一起校正。逐带两两差全部归为一个探索族。
+for tbl in [tests9, contrasts9]:
+    tbl["family"] = tbl.model.astype(str) + "_" + (tbl.test.astype(str) if "test" in tbl else "band_pair")
+    tbl["q"] = np.nan
+    tbl["family_n"] = 0
+    for fam, part in tbl.loc[tbl.p.notna()].groupby("family", observed=True):
+        tbl.loc[part.index, "q"] = multipletests(part.p.to_numpy(float), method="fdr_bh")[1]
+        tbl.loc[part.index, "family_n"] = len(part)
+print("优先报告 adjusted_interaction。paired 直接检验两亚型的患者内差值曲线。")
+print(tests9.loc[tests9.test.eq("interaction")].to_string(index=False))
+if qc9.status.ne("ok").any():
+    print("部分模型不满足条件。保留描述性资料及原因，跳过不可估计的推断。")
+
+
+# %% 9.8  保存分析表与本次设定。使用独立目录，保留第八部分原文件、坐标与所有结果
+run9 = uuid4().hex
+OUT_CAF9 = Path(globals().get("OUT", ".")) / "08_CAF_T_patient" / f"{SEARCH9}_{run9[:8]}"
+OUT_CAF9.mkdir(parents=True, exist_ok=False)
+tables9 = dict(directions=pairs9, patients=patients9, bands=bands9, t_density=density9, patient_band=panel9,
+    paired_band=paired9, boundary_changes=edge9, model_rows=rows9, descriptive=summary9, support=bridges_table9,
+    model_qc=qc9, predictions=pred9, tests=tests9, contrasts=contrasts9, density_terms=coefs9)
+s9 = dict(run_id=run9, part8_run_id=str(s8["run_id"]), grid_id=str(s4["grid_id"]), simulated=demo9,
+    search=SEARCH9, min_valid=MIN_VALID9, min_area_mm2=MIN_AREA9, min_n=MIN_N9,
+    min_total=MIN_TOTAL9, min_bridge=MIN_LINK9)
+manifest9 = dict(s9, groups=groups9, endpoints=endpoints9, patient_key=uk9, distance_unit="um",
+    direction_ids=pairs9.set_index("endpoint").pair_id.to_dict(), target_members=json.loads(pairs9.target_members.iloc[0]),
+    density="T count / band area in mm2. z=log2(1+density). Patient mean z over measurable main bands.",
+    reference="Platform median of patient mean z. Between = mean z - reference. Within = z - mean z.",
+    adjusted_formula="value_um ~ 0 + cell(group, band) + t_between + t_within. Common density slopes.",
+    paired="myoCAF minus iCAF for the same patient and band",
+    inference="OLS, patient-clustered CR1. Wald F, two-sided t. Independent platforms. Pointwise 95% CI.",
+    primary="adjusted_interaction", multiplicity="BH per model and test type, across platforms and endpoints",
+    versions=dict(python=platform.python_version(), **{pkg: metadata.version(pkg) for pkg in
+        ["numpy", "scipy", "pandas", "statsmodels", "anndata", "h5py", "matplotlib"]}))
+s9["manifest_json"] = json.dumps(manifest9, indent=2, ensure_ascii=False)
+(OUT_CAF9 / "manifest.json").write_text(s9["manifest_json"], encoding="utf-8")
+for name, tab in tables9.items():
+    tab.to_csv(OUT_CAF9 / f"{name}.csv", index=False, na_rep="NA")
+    frame = tab.copy()
+    frame.index = np.arange(len(frame)).astype(str)
+    for col in frame.select_dtypes(include=["object", "string"]):
+        frame[col] = pd.Categorical(frame[col])
+    s9[name] = frame
+adata_sp.uns["spatial_caf_t"] = s9
+CAF_T_FILE = OUT_CAF9 / "tumor_spatial_caf_t_patient.h5ad"
+with TemporaryDirectory(dir=OUT_CAF9) as tmp:
+    staging = Path(tmp) / CAF_T_FILE.name
+    if hasattr(getattr(ad, "settings", None), "allow_write_nullable_strings"):
+        with ad.settings.override(allow_write_nullable_strings=True):
+            adata_sp.write_h5ad(staging, compression="gzip")
+    else:
+        adata_sp.write_h5ad(staging, compression="gzip")
+    staging.replace(CAF_T_FILE)
+print("第九部分已保存", CAF_T_FILE)
+
+
+# %% 9.9  仅重画时，从第九部分 H5AD 和项目 color_maping 开始。无需重新拟合
+from pathlib import Path
+import json
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from matplotlib.backends.backend_agg import RendererAgg
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
+
+s9 = adata_sp.uns["spatial_caf_t"]
+if s9["part8_run_id"] != adata_sp.uns["spatial_nn_regions"]["run_id"]:
+    raise ValueError("上游第八部分结果已变化")
+if "color_maping" not in globals():
+    raise NameError("请先载入项目 color_maping")
+color_maping = globals()["color_maping"]
+groups9 = ["AC", "NEC", "Stemness"]
+palette9 = {str(k).strip().casefold(): v for k, v in color_maping.items()}
+if len(palette9) != len(color_maping) or any(g.casefold() not in palette9 for g in groups9):
+    raise ValueError("请在 color_maping 中核对 AC、NEC、Stemness 及可能的重复键")
+col9 = {g: palette9[g.casefold()] for g in groups9}
+symbols9 = dict(zip(groups9, ["o", "s", "^"]))
+demo9 = bool(s9["simulated"])
+label9 = "Simulated" if demo9 else ""
+techs9 = sorted(s9["model_rows"].tech_std.unique())
+techname9 = {t: label9 or {"cosmx": "CosMx", "xenium": "Xenium"}.get(t.lower(), t) for t in techs9}
+SHOW_PLOTS = globals().get("SHOW_PLOTS", True)
+FONT_FILES = globals().get("FONT_FILES", ())  # 本机可先设 FONT_FILES = [".../Arial.ttf", ".../Arial Bold.ttf"]
+for file in FONT_FILES:
+    font_manager.fontManager.addfont(str(Path(file).expanduser()))
+fonts = {f.name for f in font_manager.fontManager.ttflist}
+face = next(f for f in ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"] if f in fonts)
+draft = face not in ("Arial", "Helvetica")
+if draft:
+    warnings.warn(f"当前使用 {face} 校样。注册 Arial 或 Helvetica 后从 9.9 重画正式图")
+mpl.rcParams.update({"font.family": face, "font.size": 6.5, "axes.labelsize": 7.5,
+    "axes.grid": False, "axes.linewidth": .5, "axes.spines.top": False, "axes.spines.right": False,
+    "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "xtick.direction": "out", "ytick.direction": "out",
+    "xtick.major.size": 2.5, "ytick.major.size": 2.5, "xtick.major.width": .5, "ytick.major.width": .5,
+    "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white",
+    "savefig.transparent": False, "savefig.bbox": None, "legend.frameon": False, "legend.fontsize": 6.25,
+    "pdf.fonttype": 42, "ps.fonttype": 42, "pdf.use14corefonts": False})
+PLOT_DIR9 = Path(globals().get("OUT_CAF9", "09_redraw"))   # 可改成独立的出图目录
+FIG9 = PLOT_DIR9 / ("figures_draft" if draft else "figures")
+FIG9.mkdir(parents=True, exist_ok=True)
+bands9 = s9["bands"].sort_values("band_id")
+xx9 = bands9.mid_um.to_numpy(float)
+lo9, hi9 = float(bands9.lo_um.min()), float(bands9.hi_um.max())
+titles9 = {"myoCAF": "myoCAF → T", "iCAF": "iCAF → T",
+           "paired": "myoCAF − iCAF", "density": "T cell density"}
+scope9 = "same band" if s9["search"] == "same_band" else "full field"
+print("配对范围", scope9, "平台", techs9, "输出", FIG9)
+
+
+# %% 9.9a  仅封装本节共用的导出和质检
+def save_caf_figure9(fig, stem, source, qc, combined):
+    out = FIG9 / stem
+    source = source.copy()
+    source["simulated"] = demo9
+    source["search"] = str(s9["search"])
+    renderer = RendererAgg(int(fig.bbox.width), int(fig.bbox.height), fig.dpi)
+    fig.draw(renderer)
+    texts, risks, legends = list(fig.texts), [], list(fig.legends)
+    for ax in fig.axes:
+        texts.extend([ax.title, *ax.texts])
+        if ax.get_legend() is not None:
+            legends.append(ax.get_legend())
+        if not ax.axison:
+            continue
+        texts.extend([ax.xaxis.label, ax.yaxis.label])
+        for axis in [ax.xaxis, ax.yaxis]:
+            low, high = sorted(axis.get_view_interval())
+            ticks = [t.label1 for t in axis.get_major_ticks() if low - 1e-9 <= t.get_loc() <= high + 1e-9
+                     and t.label1.get_visible() and t.label1.get_text()]
+            texts.extend(ticks)
+            boxes = [t.get_window_extent(renderer) for t in ticks]
+            if any(a.overlaps(b) for a, b in zip(boxes, boxes[1:])):
+                risks.append("相邻刻度重叠")
+    for legend in legends:
+        texts.extend(legend.get_texts())
+    boxes = [t.get_window_extent(renderer) for t in legends]
+    if any(a.overlaps(b) for i, a in enumerate(boxes) for b in boxes[i + 1:]):
+        risks.append("图例之间重叠")
+    texts = [t for t in texts if t.get_visible() and t.get_text()]
+    # 同一行图题与有效样本量的重叠风险，尤其留意长分组名称。
+    labels = [t.get_window_extent(renderer) for t in fig.texts if t.get_visible() and t.get_text()]
+    if any(a.overlaps(b) for i, a in enumerate(labels) for b in labels[i + 1:]):
+        risks.append("图题、组名或样本数重叠，请缩短显示名或调整位置")
+    pts = [t.get_fontsize() for t in texts]
+    for t in [*texts, *legends]:
+        box = t.get_window_extent(renderer)
+        if min(box.xmin, box.ymin) < -1 or box.xmax > fig.bbox.xmax + 1 or box.ymax > fig.bbox.ymax + 1:
+            risks.append("检查文字或图例出界")
+    grid = adata_sp.uns["spatial_grid"]
+    report = dict(qc, grid_id=str(grid["grid_id"]), run_id=str(s9["run_id"]),
+        source_rows=len(source), grid_um=float(grid["grid_um"]),
+        size_mm=(fig.get_size_inches() * 25.4).round(3).tolist(), font=face, font_pt=[min(pts), max(pts)],
+        draft_font=draft, png_dpi=600, outliers_removed=0, layout_warnings=sorted(set(risks)),
+        rotations_deg=sorted({float(t.get_rotation()) for t in texts if t.get_rotation()}),
+        simulated=demo9, search=str(s9["search"]), analysis="Patient summaries. CR1 and BH only for model panels.")
+    if risks:
+        warnings.warn(stem + " / " + str(report["layout_warnings"]))
+    for suffix in [".pdf", ".png"]:
+        fig.savefig(out.with_suffix(suffix), dpi=600, bbox_inches=None)
+    source.to_csv(out.with_suffix(".csv"), index=False, na_rep="NA")
+    out.with_suffix(".qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(stem, report["size_mm"], "mm", report["font_pt"], "pt", report["layout_warnings"])
+    if combined and SHOW_PLOTS:
+        plt.show()
+    plt.close(fig)
+
+
+# %% 9.10  整理曲线源数据，区分患者分布与模型均值。这里可单独选择图 A 至 E
+# A 两种 CAF 的真实患者点及中位数，B 未调整均值，C 密度调整均值，D 配对亚型差，E T 密度
+PAGES9 = ["A", "B", "C", "D", "E"]
+names9 = {"A": "observed", "B": "unadjusted", "C": "adjusted", "D": "paired", "E": "density"}
+spec9 = {"A": [("myoCAF", "observed"), ("iCAF", "observed")],
+         "B": [("myoCAF", "raw"), ("iCAF", "raw")],
+         "C": [("myoCAF", "adjusted"), ("iCAF", "adjusted")],
+         "D": [("paired", "raw"), ("paired", "adjusted")],
+         "E": [("density", "observed")]}
+obs9 = s9["model_rows"][["tech_std", "patient_id", "group", "endpoint", "band_id", "value_um", "reason"]].copy()
+dt = s9["t_density"]
+dt = dt[["tech_std", "patient_id", "group", "band_id", "area_ok", "n_target", "area_mm2", "t_density_mm2"]].copy()
+dt["value_um"] = dt.t_density_mm2.where(dt.area_ok)
+dt["reason"] = np.where(dt.area_ok, "ok", "ineligible_area")
+dt["endpoint"] = "density"
+obs9 = pd.concat([obs9, dt.drop(columns="area_ok")], ignore_index=True)
+obs9 = obs9.merge(bands9[["band_id", "mid_um", "band"]], on="band_id", validate="many_to_one")
+g = obs9.groupby(["tech_std", "endpoint", "group", "band_id"], observed=True).value_um
+obs9["estimate_um"] = g.transform("median")
+obs9["n"] = g.transform("count")
+obs9["lower"] = g.transform("quantile", q=.25).where(obs9.n.ge(2))
+obs9["upper"] = g.transform("quantile", q=.75).where(obs9.n.ge(2))
+obs9["model"] = "observed"
+obs9["outside_range"] = False
+model9 = s9["predictions"].rename(columns={"ci_low_um": "lower", "ci_high_um": "upper"}).copy()
+test9 = s9["tests"]
+shape9 = test9.loc[test9.test.eq("interaction"), ["tech_std", "endpoint", "model", "p", "q"]].copy()
+if not model9.empty:
+    model9 = model9.merge(shape9, on=["tech_std", "endpoint", "model"], how="left", validate="many_to_one")
+    model9 = model9.merge(s9["model_qc"][["tech_std", "endpoint", "model", "ref_density_mm2"]],
+                          on=["tech_std", "endpoint", "model"], validate="many_to_one")
+    model9.loc[model9.model.eq("raw"), "ref_density_mm2"] = np.nan
+
+
+# %% 9.11  单图和拼版同步导出。B 和 C 使用相同的纵轴范围，三组颜色与项目一致
+for tech in techs9:
+    for page in PAGES9:
+        panels = []
+        for ep, method in spec9[page]:
+            frame = obs9 if method == "observed" else model9
+            v = frame.loc[frame.tech_std.eq(tech) & frame.endpoint.eq(ep) & frame.model.eq(method)].copy()
+            if not v.empty and v.estimate_um.notna().any():
+                panels.append((ep, method, v))
+        if not panels:
+            print(tech, page, "无可显示的观测或模型，请看 model_qc")
+            continue
+        # 两种 CAF 共用量程，全部有限值均保留；亚型差以 0 为中心。
+        if page in ["A", "E"]:
+            bound = np.concatenate([v.value_um.dropna().to_numpy(float) for _, _, v in panels])
+        else:
+            scale = model9.loc[model9.tech_std.eq(tech) & model9.endpoint.eq("paired").eq(page == "D")]
+            bound = scale[["lower", "upper"]].to_numpy(float).ravel()
+        top = max(1., float(np.max(np.abs(bound))) * 1.08)
+        low = -top if page == "D" else min(0., float(np.min(bound)) * 1.08)
+        if page in ["B", "C"]:
+            # 未调整、调整两图同一可见范围，覆盖所有 CI。适度放大均值变化，不截断任何有效区间。
+            pad = max(1., np.ptp(bound) * .12)
+            low = max(0., np.min(bound) - pad) if np.min(bound) >= 0 else np.min(bound) - pad
+            top = np.max(bound) + pad
+        layouts = [[one] for one in panels]
+        if len(panels) > 1:
+            layouts.append(panels)
+        for layout in layouts:
+            both = len(layout) > 1
+            pw, height = (90 if both else 88), 78   # mm；长标签可增加 height 或左边距
+            width = pw * len(layout)
+            fig = plt.figure(figsize=(width / 25.4, height / 25.4), layout="none")
+            sources, counts = [], []
+            for i, (ep, method, v) in enumerate(layout):
+                start = i * pw
+                left, bottom, aw, ah = start + 15, 25, pw - 18, 40
+                ax = fig.add_axes([left / width, bottom / height, aw / width, ah / height])
+                ax.set(xlim=(lo9, hi9), ylim=(low, top))
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=2))
+                ax.tick_params(pad=1.6)
+                ticks = np.unique(np.r_[xx9, 0.])
+                exact = len(ticks) <= 10 and np.diff(ticks).min() * aw / (hi9 - lo9) >= 3.35
+                if exact:
+                    ax.set_xticks(ticks)
+                else:
+                    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                ax.axvline(0, lw=.35, color="#686868", ls=(0, (3, 2)))
+                if page == "D":
+                    ax.axhline(0, lw=.35, color="#686868")
+                ax.set_xlabel("Signed distance to nest boundary (µm)", labelpad=2)
+                ylabel = {"D": "Paired distance difference (µm)", "E": "T cells per mm²"}.get(page, "Nearest T cell distance (µm)")
+                ax.set_ylabel(ylabel, labelpad=2)
+                caption = {"observed": "Median and IQR", "raw": "Unadjusted mean", "adjusted": "Density-adjusted mean"}[method]
+                tag = caption if page == "E" else caption + "  ·  " + scope9
+                if both:
+                    fig.text((start + 1) / width, 1 - 1.2 / height, "AB"[i], va="top", weight="bold", fontsize=8.5)
+                fig.text(left / width, 1 - 1.2 / height, titles9[ep], va="top", weight="bold", fontsize=7.5)
+                fig.text((left + aw) / width, 1 - 1.4 / height, techname9[tech] + "   ·   " + tag,
+                         ha="right", va="top", fontsize=6.15)
+                if method == "observed":
+                    note = "Each dot represents one patient in one band"
+                else:
+                    p0, q0 = v.iloc[0][["p", "q"]]
+                    note = f"Group × band   P = {p0:.3g}   q = {q0:.3g}" if pd.notna(q0) else "Interaction not estimable"
+                    if v.outside_range.any():
+                        note += "    ° extrapolated"
+                fig.text(left / width, 1 - 6.1 / height, note, fontsize=6.3, va="top", color="#434343")
+                if method != "observed":
+                    fig.text((left + aw) / width, 1 - 6.1 / height, "95% CI", fontsize=6.3, va="top", ha="right")
+                v = v.copy()
+                v["panel"] = "AB"[i]
+                v["display_x_um"] = v.mid_um.astype(float)
+                for j, group in enumerate(groups9):
+                    col, sym = col9[group], symbols9[group]
+                    s = v.loc[v.group.eq(group)]
+                    arr = s.drop_duplicates("band_id").set_index("band_id").reindex(bands9.band_id)
+                    mu, ll, hh = (arr[k].to_numpy(float) for k in ["estimate_um", "lower", "upper"])
+                    n = arr.n.to_numpy(float)
+                    if method == "observed":
+                        # 只给患者散点加确定性水平偏移；统计量与曲线始终位于真实带中点。
+                        shift = (j - 1) * min(1.9, np.min(bands9.hi_um - bands9.lo_um) * .12)
+                        v.loc[s.index, "display_x_um"] = s.mid_um + shift
+                        ax.scatter(s.mid_um + shift, s.value_um, s=3.2, c=col, marker=sym,
+                                   alpha=.32, lw=0, rasterized=len(v) > 5000, zorder=1)
+                    ax.fill_between(xx9, ll, hh, color=col, alpha=.12, lw=0)
+                    ax.plot(xx9, mu, c=col, marker=sym, lw=.85, ms=3.4, mec="#333333", mew=.23, zorder=3, clip_on=False)
+                    flag = arr.outside_range.eq(True).to_numpy()
+                    if flag.any():
+                        ax.plot(xx9[flag], mu[flag], ls="none", marker=sym, ms=3.6, mfc="white", mec=col, mew=.8, zorder=4)
+                    yy = (bottom - 13 - j * 3.8) / height
+                    fig.add_artist(Line2D([(start + 1.4) / width, (start + 5.6) / width], [yy, yy], c=col,
+                                          lw=.85, transform=fig.transFigure))
+                    fig.add_artist(Line2D([(start + 3.5) / width], [yy], marker=sym, c=col, mec="#333333",
+                                          ms=3.1, mew=.22, transform=fig.transFigure))
+                    nlabel = group + ", n" if exact else group + "   (n by band in Source Data)"
+                    fig.text((start + 6.6) / width, yy, nlabel, fontsize=6.2, va="center")
+                    if exact:
+                        for x, nt in zip(xx9, n):
+                            label = str(int(nt)) if np.isfinite(nt) else "–"
+                            fig.text((left + aw * (x - lo9) / (hi9 - lo9)) / width, yy, label, fontsize=6.2, ha="center", va="center")
+                    counts.append(dict(endpoint=ep, model=method, group=group,
+                        n=[int(a) if np.isfinite(a) else None for a in n]))
+                if ep == "density":
+                    v = v.rename(columns={"estimate_um": "median_cells_mm2", "value_um": "observed_cells_mm2"})
+                elif method == "observed":
+                    v = v.drop(columns=["n_target", "area_mm2", "t_density_mm2"])
+                sources.append(v)
+            suffix = "both" if both else (method if ep == "paired" else ep)
+            stem = f"Fig9{page}_{tech}_{names9[page]}" + ("" if ep == "density" else "_" + suffix)
+            details = dict(platform=tech, n_by_band=counts, x_um=xx9.tolist(), y_limits=[low, top],
+                interval="IQR" if method == "observed" else "pointwise 95% CI", n_clipped=0)
+            save_caf_figure9(fig, stem, pd.concat(sources, ignore_index=True), details, both or len(panels) == 1)
+
+
+# %% 9.12  患者内跨界差值。原始外侧最近带中位数减内侧最近带中位数，每个点是一位可配对患者
+# 此图只作配对数据展示。全曲线交互的 P 值不可用于标注该局部差值。
+edge9 = s9["boundary_changes"].copy()
+for tech in techs9:
+    local = edge9.loc[edge9.tech_std.eq(tech) & edge9.endpoint.isin(["myoCAF", "iCAF"])].copy()
+    endpoints = [e for e in ["myoCAF", "iCAF"] if local.loc[local.endpoint.eq(e), "delta_um"].notna().any()]
+    if not endpoints:
+        print(tech, "无跨界配对，跳过图 F")
+        continue
+    limit = max(1., local.delta_um.abs().max() * 1.09)
+    layouts = [[ep] for ep in endpoints]
+    if len(endpoints) == 2:
+        layouts.append(endpoints)
+    for layout in layouts:
+        both = len(layout) == 2
+        pw, height = (90 if both else 88), 63
+        width = pw * len(layout)
+        fig = plt.figure(figsize=(width / 25.4, height / 25.4), layout="none")
+        sources, counts = [], []
+        for i, ep in enumerate(layout):
+            left = i * pw + 15
+            ax = fig.add_axes([left / width, 11 / height, (pw - 18) / width, 39 / height])
+            ax.set(xlim=(.5, 3.5), ylim=(-limit, limit))
+            ax.axhline(0, ls=(0, (3, 2)), lw=.35, c="#686868")
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=5, symmetric=True))
+            ax.set_ylabel("Outside − inside distance (µm)", labelpad=2)
+            if both:
+                fig.text((i * pw + 1) / width, 1 - 1.2 / height, "AB"[i], fontsize=8.5, weight="bold", va="top")
+            fig.text(left / width, 1 - 1.2 / height, titles9[ep], fontsize=7.5, weight="bold", va="top")
+            fig.text((i * pw + pw - 3) / width, 1 - 1.5 / height, techname9[tech] + "   ·   Paired patients",
+                     fontsize=6.3, va="top", ha="right")
+            v = local.loc[local.endpoint.eq(ep)].sort_values(["group", "patient_id"]).copy()
+            v["panel"], v["dot_x"] = "AB"[i], np.nan
+            note = f"{v.band_outside.iloc[0]} − {v.band_inside.iloc[0]} µm   ·   {scope9}"
+            fig.text(left / width, 1 - 6 / height, note.replace("-", "−"), va="top", fontsize=6.4, color="#444444")
+            labels = []
+            for j, g in enumerate(groups9, 1):
+                vals = v.loc[v.group.eq(g), "delta_um"].dropna()
+                n = len(vals)
+                labels.append(f"{g}\nn = {n}")
+                counts.append(dict(endpoint=ep, group=g, n=n))
+                if not n:
+                    continue
+                c = col9[g]
+                # 每次生成同一组抖动，固定组中心。小样本时只画点和中位线。
+                x = j + (np.random.default_rng(900 + j).uniform(-.17, .17, n) if n > 1 else np.zeros(1))
+                v.loc[vals.index, "dot_x"] = x
+                if n >= 5:
+                    line = dict(color="#383838", linewidth=.5)
+                    ax.boxplot(vals, positions=[j], widths=.48, whis=1.5, patch_artist=True,
+                        showfliers=False, manage_ticks=False, boxprops=dict(facecolor=mpl.colors.to_rgba(c, .1),
+                            edgecolor="#383838", linewidth=.5), whiskerprops=line, capprops=line,
+                        medianprops=dict(color="black", linewidth=.8))
+                else:
+                    ax.plot([j - .19, j + .19], [vals.median()] * 2, c="black", lw=.65)
+                ax.scatter(x, vals, s=7, c=c, marker=symbols9[g], alpha=.78, edgecolor="#303030",
+                           linewidth=.22, rasterized=len(v) > 5000, zorder=3)
+            ax.set_xticks([1, 2, 3], labels)
+            sources.append(v)
+        stem = f"Fig9F_{tech}_boundary_" + ("both" if both else layout[0])
+        details = dict(platform=tech, n_paired=counts, y_limits=[-limit, limit],
+                       interval="Median, IQR and 1.5 IQR whiskers for n >= 5. All available pairs shown.")
+        save_caf_figure9(fig, stem, pd.concat(sources, ignore_index=True), details, both or len(endpoints) == 1)
