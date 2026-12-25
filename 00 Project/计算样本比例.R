@@ -36,11 +36,3 @@ ggplot(sample_counts, aes(x = "", y = num_samples, fill = label)) +
 
 ggsave('piechartt.pdf')
 
-
-
-
-
-
-
-
-
