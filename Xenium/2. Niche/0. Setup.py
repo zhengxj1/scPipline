@@ -43,7 +43,7 @@ color_maping = {
     "Fibroblast": "#ff7f0e",
     "Fibro": "#ff7f0e",
     "Endothelial": "#9467bd",
-    "T_cell": "#2ca02c",
+    "T_cell": "#2ca02c","T/NK": "#2ca02c",
     "Myeloid": "#d62728",
     "B_cell": "#8c564b",
     "NK_cell": "#e377c2",
