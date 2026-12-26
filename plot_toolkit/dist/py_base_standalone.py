@@ -145,18 +145,14 @@ def load_palette(source: str | Path, *, replace: bool = False) -> dict[str, str]
     if not isinstance(data, dict):
         raise ValueError("配色 JSON 必须是键值对象")
     cleaned = {k: _as_hex(v) for k, v in data.items()}
-    if replace:
-        color_maping.clear()
-        _auto_color_labels.clear()
-    # 允许课题覆写已存在键（大小写等价时替换原键颜色）
-    existing = {_label_key(k): k for k in color_maping}
-    for k, v in cleaned.items():
-        lk = _label_key(k)
-        if lk in existing and existing[lk] != k:
-            del color_maping[existing[lk]]
-        color_maping[k] = v
-        _auto_color_labels.discard(k)
-    _check_colors(color_maping)
+    # 先完整校验，再原位更新，防止错误覆盖文件破坏主色表或外部引用。
+    incoming = _check_colors(cleaned)
+    kept = {} if replace else {k: v for k, v in color_maping.items() if _label_key(k) not in incoming}
+    merged = {**kept, **cleaned}
+    _check_colors(merged)
+    _auto_color_labels.intersection_update(kept)
+    color_maping.clear()
+    color_maping.update(merged)
     return color_maping
 
 
