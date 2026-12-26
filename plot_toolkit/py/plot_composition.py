@@ -21,8 +21,14 @@ import pandas as pd
 from matplotlib.patches import Rectangle
 from scipy.stats import kruskal
 
-import project_style as ps
-from plot_primitives import add_pairwise_p, layout_beeswarm, nice_ticks, pairwise_mwu
+if __package__:
+    from . import project_style as ps
+    from .plot_primitives import add_pairwise_p, nice_ticks, pairwise_mwu
+    from .base import plot_bar, plot_boxplot, plot_violin
+else:
+    import project_style as ps
+    from plot_primitives import add_pairwise_p, nice_ticks, pairwise_mwu
+    from base import plot_bar, plot_boxplot, plot_violin
 
 
 # ================================================================
@@ -329,7 +335,9 @@ def load_composition(output_dir: str | Path) -> dict:
     settings = json.loads((folder / "settings.json").read_text(encoding="utf-8"))
     result = {"settings": settings}
     for name in ("qc", "values", "summary", "pairwise", "omnibus", "joint"):
-        df = pd.read_csv(folder / f"{name}.csv")
+        # 保留 001、01 等 ID 及名为 NA 的分组，空白数值仍按缺测读取。
+        key_types = {k: str for k in ("sample", "group", "group1", "group2", "feature", "niche")}
+        df = pd.read_csv(folder / f"{name}.csv", dtype=key_types, keep_default_na=False, na_values=[""])
         # 兼容旧版以 niche 命名的落盘表
         if "niche" in df.columns and "feature" not in df.columns:
             df = df.rename(columns={"niche": "feature"})
@@ -356,10 +364,14 @@ def plot_composition(
     alpha: float = 0.05,
     titles: dict[str, str] | None = None,
     singles: bool = True,
+    kind: str = "boxplot",
     show: bool | None = None,
     allow_draft_font: bool | None = None,
 ) -> dict:
     """读取 compare_composition / load_composition 结果，导出拼版图与独立子图。"""
+    if kind not in ("boxplot", "violin"):
+        raise ValueError("kind 必须为 boxplot 或 violin")
+    draw_distribution = plot_boxplot if kind == "boxplot" else plot_violin
     settings, values = result["settings"], result["values"]
     groups = settings["group_order"]
     feats = settings.get("features", settings.get("niches"))
@@ -421,7 +433,19 @@ def plot_composition(
                 else result["pairwise"].loc[result["pairwise"].feature == c]
             )
             ticks = nice_ticks(100 if c is None else sub.abundance_pct.max(), max_cap=100.0)
-            ax.set(xlim=(-0.56, ng - 0.44), ylim=(0, ticks[-1]), xticks=[], yticks=ticks)
+            # 仅在此处定义组成的统计口径。堆叠柱按独立样本等权取均值。
+            if c is None:
+                means = sub.groupby(["group", "feature"], observed=True, as_index=False).abundance_pct.mean()
+                plot_bar(ax, means, "group", "abundance_pct", group="feature", stack=True,
+                         order=groups, group_order=feats, legend=False)
+            else:
+                drawn = draw_distribution(
+                    ax, sub, "group", "abundance_pct", sample_key="sample", order=groups,
+                    point_pt=point_pt, box_alpha=box_alpha, show_n=False, ylim=(0, ticks[-1]),
+                )
+                if drawn.attrs["dense_scatter"]:
+                    dense.append(c)
+            ax.set(ylim=(0, ticks[-1]), xticks=[], yticks=ticks)
             ax.set_yticklabels([f"{v:g}" for v in ticks], fontsize=ps.TICK_PT - 0.25)
             ax.spines["bottom"].set_zorder(1.6)
             ax.set_ylabel("Mean abundance (%)" if c is None else "Abundance (%)", fontsize=ps.LABEL_PT - 0.3)
@@ -433,37 +457,12 @@ def plot_composition(
             )
             printed.append(pairs.assign(feature=c or "Composition"))
 
-            blocks = [sub.loc[sub.group == g].sort_values("sample") for g in groups]
-            if c is not None:
-                ys = [b.abundance_pct.to_numpy() for b in blocks]
-                coords = [y * axis_h / ticks[-1] for y in ys]
-                diameter = min(layout_beeswarm(v, spacing * 0.935, point_pt)[1] for v in coords)
-                if diameter < 1.18:
-                    dense.append(c)
-
-            for i, (g, block) in enumerate(zip(groups, blocks)):
+            # 固定物理间距的组名、样本数和共用图例仍由拼版层负责。
+            for i, g in enumerate(groups):
                 x = x0 + left + spacing * (i + 0.56)
+                n = sub.loc[sub.group == g, "sample"].nunique()
                 text_pt(x, y0 + top + axis_h + 7.6, labels[i], ps.TICK_PT - 0.35)
-                text_pt(x, y0 + top + axis_h + 16.2, r"$n$ = " + str(block["sample"].nunique()), ps.NOTE_PT + 0.1, color="#404040")
-                if c is None:
-                    bottom = 0.0
-                    for k, v in block.groupby("feature").abundance_pct.mean().loc[feats].items():
-                        ax.bar(i, v, width=0.665, bottom=bottom, color=colors[k], lw=0)
-                        bottom += v
-                    continue
-                shade = (1 - box_alpha) + box_alpha * np.array(mpl.colors.to_rgb(colors[g]))
-                props = dict(lw=ps.AXIS_LW, color=ink)
-                ax.boxplot(
-                    [ys[i]], positions=[i], widths=0.54, whis=1.5, patch_artist=True,
-                    manage_ticks=False, showfliers=False, capprops=props, whiskerprops=props,
-                    boxprops=dict(edgecolor=ink, facecolor=shade, lw=ps.AXIS_LW),
-                    medianprops=dict(color=ink, lw=0.8, zorder=3.9),
-                )
-                dx, _ = layout_beeswarm(coords[i], spacing * 0.935, diameter)
-                ax.scatter(
-                    i + dx / spacing, ys[i], s=diameter**2, lw=0.18,
-                    facecolor=colors[g], edgecolor="white", clip_on=False, zorder=4,
-                )
+                text_pt(x, y0 + top + axis_h + 16.2, r"$n$ = " + str(n), ps.NOTE_PT + 0.1, color="#404040")
 
         if lines:
             for j, k in enumerate(feats):
@@ -486,6 +485,7 @@ def plot_composition(
             colors=colors,
             p_labels=stats.astype(object).where(stats.notna(), None).to_dict("records"),
             dense_scatter=dense,
+            distribution_kind=kind,
             alpha_bold=alpha,
         )
         method = "CLR Euclidean PERMANOVA" if 0 in indices else ""
