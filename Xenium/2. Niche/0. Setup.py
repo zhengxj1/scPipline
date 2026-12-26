@@ -64,6 +64,7 @@ color_maping = {
     # ---- 当前 level1–level6 实际出现的精细注释 ----
     "Ambiguous": "#969696",
     "Unknown": "#D9D9D9",
+    "Unassigned": "#D9D9D9",
     "B_cell_Mature": "#845447",
     "B_cell_Naïve": "#C49C94",
     "EC_Capillary": "#AC9CD2",
