@@ -59,7 +59,6 @@ EMBEDDED_COLOR_MAPPING = {
   "EC_Lymphatic": "#C7B5E3",
   "EC_Cycling": "#9A41B2",
   "CD4+ Tfh/Tph": "#91BF43",
-  "CN_15": "#D3D6E8",
   "Up": "#B2182B",
   "Down": "#2166AC",
   "NS": "#BDBDBD",
@@ -297,7 +296,8 @@ EMBEDDED_COLOR_MAPPING = {
   "CN_11": "#269C39",
   "CN_12": "#8DC151",
   "CN_13": "#DA000E",
-  "CN_14": "#D0498A"
+  "CN_14": "#D0498A",
+  "CN_15": "#D3D6E8"
 }
 
 ############################################################################
