@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""将 plot_toolkit 源码自动拼装为可直接复制粘贴运行的零依赖单文件，输出到 dist/。"""
+"""将 plot_toolkit 源码与配置自动拼装为可直接复制粘贴运行的零依赖单文件，输出到 dist/。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_JSON = ROOT / "config" / "color_maping.json"
+GENE_SETS_JSON = ROOT / "config" / "gene_sets.json"
 PY_DIR = ROOT / "py"
 R_DIR = ROOT / "R"
 DIST_DIR = ROOT / "dist"
@@ -196,7 +197,7 @@ def _build_r_bundles(palette: dict[str, str]) -> list[Path]:
     base_sources = ["config/color_maping.json", "R/project_style.R"]
     base_body = r_style_code + "\n\n" + r_pal_code
 
-    # 1. R 基础样式 + 282 色表单文件
+    # 1. R 基础样式 + 配色表单文件
     r_out = DIST_DIR / "R_style_standalone.R"
     r_out.write_text(
         _r_header("R 出版级配色、ggplot2 主题与导出（单文件粘贴版）", base_sources)
@@ -208,7 +209,7 @@ def _build_r_bundles(palette: dict[str, str]) -> list[Path]:
     )
     built.append(r_out)
 
-    # 2. 自动打包未来新增的所有 R/plot_*.R
+    # 2. 自动打包所有 R/plot_*.R
     for script in sorted(R_DIR.glob("plot_*.R")):
         short_name = script.stem.removeprefix("plot_")
         script_code = _clean_r_fragment(script.read_text(encoding="utf-8"))
@@ -228,6 +229,168 @@ def _build_r_bundles(palette: dict[str, str]) -> list[Path]:
     return built
 
 
+def _normalize_gene_sets(raw: dict) -> dict[str, list[str]]:
+    """校验基因集结构并自动按原顺序去重。"""
+    cleaned: dict[str, list[str]] = {}
+    for name, genes in raw.items():
+        if isinstance(genes, str):
+            genes = [genes]
+        if not isinstance(genes, list):
+            raise ValueError(f"基因集 {name!r} 必须是字符串列表")
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for g in genes:
+            gs = str(g).strip()
+            if gs and gs not in seen:
+                seen.add(gs)
+                uniq.append(gs)
+        cleaned[str(name).strip()] = uniq
+    return cleaned
+
+
+def _format_wrapped_items(items: list[str], *, per_line: int = 10, indent: str = "    ") -> str:
+    chunks = [
+        indent + ", ".join(json.dumps(x, ensure_ascii=False) for x in items[i : i + per_line])
+        for i in range(0, len(items), per_line)
+    ]
+    return ",\n".join(chunks)
+
+
+def _build_gene_set_bundles() -> list[Path]:
+    """将 config/gene_sets.json 同时生成为 Python 和 R 单文件粘贴版。"""
+    if not GENE_SETS_JSON.is_file():
+        return []
+    raw = json.loads(GENE_SETS_JSON.read_text(encoding="utf-8"))
+    gene_sets = _normalize_gene_sets(raw)
+    built: list[Path] = []
+
+    # 1. Python 单文件版
+    py_entries = []
+    for k, v in gene_sets.items():
+        body = _format_wrapped_items(v, per_line=10, indent="        ")
+        py_entries.append(f"    {json.dumps(k, ensure_ascii=False)}: [\n{body}\n    ]")
+    py_dict_code = "gene_sets: dict[str, list[str]] = {\n" + ",\n".join(py_entries) + "\n}\ngeneSets = gene_sets\n"
+
+    py_helpers = '''
+
+def list_gene_sets(keyword: str | None = None) -> dict[str, int]:
+    """按关键字检索可用基因集及其基因数。"""
+    kw = keyword.casefold() if keyword else None
+    return {
+        name: len(genes)
+        for name, genes in gene_sets.items()
+        if kw is None or kw in name.casefold()
+    }
+
+
+def _extract_feature_set(present_in) -> set[str]:
+    if hasattr(present_in, "var_names"):
+        return set(map(str, present_in.var_names))
+    if hasattr(present_in, "index") and not isinstance(present_in, (list, tuple, set)):
+        return set(map(str, present_in.index))
+    return set(map(str, present_in))
+
+
+def get_gene_set(name: str, present_in=None, *, verbose: bool = True) -> list[str]:
+    """获取单个基因集；传入 adata 或基因列表时自动过滤缺测基因并提示。"""
+    if name not in gene_sets:
+        raise KeyError(f"找不到基因集 {name!r}，可用 list_gene_sets() 查询")
+    genes = list(gene_sets[name])
+    if present_in is None:
+        return genes
+    avail = _extract_feature_set(present_in)
+    kept = [g for g in genes if g in avail]
+    missed = [g for g in genes if g not in avail]
+    if verbose and missed:
+        print(f"[{name}] 保留 {len(kept)}/{len(genes)}，缺测({len(missed)}): {missed}")
+    return kept
+
+
+def filter_gene_sets(names=None, present_in=None, *, min_genes: int = 1, verbose: bool = True) -> dict[str, list[str]]:
+    """批量获取/过滤基因集，可直接用于 sc.tl.score_genes 或 sc.pl.dotplot。"""
+    keys = list(gene_sets.keys()) if names is None else ([names] if isinstance(names, str) else list(names))
+    out: dict[str, list[str]] = {}
+    for k in keys:
+        kept = get_gene_set(k, present_in=present_in, verbose=verbose)
+        if len(kept) >= min_genes:
+            out[k] = kept
+    return out
+'''
+    py_out = DIST_DIR / "py_genesets_standalone.py"
+    py_out.write_text(
+        _py_header("Python 统一基因集与快速过滤工具（单文件粘贴版）", ["config/gene_sets.json"])
+        + "\n"
+        + py_dict_code
+        + py_helpers,
+        encoding="utf-8",
+        newline="\n",
+    )
+    built.append(py_out)
+
+    # 2. R 单文件版
+    r_entries = []
+    r_valid_name = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*$")
+    for k, v in gene_sets.items():
+        r_key = k if r_valid_name.match(k) else f"`{k}`"
+        body = _format_wrapped_items(v, per_line=10, indent="    ")
+        r_entries.append(f"  {r_key} = c(\n{body}\n  )")
+    r_list_code = "geneSets <- list(\n" + ",\n".join(r_entries) + "\n)\n"
+
+    r_helpers = '''
+#' 按关键字检索基因集及基因数量
+list_gene_sets <- function(keyword = NULL) {
+  nms <- names(geneSets)
+  if (!is.null(keyword) && nzchar(keyword)) {
+    nms <- nms[grepl(keyword, nms, ignore.case = TRUE)]
+  }
+  data.frame(
+    name = nms,
+    n_genes = vapply(geneSets[nms], length, integer(1)),
+    row.names = NULL
+  )
+}
+
+#' 获取单个基因集；present_in 可直接传 Seurat 对象、表达矩阵或基因名向量
+get_gene_set <- function(name, present_in = NULL, verbose = TRUE) {
+  if (!name %in% names(geneSets)) {
+    stop(sprintf("找不到基因集 '%s'，可用 list_gene_sets() 查询", name))
+  }
+  genes <- geneSets[[name]]
+  if (is.null(present_in)) return(genes)
+  avail <- if (is.character(present_in)) present_in else rownames(present_in)
+  kept <- intersect(genes, avail)
+  missed <- setdiff(genes, avail)
+  if (isTRUE(verbose) && length(missed) > 0) {
+    message(sprintf("[%s] 保留 %d/%d，缺测(%d): %s",
+                    name, length(kept), length(genes), length(missed), paste(missed, collapse = ", ")))
+  }
+  kept
+}
+
+#' 批量过滤基因集，可直接用于 AddModuleScore / AddModuleScore_UCell / DotPlot
+filter_gene_sets <- function(names = NULL, present_in = NULL, min_genes = 1L, verbose = TRUE) {
+  keys <- if (is.null(names)) names(geneSets) else as.character(names)
+  res <- list()
+  for (k in keys) {
+    kept <- get_gene_set(k, present_in = present_in, verbose = verbose)
+    if (length(kept) >= min_genes) res[[k]] <- kept
+  }
+  res
+}
+'''
+    r_out = DIST_DIR / "R_genesets_standalone.R"
+    r_out.write_text(
+        _r_header("R 统一基因集与快速过滤工具（单文件粘贴版）", ["config/gene_sets.json"])
+        + "\n"
+        + r_list_code
+        + r_helpers,
+        encoding="utf-8",
+        newline="\n",
+    )
+    built.append(r_out)
+    return built
+
+
 def main() -> None:
     if not CONFIG_JSON.is_file():
         raise FileNotFoundError(f"找不到配色表: {CONFIG_JSON}")
@@ -237,7 +400,11 @@ def main() -> None:
     for old_file in list(DIST_DIR.glob("*.py")) + list(DIST_DIR.glob("*.R")):
         old_file.unlink()
 
-    built = _build_python_bundles(palette) + _build_r_bundles(palette)
+    built = (
+        _build_python_bundles(palette)
+        + _build_r_bundles(palette)
+        + _build_gene_set_bundles()
+    )
     print(f"已生成 {len(built)} 个单文件到 {DIST_DIR}:")
     for p in built:
         print(f"  - {p.name}")
