@@ -63,6 +63,10 @@ EMBEDDED_COLOR_MAPPING = {
   "EC_Lymphatic": "#C7B5E3",
   "EC_Cycling": "#9A41B2",
   "CD4+ Tfh/Tph": "#91BF43",
+  "CN_15": "#D3D6E8",
+  "Up": "#B2182B",
+  "Down": "#2166AC",
+  "NS": "#BDBDBD",
   "CD8+ Tex": "#006D77",
   "CD8+ Tem/Trm": "#1B9E77",
   "Cycling T/NK": "#355C45",
@@ -297,8 +301,7 @@ EMBEDDED_COLOR_MAPPING = {
   "CN_11": "#269C39",
   "CN_12": "#8DC151",
   "CN_13": "#DA000E",
-  "CN_14": "#D0498A",
-  "CN_15": "#D3D6E8"
+  "CN_14": "#D0498A"
 }
 
 ############################################################################
@@ -434,14 +437,17 @@ def _suggest_color(label: str) -> str:
     return mpl.colors.to_hex(colorsys.hls_to_rgb(hue, light, sat))
 
 
-def load_palette(source: str | Path, *, replace: bool = False) -> dict[str, str]:
-    """从本地 JSON 路径或 HTTP/HTTPS Raw URL 加载配色，默认叠加到 color_maping。"""
-    src = str(source)
-    if src.startswith(("http://", "https://")):
-        with urllib.request.urlopen(src, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+def load_palette(source: str | Path | dict[str, str], *, replace: bool = False) -> dict[str, str]:
+    """从本地 JSON 路径、HTTP/HTTPS Raw URL 或字典加载配色，默认叠加到 color_maping。"""
+    if isinstance(source, dict):
+        data = source
     else:
-        data = json.loads(Path(src).expanduser().read_text(encoding="utf-8"))
+        src = str(source)
+        if src.startswith(("http://", "https://")):
+            with urllib.request.urlopen(src, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        else:
+            data = json.loads(Path(src).expanduser().read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("配色 JSON 必须是键值对象")
     cleaned = {k: _as_hex(v) for k, v in data.items()}
@@ -457,11 +463,14 @@ def load_palette(source: str | Path, *, replace: bool = False) -> dict[str, str]
 
 
 def _autoload_default_palette() -> None:
-    if "__file__" not in globals():
-        return
-    default_json = Path(__file__).resolve().parent.parent / "config" / "color_maping.json"
-    if default_json.is_file():
-        load_palette(default_json, replace=True)
+    if "__file__" in globals():
+        default_json = Path(__file__).resolve().parent.parent / "config" / "color_maping.json"
+        if default_json.is_file():
+            load_palette(default_json, replace=True)
+            return
+    embedded = globals().get("EMBEDDED_COLOR_MAPPING")
+    if isinstance(embedded, dict) and embedded:
+        load_palette(embedded, replace=True)
 
 
 def resolve_palette(
