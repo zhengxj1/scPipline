@@ -1,7 +1,7 @@
 # ================================================================
 # R 出版级通用配色、ggplot2 主题与矢量导出底座
 # 与 Python 版 py/project_style.py 共用同一份 config/color_maping.json
-# 依赖包：jsonlite, ggplot2（建议同时安装 svglite / ragg）
+# 依赖包：jsonlite, ggplot2 >= 3.4（建议同时安装 ragg）
 # ================================================================
 
 # 物理印刷常量（与 Python 版完全一致）
@@ -13,8 +13,21 @@ TICK_PT   <- 6.5
 LEGEND_PT <- 6.5
 NOTE_PT   <- 6.0
 AXIS_LW   <- 0.5
+GUIDE_LW  <- 0.35
 EXPORT_DPI <- 600
+RASTER_THRESHOLD <- 5000L
+FEATURE_Q <- c(0.01, 0.99)
+Z_LIMIT <- 2
 STRICT_COLORS <- FALSE
+PUB_FONT <- if (capabilities("cairo")) "Arial" else "Helvetica"
+.pub_fonts <- NULL
+if (capabilities("cairo") && requireNamespace("systemfonts", quietly = TRUE)) {
+  .pub_fonts <- unique(systemfonts::system_fonts()$family)
+  if (!"Arial" %in% .pub_fonts && "Helvetica" %in% .pub_fonts) PUB_FONT <- "Helvetica"
+}
+
+# ggplot2 将 linewidth 乘以 .pt 传给 grid，grid 的单位为 1/96 英寸。
+.pub_lw <- function(pt) pt * (96 / 72) / ggplot2::.pt
 
 color_maping <- character(0)
 .auto_color_labels <- character(0)
@@ -46,21 +59,20 @@ load_palette <- function(source, replace = FALSE) {
   if (!requireNamespace("jsonlite", quietly = TRUE)) {
     stop("请先安装 jsonlite: install.packages('jsonlite')")
   }
-  raw_list <- jsonlite::fromJSON(source, simplifyVector = TRUE)
+  raw_list <- jsonlite::fromJSON(source, simplifyVector = FALSE)
+  nm <- names(raw_list)
+  if (!is.list(raw_list) || is.null(nm) || any(!nzchar(trimws(nm))) ||
+      any(nm != trimws(nm)) || anyDuplicated(.label_key(nm)) ||
+      !all(vapply(raw_list, function(z) is.character(z) && length(z) == 1L, logical(1)))) {
+    stop("配色表需要唯一的标签和对应的颜色字符串，请检查重复名称及 CN 别名")
+  }
   vec <- unlist(raw_list, use.names = TRUE)
-  if (replace) {
-    color_maping <<- character(0)
-    .auto_color_labels <<- character(0)
-  }
-  existing_keys <- setNames(names(color_maping), .label_key(names(color_maping)))
-  for (nm in names(vec)) {
-    lk <- .label_key(nm)
-    if (lk %in% names(existing_keys) && existing_keys[[lk]] != nm) {
-      color_maping <<- color_maping[names(color_maping) != existing_keys[[lk]]]
-    }
-    color_maping[[nm]] <<- unname(vec[[nm]])
-    .auto_color_labels <<- setdiff(.auto_color_labels, nm)
-  }
+  # 先校验再替换，避免无效覆盖文件清空原配色。首载时 names(character(0)) 为 NULL。
+  grDevices::col2rgb(vec)
+  keep <- !replace & !(.label_key(names(color_maping)) %in% .label_key(nm))
+  previous <- color_maping[keep]
+  color_maping <<- c(previous, vec)
+  .auto_color_labels <<- intersect(.auto_color_labels, names(previous))
   invisible(color_maping)
 }
 
@@ -70,8 +82,9 @@ resolve_palette <- function(labels, strict = STRICT_COLORS, case_insensitive = T
   if (any(is.na(labels) | trimws(labels) == "")) {
     stop("标签包含空值或 NA，请先显式替换为 Unknown / Unassigned")
   }
-  lookup <- setNames(names(color_maping), .label_key(names(color_maping), case_insensitive))
-  res <- setNames(character(length(labels)), labels)
+  known <- as.character(names(color_maping))
+  lookup <- stats::setNames(known, .label_key(known, case_insensitive))
+  res <- stats::setNames(character(length(labels)), labels)
   added <- character(0)
 
   for (lb in unique(labels)) {
@@ -86,8 +99,12 @@ resolve_palette <- function(labels, strict = STRICT_COLORS, case_insensitive = T
       if (isTRUE(strict)) {
         stop(sprintf("未登记标签: '%s'", lb))
       }
+      if (!case_insensitive && .label_key(lb) %in% .label_key(known)) {
+        stop(sprintf("请核对标签 '%s' 的大小写", lb))
+      }
       col <- .suggest_color_r(lk)
       color_maping[[lb]] <<- col
+      lookup[[lk]] <- lb
       .auto_color_labels <<- union(.auto_color_labels, lb)
       added[[lb]] <- col
       res[labels == lb] <- col
@@ -101,11 +118,11 @@ resolve_palette <- function(labels, strict = STRICT_COLORS, case_insensitive = T
 }
 
 #' 出版级 ggplot2 统一主题（与 Python matplotlib 样式严格对齐）
-theme_pub <- function(base_size = LABEL_PT, base_family = "Arial", matrix = FALSE) {
+theme_pub <- function(base_size = LABEL_PT, base_family = PUB_FONT, matrix = FALSE) {
   if (!requireNamespace("ggplot2", quietly = TRUE)) {
     stop("请先安装 ggplot2")
   }
-  lw_mm <- AXIS_LW * 0.352778  # pt -> mm
+  lw_mm <- .pub_lw(AXIS_LW)
   th <- ggplot2::theme_classic(base_size = base_size, base_family = base_family) +
     ggplot2::theme(
       plot.background   = ggplot2::element_rect(fill = "white", colour = NA),
@@ -119,6 +136,7 @@ theme_pub <- function(base_size = LABEL_PT, base_family = "Arial", matrix = FALS
       plot.title        = ggplot2::element_text(size = LABEL_PT + 0.5, face = "bold", hjust = 0.5, colour = "#151515"),
       legend.background = ggplot2::element_blank(),
       legend.key        = ggplot2::element_blank(),
+      legend.key.size   = grid::unit(3.5, "mm"),
       legend.title      = ggplot2::element_text(size = LEGEND_PT, colour = "#151515"),
       legend.text       = ggplot2::element_text(size = LEGEND_PT, colour = "#151515"),
       strip.background  = ggplot2::element_blank(),
@@ -148,17 +166,30 @@ save_pub_fig <- function(plot_obj,
   png_path <- paste0(stem, ".png")
 
   # 优先使用 cairo_pdf 以保证字体嵌入和中文/特殊符号兼容
-  pdf_dev <- if (capabilities("cairo")) grDevices::cairo_pdf else "pdf"
+  if (!is.null(.pub_fonts) && !PUB_FONT %in% .pub_fonts) {
+    warning("系统未找到 ", PUB_FONT, "。本次预览可能采用替代字体，请安装项目字体后再正式导出")
+  }
+  pdf_dev <- if (capabilities("cairo")) grDevices::cairo_pdf else {
+    function(file, ...) grDevices::pdf(file = file, ..., useDingbats = FALSE)
+  }
+  # 只自动导出 base.R 已精简的图表数据，避免误写普通 ggplot 所附的大表或临床字段。
+  if (missing(source_data) && inherits(plot_obj, "ggplot") &&
+      isTRUE(attr(plot_obj$data, "plot_toolkit_source"))) {
+    source_data <- plot_obj$data
+  }
   ggplot2::ggsave(pdf_path, plot = plot_obj, width = width_mm, height = height_mm,
                   units = "mm", device = pdf_dev, bg = "white")
   ggplot2::ggsave(png_path, plot = plot_obj, width = width_mm, height = height_mm,
                   units = "mm", dpi = dpi, bg = "white")
 
+  paths <- list(pdf = pdf_path, png = png_path)
   if (!is.null(source_data)) {
-    utils::write.csv(source_data, paste0(stem, ".csv"), row.names = FALSE, fileEncoding = "UTF-8")
+    paths$csv <- paste0(stem, ".csv")
+    utils::write.csv(source_data, paths$csv, row.names = FALSE, fileEncoding = "UTF-8")
   }
-  message(sprintf("已导出: %s (.pdf/.png) [%.1f x %.1f mm]", basename(stem), width_mm, height_mm))
-  invisible(list(pdf = pdf_path, png = png_path))
+  message(sprintf("已导出 %s (%s) [%.1f x %.1f mm]", basename(stem),
+                  paste(names(paths), collapse = "/"), width_mm, height_mm))
+  invisible(paths)
 }
 
 # 若通过 source(".../R/project_style.R") 本地加载，自动定位同仓库的 config/color_maping.json
