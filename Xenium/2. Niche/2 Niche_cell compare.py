@@ -1,71 +1,68 @@
-# %% 1. 在加载 adata_sp 的同一 VS Code 交互内核运行。本段调整输出、版式和字体。
-from pathlib import Path
-import pandas as pd
-
-CN_ROOT = Path.cwd() / "CODEX plot" / "06_Xenium" / "10_Niche_cell_compare"
-CN_LAYOUT = dict(ncols=4, width_mm=180, kind="boxplot", point_pt=3.05,
-                 singles=True, show=True, allow_draft_font=True)
-# 正式出图可将 allow_draft_font 改为 False，强制使用 Arial / Helvetica。
-# 如果改画小提琴图，将 kind 改成 "violin"，并换一个输出目录以保留原图。
-CN_GROUPS = ["AC", "NEC", "Stemness"]
-CN_KEYS = [f"CN_{i:02d}" for i in range(8)]
-CN_MIN_CELLS = 30
-# 兼容 0. Setup.py 的拼写和常见别名，优先取当前会话已加载的颜色。
-CN_PALETTE = next((globals()[k] for k in ("color_maping", "colormapping", "color_mapping")
-                   if isinstance(globals().get(k), dict)), {})
-if "adata_sp" not in globals():
-    raise RuntimeError("请在加载了 adata_sp 的同一交互内核运行本文件的各个单元。")
-
-# %% 2. 运行一次。内置 scPipline 7db1d3e 的组成分析和基础绘图函数，离线可用。
-# region plot_toolkit，可折叠。独立作用域，避免覆盖 0. Setup.py 里的同名函数和色表。
-def _make_cn_toolkit():
-    from types import SimpleNamespace
-    # ---- plot_toolkit/py/project_style.py ----
-    # -*- coding: utf-8 -*-
-
-
-
-
-
-
-
-
+# %% 1. 原版样式，只在内存中逐张显示。运行本单元一次，之后只需运行最后一个单元。
+# 来源为 scPipline 31f7c1d 的 Xenium/2. Niche/2 Niche_cell compare.py。
+# 统计沿用每芯 CN_01–07 总数 ≥30，组对显示原始 P，置换 9999 次，种子 42。
+# region 原版统计与绘图函数，平时可以折叠
+def show_niches(adata_sp, palette=None):
+    """按 core 比较 AC、NEC 和 Stemness。依次显示八张原版单图，返回内存中的统计表。"""
     import colorsys
-    import json
-    import platform
     import re
-    import urllib.request
     import warnings
     import zlib
-    from importlib import metadata
+    from io import BytesIO
+    from itertools import combinations
     from pathlib import Path
+    from types import SimpleNamespace
 
     import matplotlib as mpl
     import matplotlib.pyplot as plt
     import numpy as np
     import pandas as pd
     from matplotlib import font_manager
-    from matplotlib.collections import PathCollection
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.patches import Rectangle
+    from scipy.stats import kruskal, mannwhitneyu
 
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        PdfReader = None
+    def display_one(fig):
+        """交互窗口使用原图分辨率，在内存中渲染。普通 Python 窗口使用 plt.show。"""
+        try:
+            from IPython import get_ipython
+            from IPython.display import Image, display
+            if get_ipython() is not None:
+                fig.set_dpi(EXPORT_DPI)
+                with BytesIO() as buffer:
+                    FigureCanvasAgg(fig).print_png(buffer)
+                    display(Image(data=buffer.getvalue(), format="png", width=390))
+            else:
+                plt.show()
+        except ImportError:
+            plt.show()
+        finally:
+            plt.close(fig)
 
-    try:
-        from IPython import get_ipython
-        from IPython.display import Image as IPyImage, display
-    except ImportError:
-        IPyImage = None
+    CN_GROUPS = ["AC", "NEC", "Stemness"]
+    CN_KEYS = [f"CN_{i:02d}" for i in range(8)]
+    def check_cn_obs(obs):
+        required = ["orig.ident", "class", "NICHES"]
+        missing = [key for key in required if key not in obs]
+        if missing:
+            raise KeyError(f"adata_sp.obs 缺少 {missing}，请先核对 1. create niche.py 的输出。")
+        if "tma_core" in obs:
+            pair = obs[["orig.ident", "tma_core"]].drop_duplicates()
+            if pair.isna().any().any() or pair["orig.ident"].duplicated().any() or pair["tma_core"].duplicated().any():
+                raise ValueError("orig.ident 与 tma_core 并非一一对应，请先确定唯一 core ID。")
+        def labels(key):
+            return {str(x).strip().casefold() for x in obs[key].dropna().unique()}
+        groups = labels("class")
+        if groups != {x.casefold() for x in CN_GROUPS}:
+            raise ValueError(f"class 的实测组别为 {sorted(groups)}，请核对是否为目标肿瘤子集。")
+        niches = labels("NICHES") - {"", "unassigned"}
+        if niches != {x.casefold() for x in CN_KEYS}:
+            raise ValueError(f"NICHES 的实测类别为 {sorted(niches)}，请核对 CN_00 至 CN_07，避免改变分母。")
 
+    check_cn_obs(adata_sp.obs)
 
-    # ================================================================
-    # 全局运行参数
-    # ================================================================
-    OUT = Path(".")
-    SHOW_PLOTS = True
+    # 与原版相同的颜色、字体和线宽
     STRICT_COLORS = False  # True 时未登记的类别直接报错，适合锁定投稿终版
-    ALLOW_DRAFT_FONT = False
     FONT_FILES: tuple[str, ...] = ()  # 本机已授权的 Arial 常规/粗体 .ttf 路径列表
     PREFERRED_FONTS = ("Arial", "Helvetica")
     FONT_FAMILY: str | None = None
@@ -88,21 +85,6 @@ def _make_cn_toolkit():
 
     color_maping: dict[str, str] = {}
     _auto_color_labels: set[str] = set()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     # ================================================================
@@ -151,40 +133,17 @@ def _make_cn_toolkit():
         return mpl.colors.to_hex(colorsys.hls_to_rgb(hue, light, sat))
 
 
-    def load_palette(source: str | Path | dict[str, str], *, replace: bool = False) -> dict[str, str]:
-        """从本地 JSON 路径、HTTP/HTTPS Raw URL 或字典加载配色，默认叠加到 color_maping。"""
-        if isinstance(source, dict):
-            data = source
-        else:
-            src = str(source)
-            if src.startswith(("http://", "https://")):
-                with urllib.request.urlopen(src, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            else:
-                data = json.loads(Path(src).expanduser().read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("配色 JSON 必须是键值对象")
+    def load_palette(data):
         cleaned = {k: _as_hex(v) for k, v in data.items()}
         # 先完整校验，再原位更新，防止错误覆盖文件破坏主色表或外部引用。
         incoming = _check_colors(cleaned)
-        kept = {} if replace else {k: v for k, v in color_maping.items() if _label_key(k) not in incoming}
+        kept = {k: v for k, v in color_maping.items() if _label_key(k) not in incoming}
         merged = {**kept, **cleaned}
         _check_colors(merged)
         _auto_color_labels.intersection_update(kept)
         color_maping.clear()
         color_maping.update(merged)
         return color_maping
-
-
-
-
-
-
-
-
-
-
-
 
 
     def resolve_palette(
@@ -233,37 +192,11 @@ def _make_cn_toolkit():
         return result
 
 
-
-
-
-
-
-
-
-
-
-
-
-
     # ================================================================
     # 印刷风格、坐标轴与质检导出
     # ================================================================
     def mm_to_inch(mm: float) -> float:
         return float(mm) / 25.4
-
-
-    def _safe_fname(text: str) -> str:
-        return "".join(c if c.isalnum() or c in "_-" else "_" for c in str(text))
-
-
-    def _show_saved_plot_inline(png_path: Path) -> None:
-        if IPyImage is None:
-            return
-        try:
-            if get_ipython() is not None:
-                display(IPyImage(filename=str(png_path)))
-        except (ValueError, OSError) as exc:
-            warnings.warn(f"预览读取失败 {exc}", stacklevel=2)
 
 
     def set_publication_style(font_files=None) -> str:
@@ -351,172 +284,6 @@ def _make_cn_toolkit():
         return ax
 
 
-    def _inspect_figure(fig) -> dict:
-        """自动检测文本/图例出界、相邻刻度重叠与过小字号。"""
-        fig.canvas.draw()
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-        texts, tick_sets = list(fig.texts), []
-        for ax in fig.axes:
-            if not ax.get_visible():
-                continue
-            texts.extend(ax.texts)
-            texts.append(ax.title)
-            if not ax.axison:
-                continue
-            for axis in (ax.xaxis, ax.yaxis):
-                if not axis.get_visible():
-                    continue
-                texts.extend([axis.label, axis.get_offset_text()])
-                lo, hi = sorted(axis.get_view_interval())
-                eps = (hi - lo) * 1e-10
-                ticks = [
-                    t
-                    for t in axis.get_major_ticks() + axis.get_minor_ticks()
-                    if t.get_visible() and lo - eps <= t.get_loc() <= hi + eps
-                ]
-                for side in ("label1", "label2"):
-                    labels = [getattr(t, side) for t in sorted(ticks, key=lambda z: z.get_loc())]
-                    tick_sets.append(labels)
-                    texts.extend(labels)
-        for legend in fig.findobj(mpl.legend.Legend):
-            if legend.get_visible():
-                texts.extend([legend.get_title(), *legend.get_texts()])
-        visible = [
-            t
-            for t in texts
-            if t.get_visible() and t.get_text().strip() and t.get_window_extent(renderer).width > 0
-        ]
-        fonts = sorted({t.get_fontproperties().get_name() for t in visible})
-        pts = [t.get_fontsize() for t in visible]
-        risk = []
-
-        def outside(bounds):
-            return (
-                bounds.xmin < -1
-                or bounds.ymin < -1
-                or bounds.xmax > fig.bbox.xmax + 1
-                or bounds.ymax > fig.bbox.ymax + 1
-            )
-
-        for t in visible:
-            if outside(t.get_window_extent(renderer)):
-                risk.append("文本可能出界 " + t.get_text()[:50])
-        for legend in fig.findobj(mpl.legend.Legend):
-            if legend.get_visible() and outside(legend.get_window_extent(renderer)):
-                risk.append("图例可能出界")
-        for ticks in tick_sets:
-            boxes = [t.get_window_extent(renderer) for t in ticks if t.get_visible() and t.get_text()]
-            if any(x.overlaps(y) for x, y in zip(boxes, boxes[1:])):
-                risk.append("相邻刻度包围框重叠，请看预览")
-        if pts and min(pts) < 5:
-            risk.append("有小于 5 pt 的文字")
-        return dict(
-            size_mm=[round(float(x) * 25.4, 3) for x in fig.get_size_inches()],
-            font_families=fonts,
-            font_pt=[min(pts), max(pts)] if pts else [],
-            rotations_deg=sorted({float(t.get_rotation()) for t in visible if t.get_rotation()}),
-            layout_warnings=sorted(set(risk)),
-        )
-
-
-    def _version_report() -> dict[str, str | None]:
-        info: dict[str, str | None] = {"python": platform.python_version()}
-        for name in (
-            "numpy", "pandas", "matplotlib", "seaborn", "scipy",
-            "scikit-learn", "statsmodels", "anndata", "scanpy",
-            "squidpy", "pypdf", "ipython",
-        ):
-            try:
-                info[name] = metadata.version(name)
-            except metadata.PackageNotFoundError:
-                info[name] = None
-        return info
-
-
-    def save_figure(
-        fig,
-        stem: str | Path,
-        source_data: pd.DataFrame,
-        *,
-        method: str = "未做假设检验",
-        correction: str = "不适用",
-        notes: str | None = None,
-        allow_draft_font: bool | None = None,
-        show: bool | None = None,
-        close: bool = False,
-    ) -> dict:
-        """导出同名 PDF、600 DPI PNG、源数据 CSV 及 QC JSON，并校验 PDF 物理毫米尺寸。"""
-        if not isinstance(source_data, pd.DataFrame) or source_data.empty:
-            raise ValueError("请提供直接用于绘图的非空 DataFrame")
-        path = Path(stem)
-        if path.suffix.lower() in (".pdf", ".png", ".csv"):
-            path = path.with_suffix("")
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        raster_count = 0
-        for ax in fig.axes:
-            dots = [p for p in ax.collections if isinstance(p, PathCollection)]
-            total = sum(len(p.get_offsets()) for p in dots)
-            for p in dots:
-                if total > RASTER_THRESHOLD:
-                    p.set_rasterized(True)
-                if p.get_rasterized():
-                    raster_count += len(p.get_offsets())
-
-        qc = _inspect_figure(fig)
-        allow_draft = ALLOW_DRAFT_FONT if allow_draft_font is None else allow_draft_font
-        unexpected = sorted(set(qc["font_families"]) - set(PREFERRED_FONTS))
-        if unexpected and not allow_draft:
-            raise RuntimeError(
-                f"图中使用了 {unexpected}。先配置 Arial / Helvetica 并重画，或设置 allow_draft_font=True 生成校样。"
-            )
-
-        qc.update(
-            draft_font=bool(unexpected),
-            rasterized_points=raster_count,
-            source_rows=len(source_data),
-            source=source_data.attrs,
-            method=method,
-            correction=correction,
-            notes=notes,
-            png_dpi=EXPORT_DPI,
-            versions=_version_report(),
-        )
-        if qc["layout_warnings"]:
-            warnings.warn("；".join(qc["layout_warnings"]), stacklevel=2)
-
-        paths = {ext: Path(f"{path}.{ext}") for ext in ("pdf", "png", "csv", "qc.json")}
-        with mpl.rc_context(
-            {
-                "pdf.fonttype": 42,
-                "ps.fonttype": 42,
-                "savefig.bbox": None,
-                "pdf.use14corefonts": False,
-                "savefig.transparent": False,
-            }
-        ):
-            fig.savefig(paths["pdf"], dpi=EXPORT_DPI, facecolor="white")
-            fig.savefig(paths["png"], dpi=EXPORT_DPI, facecolor="white")
-
-        if PdfReader is not None:
-            page = PdfReader(str(paths["pdf"])).pages[0].mediabox
-            qc["pdf_mm"] = [round(float(x) * 25.4 / 72, 3) for x in (page.width, page.height)]
-            if not np.allclose(qc["size_mm"], qc["pdf_mm"], atol=0.02):
-                raise RuntimeError("导出 PDF 的物理尺寸与设计稿不一致")
-
-        source_data.to_csv(paths["csv"], index=False, encoding="utf-8-sig")
-        paths["qc.json"].write_text(json.dumps(qc, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        print(
-            path.name, qc["size_mm"], "mm", qc["font_pt"], "pt",
-            qc["font_families"], "栅格化点数", raster_count, "质检", qc["layout_warnings"],
-        )
-        if SHOW_PLOTS if show is None else show:
-            _show_saved_plot_inline(paths["png"])
-        if close:
-            plt.close(fig)
-        return qc
-
     load_palette({'AC': '#008B45',
      'NEC': '#0073C2',
      'Stemness': '#EFC000',
@@ -527,22 +294,12 @@ def _make_cn_toolkit():
      'CN_05': '#FFD92F',
      'CN_06': '#E5C494',
      'CN_07': '#B3B3B3'})
+    active = {str(k).strip().casefold(): v for k, v in (palette or {}).items()}
+    keys = CN_GROUPS + CN_KEYS[1:]
+    load_palette({k: active[k.casefold()] for k in keys if k.casefold() in active})
     ps = SimpleNamespace(**locals().copy())
 
-    # ---- plot_toolkit/py/plot_primitives.py ----
-    # -*- coding: utf-8 -*-
-
-
-
-
-    from itertools import combinations
-
-    import matplotlib as mpl
-    import numpy as np
-    import pandas as pd
-    from scipy.stats import mannwhitneyu
-
-
+    # 原版 plot_primitives 和 base
     def pairwise_mwu(
         data: pd.DataFrame,
         *,
@@ -720,41 +477,6 @@ def _make_cn_toolkit():
                 return np.linspace(0, limit * scale, steps + 1)
         return np.linspace(0, peak, 5)
 
-    # ---- plot_toolkit/py/base.py ----
-    # -*- coding: utf-8 -*-
-
-
-
-
-
-    import warnings
-    import matplotlib as mpl
-    import matplotlib.pyplot as plt
-    import numpy as np
-    import pandas as pd
-    from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
-    from matplotlib.lines import Line2D
-
-
-
-
-
-
-
-
-
-
-    # -- 1. 与 Xenium 的 0. Setup.py 一致，尺寸按最终印刷宽度指定
-
-
-
-
-
-
-
-
-
-
     def _plot_table(data, columns, numeric=(), *, allow_na=()):
         """仅提取使用的列。违规输入交回上游，不在出图时静默删样本或补零。"""
         if not isinstance(data, pd.DataFrame) or data.empty or not data.columns.is_unique:
@@ -903,43 +625,6 @@ def _make_cn_toolkit():
             ax.legend(loc="center left", bbox_to_anchor=(1, 0.5))
         return _plot_source(tab, colors={str(k): v for k, v in pal.items()}, stacked=stack)
 
-    # ---- plot_toolkit/py/plot_composition.py ----
-    # -*- coding: utf-8 -*-
-
-
-
-
-
-
-
-
-
-
-    import json
-    import re
-    from itertools import combinations
-    from pathlib import Path
-
-    import matplotlib as mpl
-    import matplotlib.pyplot as plt
-    import numpy as np
-    import pandas as pd
-    from matplotlib.patches import Rectangle
-    from scipy.stats import kruskal
-
-
-
-
-
-
-
-
-
-
-
-    # ================================================================
-    # 1. 输入校验与统计计算
-    # ================================================================
     def _normalize_feature_name(label, normalize_cn: bool = True) -> str:
         text = str(label).strip()
         if normalize_cn:
@@ -1136,9 +821,6 @@ def _make_cn_toolkit():
         seed: int = 42,
         normalize_cn: bool = True,
         conflict_check_cols: tuple[str, ...] = ("tech_std", "tech"),
-        output_dir: str | Path | None = None,
-        plot: bool = True,
-        **plot_options,
     ) -> dict:
         """核心计算函数：汇总样本等权百分比、Kruskal-Wallis、逐对 MWU 及 CLR PERMANOVA。"""
         if count_cols is not None:
@@ -1219,65 +901,12 @@ def _make_cn_toolkit():
             omnibus=pd.DataFrame(global_tests),
             joint=joint,
         )
-        if output_dir is not None:
-            folder = Path(output_dir) / "tables"
-            folder.mkdir(parents=True, exist_ok=True)
-            for name, frame in result.items():
-                if name != "settings":
-                    frame.to_csv(folder / f"{name}.csv", index=False, encoding="utf-8-sig")
-            (folder / "settings.json").write_text(
-                json.dumps(settings, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
-            )
-            if plot:
-                plot_composition(result, output_dir, **plot_options)
         return result
 
-
-    def load_composition(output_dir: str | Path) -> dict:
-        """从 compare_composition() 落盘的目录秒级回读计算结果，用于重新排版出图。"""
-        folder = Path(output_dir) / "tables"
-        if not folder.is_dir():
-            raise FileNotFoundError(f"找不到已落盘的 tables 目录: {folder}")
-        settings = json.loads((folder / "settings.json").read_text(encoding="utf-8"))
-        result = {"settings": settings}
-        for name in ("qc", "values", "summary", "pairwise", "omnibus", "joint"):
-            # 保留 001、01 等 ID 及名为 NA 的分组，空白数值仍按缺测读取。
-            key_types = {k: str for k in ("sample", "group", "group1", "group2", "feature", "niche")}
-            df = pd.read_csv(folder / f"{name}.csv", dtype=key_types, keep_default_na=False, na_values=[""])
-            # 兼容旧版以 niche 命名的落盘表
-            if "niche" in df.columns and "feature" not in df.columns:
-                df = df.rename(columns={"niche": "feature"})
-            result[name] = df
-        if "niches" in settings and "features" not in settings:
-            settings["features"] = settings["niches"]
-        result["output_dir"] = Path(output_dir).resolve()
-        return result
-
-
-    # ================================================================
-    # 2. 出版级拼版与独立子图绘制
-    # ================================================================
-    def plot_composition(
-        result: dict,
-        output_dir: str | Path,
-        *,
-        stem: str = "Composition_pairwise",
-        ncols: int | None = None,
-        width_mm: float | None = None,
-        point_pt: float = 3.05,
-        box_alpha: float = 0.22,
-        bracket_step: float = 13.0,
-        alpha: float = 0.05,
-        titles: dict[str, str] | None = None,
-        singles: bool = True,
-        kind: str = "boxplot",
-        show: bool | None = None,
-        allow_draft_font: bool | None = None,
-    ) -> dict:
-        """读取 compare_composition / load_composition 结果，导出拼版图与独立子图。"""
-        if kind not in ("boxplot", "violin"):
-            raise ValueError("kind 必须为 boxplot 或 violin")
-        draw_distribution = plot_boxplot if kind == "boxplot" else plot_violin
+    def display_panels(result):
+        """沿用原版独立面板的 45 mm 宽度、点径、蜂群、括号间距和标题。"""
+        point_pt, box_alpha, bracket_step, alpha = 3.05, 0.22, 13.0, 0.05
+        titles = {"Stemness": "STEMNESS"}
         settings, values = result["settings"], result["values"]
         groups = settings["group_order"]
         feats = settings.get("features", settings.get("niches"))
@@ -1289,93 +918,69 @@ def _make_cn_toolkit():
         if len(set(labels)) < ng:
             raise ValueError("不同组不能使用相同的显示名称")
 
-        min_width = max(45, 13 + 10.5 * ng)
-        max_width = ps.DOUBLE_MM if width_mm is None else width_mm
-        ncols = min(len(names), max(1, int(max_width // min_width)) if ncols is None else int(ncols))
-        if ncols < 1 or max_width <= 0:
-            raise ValueError("ncols 和 width_mm 须为正数")
-
-        panel_w = (min_width if width_mm is None and ncols * min_width <= max_width else max_width / ncols) * 72 / 25.4
+        panel_w = 45.0 * 72 / 25.4
         left, right, axis_h = 28.8, 5.8, 94.0
         axis_w = panel_w - left - right
         top = 33.0 + (ng * (ng - 1) // 2 - 1) * bracket_step
         row_h = top + axis_h + 26.5
         spacing = axis_w / (ng + 0.12)
-        dest = Path(output_dir) / "figures"
         ink = "#151515"
-        if spacing < 20:
-            raise ValueError("组间空间过窄，请减少 ncols 或增加 width_mm")
 
-        def export(indices, path):
-            full = len(indices) > 1
-            cols = ncols if full else 1
-            width = cols * panel_w
-            body = int(np.ceil(len(indices) / cols)) * row_h
-            key_step = max(49.7 if full else 30.6, 11 + 3.65 * max(map(len, feats)))
+        def draw_panel(c):
+            width, body = panel_w, row_h
+            key_step = max(30.6, 11 + 3.65 * max(map(len, feats)))
             per_row = max(1, int(width // key_step))
-            lines = int(np.ceil(len(feats) / per_row)) if 0 in indices else 0
-            height = body + (lines * 10 + (5 if full else 2) if lines else 0)
+            lines = int(np.ceil(len(feats) / per_row)) if c is None else 0
+            height = body + (lines * 10 + 2 if lines else 0)
             fig = plt.figure(figsize=(width / 72, height / 72), layout="none")
 
             def text_pt(x, y, label, size, align="center", **kwargs):
                 fig.text(x / width, 1 - y / height, label, fontsize=size, ha=align, va="center", **kwargs)
 
-            printed, dense = [], []
-            sub = values
-            for pos, idx in enumerate(indices):
-                c = names[idx]
-                x0, y0 = (pos % cols) * panel_w, (pos // cols) * row_h
-                ax = fig.add_axes([(x0 + left) / width, 1 - (y0 + top + axis_h) / height, axis_w / width, axis_h / height])
-                ps.style_ax(ax)
-                if full:
-                    letter = chr(65 + idx) if idx < 26 else str(idx + 1)
-                    text_pt(x0 + 3.3, y0 + 7.6, letter, ps.PANEL_PT, "left", weight="bold")
-                text_pt(x0 + left + axis_w / 2, y0 + 7.6, c or "Composition", ps.LABEL_PT + 0.3, weight="bold")
-
-                sub = values if c is None else values.loc[values.feature == c]
-                tab = (
-                    result["joint"].dropna(subset=["group1"])
-                    if c is None
-                    else result["pairwise"].loc[result["pairwise"].feature == c]
+            ax = fig.add_axes([left / width, 1 - (top + axis_h) / height, axis_w / width, axis_h / height])
+            ps.style_ax(ax)
+            text_pt(left + axis_w / 2, 7.6, c or "Composition", ps.LABEL_PT + 0.3, weight="bold")
+            sub = values if c is None else values.loc[values.feature == c]
+            tab = (
+                result["joint"].dropna(subset=["group1"])
+                if c is None
+                else result["pairwise"].loc[result["pairwise"].feature == c]
+            )
+            ticks = nice_ticks(100 if c is None else sub.abundance_pct.max(), max_cap=100.0)
+            # 仅在此处定义组成的统计口径。堆叠柱按独立样本等权取均值。
+            if c is None:
+                means = sub.groupby(["group", "feature"], observed=True, as_index=False).abundance_pct.mean()
+                plot_bar(ax, means, "group", "abundance_pct", group="feature", stack=True,
+                         order=groups, group_order=feats, legend=False)
+            else:
+                plot_boxplot(
+                    ax, sub, "group", "abundance_pct", sample_key="sample", order=groups,
+                    point_pt=point_pt, box_alpha=box_alpha, show_n=False, ylim=(0, ticks[-1]),
                 )
-                ticks = nice_ticks(100 if c is None else sub.abundance_pct.max(), max_cap=100.0)
-                # 仅在此处定义组成的统计口径。堆叠柱按独立样本等权取均值。
-                if c is None:
-                    means = sub.groupby(["group", "feature"], observed=True, as_index=False).abundance_pct.mean()
-                    plot_bar(ax, means, "group", "abundance_pct", group="feature", stack=True,
-                             order=groups, group_order=feats, legend=False)
-                else:
-                    drawn = draw_distribution(
-                        ax, sub, "group", "abundance_pct", sample_key="sample", order=groups,
-                        point_pt=point_pt, box_alpha=box_alpha, show_n=False, ylim=(0, ticks[-1]),
-                    )
-                    if drawn.attrs["dense_scatter"]:
-                        dense.append(c)
-                ax.set(ylim=(0, ticks[-1]), xticks=[], yticks=ticks)
-                ax.set_yticklabels([f"{v:g}" for v in ticks], fontsize=ps.TICK_PT - 0.25)
-                ax.spines["bottom"].set_zorder(1.6)
-                ax.set_ylabel("Mean abundance (%)" if c is None else "Abundance (%)", fontsize=ps.LABEL_PT - 0.3)
-                ax.yaxis.set_label_coords(-18.7 / axis_w, 0.5)
+            ax.set(ylim=(0, ticks[-1]), xticks=[], yticks=ticks)
+            ax.set_yticklabels([f"{v:g}" for v in ticks], fontsize=ps.TICK_PT - 0.25)
+            ax.spines["bottom"].set_zorder(1.6)
+            ax.set_ylabel("Mean abundance (%)" if c is None else "Abundance (%)", fontsize=ps.LABEL_PT - 0.3)
+            ax.yaxis.set_label_coords(-18.7 / axis_w, 0.5)
 
-                pairs = add_pairwise_p(
-                    ax, tab, groups, step_pt=bracket_step, alpha=alpha,
-                    linewidth=ps.AXIS_LW, fontsize=ps.TICK_PT - 0.05, color=ink,
-                )
-                printed.append(pairs.assign(feature=c or "Composition"))
+            add_pairwise_p(
+                ax, tab, groups, step_pt=bracket_step, alpha=alpha,
+                linewidth=ps.AXIS_LW, fontsize=ps.TICK_PT - 0.05, color=ink,
+            )
 
-                # 固定物理间距的组名、样本数和共用图例仍由拼版层负责。
-                for i, g in enumerate(groups):
-                    x = x0 + left + spacing * (i + 0.56)
-                    n = sub.loc[sub.group == g, "sample"].nunique()
-                    text_pt(x, y0 + top + axis_h + 7.6, labels[i], ps.TICK_PT - 0.35)
-                    text_pt(x, y0 + top + axis_h + 16.2, r"$n$ = " + str(n), ps.NOTE_PT + 0.1, color="#404040")
+            # 保持原版每组的组名和样本数位置。
+            for i, g in enumerate(groups):
+                x = left + spacing * (i + 0.56)
+                n = sub.loc[sub.group == g, "sample"].nunique()
+                text_pt(x, top + axis_h + 7.6, labels[i], ps.TICK_PT - 0.35)
+                text_pt(x, top + axis_h + 16.2, r"$n$ = " + str(n), ps.NOTE_PT + 0.1, color="#404040")
 
             if lines:
                 for j, k in enumerate(feats):
                     row, col = divmod(j, per_row)
                     length = min(len(feats) - row * per_row, per_row)
-                    x = width / 2 + (col - (length - 1) / 2) * key_step - (15 if full else 13)
-                    y = body + (6 if full else 4) + 10 * row
+                    x = width / 2 + (col - (length - 1) / 2) * key_step - 13
+                    y = body + 4 + 10 * row
                     fig.add_artist(
                         Rectangle(
                             (x / width, 1 - (y + 2.9) / height), 5.8 / width, 5.8 / height,
@@ -1384,30 +989,7 @@ def _make_cn_toolkit():
                     )
                     text_pt(x + 7.8, y, k, ps.LEGEND_PT - 0.1, "left")
 
-            stats = pd.concat(printed, ignore_index=True)
-            src = (values if full or 0 in indices else sub).copy()
-            src.attrs.update(
-                settings=settings,
-                colors=colors,
-                p_labels=stats.astype(object).where(stats.notna(), None).to_dict("records"),
-                dense_scatter=dense,
-                distribution_kind=kind,
-                alpha_bold=alpha,
-            )
-            method = "CLR Euclidean PERMANOVA" if 0 in indices else ""
-            if full or 0 not in indices:
-                method += (" / " if method else "") + "two-sided Mann-Whitney U, asymptotic, continuity correction"
-            try:
-                qc = ps.save_figure(
-                    fig, path, src, method=method, correction="Raw P, no adjustment",
-                    notes="Independent sample IDs assumed. Zeros and outliers retained.",
-                    show=show if full else False, close=True, allow_draft_font=allow_draft_font,
-                )
-            finally:
-                plt.close(fig)
-            if full:
-                stats.to_csv(dest / f"{stem}_P.csv", index=False, encoding="utf-8-sig")
-            return qc
+            display_one(fig)
 
         with mpl.rc_context():
             font = ps.set_publication_style()
@@ -1422,131 +1004,20 @@ def _make_cn_toolkit():
                     "text.color": ink,
                 }
             )
-            reports = {"combined": export(list(range(len(names))), dest / stem)}
-            if singles:
-                for i, c in enumerate(names):
-                    label = c or "Composition"
-                    prefix = chr(65 + i) if i < 26 else str(i + 1)
-                    safe = re.sub(r"[^\w-]", "_", label)
-                    reports[label] = export([i], dest / "panels" / f"{prefix}_{safe}")
-        return reports
+            for name in names:
+                draw_panel(name)
 
-
-    # ================================================================
-    # 3. 一行快捷入口（CN 生态位 / 细胞比例通用）
-    # ================================================================
-    def _resolve_observed_groups(obs: pd.DataFrame, group_key: str, preferred_groups=None) -> list[str]:
-        labels = obs[group_key]
-        observed = list(labels.dropna().unique())
-        if isinstance(labels.dtype, pd.CategoricalDtype) and labels.cat.ordered:
-            observed = [g for g in labels.cat.categories if g in observed]
-        names: dict[str, str] = {}
-        for x in observed:
-            label = str(x).strip()
-            names.setdefault(label.casefold(), label)
-        if not preferred_groups:
-            return list(names.values())
-        pref_keys = {g.casefold() for g in preferred_groups}
-        ordered = [names[g.casefold()] for g in preferred_groups if g.casefold() in names]
-        ordered += [name for key, name in names.items() if key not in pref_keys]
-        return ordered
-
-
-    def plot_cn_pairwise(
-        adata_sp,
-        group_key: str = "class",
-        sample_key: str = "orig.ident",
-        cn_key: str = "NICHES",
-        exclude_cn=(),
-        *,
-        preferred_groups=None,
-        min_cells: int = 30,
-        output_root: str | Path | None = None,
-        **plot_options,
-    ) -> dict:
-        """空间 CN 生态位快捷入口。"""
-        obs = getattr(adata_sp, "obs", adata_sp)
-        missing = [k for k in (group_key, sample_key, cn_key) if k not in obs.columns]
-        if missing:
-            raise KeyError(f"缺少列 {missing}")
-        groups = _resolve_observed_groups(obs, group_key, preferred_groups)
-        exclude_list = [] if exclude_cn is None else ([exclude_cn] if isinstance(exclude_cn, str) else list(exclude_cn))
-        removed = sorted({_normalize_feature_name(x, True) for x in exclude_list})
-        suffix = "without_" + "_".join(removed) if removed else "all_CN"
-        tag = re.sub(r"[^\w.-]+", "_", f"{group_key}_{sample_key}_{cn_key}_{suffix}")
-        folder = Path(ps.OUT if output_root is None else output_root) / "04_Niche_abundance_pairwise" / tag
-        result = compare_composition(
-            adata_sp,
-            sample_key=sample_key,
-            group_key=group_key,
-            feature_key=cn_key,
-            group_order=groups,
-            exclude=removed,
-            min_cells=min_cells,
-            min_n=3,
-            permutations=9999,
-            seed=42,
-            normalize_cn=True,
-            output_dir=folder,
-            plot=True,
-            stem="CN_pairwise",
-            **plot_options,
-        )
-        result["output_dir"] = folder.resolve()
-        print("样本量", result["settings"]["n"], "输出目录", result["output_dir"])
-        return result
-
-    return SimpleNamespace(ps=ps, plot_cn_pairwise=plot_cn_pairwise, plot_composition=plot_composition, load_composition=load_composition)
-
-cn = _make_cn_toolkit()
+    result = compare_composition(
+        adata_sp, sample_key="orig.ident", group_key="class", feature_key="NICHES",
+        group_order=CN_GROUPS, exclude=["CN_00"], min_cells=30,
+        min_n=3, permutations=9999, seed=42, normalize_cn=True,
+    )
+    display_panels(result)
+    return result
 # endregion
 
-# %% 3. 核对元数据和配色。只读 obs，保留缺失 Niche 供质控，不改原对象。
-def check_cn_obs(obs):
-    required = ["orig.ident", "class", "NICHES"]
-    missing = [key for key in required if key not in obs]
-    if missing:
-        raise KeyError(f"adata_sp.obs 缺少 {missing}，请先核对 1. create niche.py 的输出。")
-    if "tma_core" in obs:
-        pair = obs[["orig.ident", "tma_core"]].drop_duplicates()
-        if pair.isna().any().any() or pair["orig.ident"].duplicated().any() or pair["tma_core"].duplicated().any():
-            raise ValueError("orig.ident 与 tma_core 并非一一对应，请先确定唯一 core ID。")
-    def labels(key):
-        return {str(x).strip().casefold() for x in obs[key].dropna().unique()}
-    groups = labels("class")
-    if groups != {x.casefold() for x in CN_GROUPS}:
-        raise ValueError(f"class 的实测组别为 {sorted(groups)}，请核对是否为目标肿瘤子集。")
-    niches = labels("NICHES") - {"", "unassigned"}
-    if niches != {x.casefold() for x in CN_KEYS}:
-        raise ValueError(f"NICHES 的实测类别为 {sorted(niches)}，请核对 CN_00 至 CN_07，避免改变分母。")
 
-check_cn_obs(adata_sp.obs)
-_cn_colors = {str(k).strip().casefold(): v for k, v in CN_PALETTE.items()}
-_cn_keys = CN_GROUPS + CN_KEYS[1:]
-cn.ps.load_palette({k: _cn_colors[k.casefold()] for k in _cn_keys if k.casefold() in _cn_colors})
-print("本次配色", cn.ps.resolve_palette(_cn_keys))
-
-# %% 4. 主分析。A 为各 core 百分比的组均值，B–H 每点为一个 core。
-# 先排除 CN_00 和未分配，按每芯 CN_01–07 总细胞数重新计算分母，再做 >=30 筛选。
-# 内部调用统一的 plot_bar 和 plot_boxplot。无需另外调用它们。
-res_cn = cn.plot_cn_pairwise(
-    adata_sp,
-    sample_key="orig.ident", group_key="class", cn_key="NICHES",
-    preferred_groups=CN_GROUPS, exclude_cn=["CN_00"], min_cells=CN_MIN_CELLS,
-    titles={"Stemness": "STEMNESS"}, output_root=CN_ROOT, **CN_LAYOUT,
-)
-cn_dir = res_cn["output_dir"]
-cn_qc = res_cn["qc"]
-print("被排除的 core")
-print(cn_qc.loc[~cn_qc["keep"], ["sample", "group", "denominator"]].to_string(index=False))
-print("保留的 core 数", res_cn["settings"]["n"])
-print("拼图", cn_dir / "figures" / "CN_pairwise.png")
-print("原始 P 值及效应量", cn_dir / "tables" / "pairwise.csv")
-
-# %% 5. 查看结果。A 为 CLR-PERMANOVA，B–H 为双侧 Mann–Whitney U，均为原始 P。
-# 同病例重复取芯及跨组可能影响独立性，按 core 的结果仅作探索性解读。
-print(res_cn["joint"].to_string(index=False))
-print(res_cn["pairwise"].to_string(index=False))
-# 重画时可修改 CN_LAYOUT 后只运行下面一行，无需重算置换检验。
-# cn.plot_composition(res_cn, cn_dir, titles={"Stemness": "STEMNESS"}, stem="CN_pairwise_v2", **dict(CN_LAYOUT, singles=False))
-
+# %% 2. 直接调用。重画时只需运行这里，保留当前内核的 adata_sp 和色表。
+cn_colors = next((globals()[k] for k in ("color_maping", "colormapping", "color_mapping")
+                  if isinstance(globals().get(k), dict)), None)
+res_cn = show_niches(adata_sp, cn_colors)
