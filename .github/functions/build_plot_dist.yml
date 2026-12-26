@@ -1,0 +1,41 @@
+name: Build Standalone Plot Scripts
+
+on:
+  push:
+    paths:
+      - "plot_toolkit/config/**"
+      - "plot_toolkit/py/**"
+      - "plot_toolkit/R/**"
+      - "plot_toolkit/build_dist.py"
+      - ".github/workflows/build_plot_dist.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate standalone dist scripts
+        run: python plot_toolkit/build_dist.py
+
+      - name: Commit updated dist files
+        run: |
+          if [ -n "$(git status --porcelain plot_toolkit/dist)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add plot_toolkit/dist
+            git commit -m "chore(plot_toolkit): auto-rebuild standalone dist scripts"
+            git push
+          else
+            echo "dist 目录无变更，跳过提交。"
+          fi
