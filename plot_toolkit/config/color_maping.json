@@ -45,6 +45,10 @@
   "EC_Lymphatic": "#C7B5E3",
   "EC_Cycling": "#9A41B2",
   "CD4+ Tfh/Tph": "#91BF43",
+  "CN_15": "#D3D6E8",
+  "Up": "#B2182B",
+  "Down": "#2166AC",
+  "NS": "#BDBDBD"
   "CD8+ Tex": "#006D77",
   "CD8+ Tem/Trm": "#1B9E77",
   "Cycling T/NK": "#355C45",
