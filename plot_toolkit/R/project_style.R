@@ -204,7 +204,13 @@ save_pub_fig <- function(plot_obj,
   }
   if (!is.null(ofile) && !grepl("^https?://", ofile)) {
     cand <- file.path(dirname(dirname(normalizePath(ofile))), "config", "color_maping.json")
-    if (file.exists(cand)) load_palette(cand, replace = TRUE)
+    if (file.exists(cand)) {
+      load_palette(cand, replace = TRUE)
+      return(invisible(color_maping))
+    }
+  }
+  if (exists("EMBEDDED_COLOR_MAPPING_JSON", inherits = TRUE)) {
+    load_palette(get("EMBEDDED_COLOR_MAPPING_JSON", inherits = TRUE), replace = TRUE)
   }
 }
 .autoload_r_palette()
