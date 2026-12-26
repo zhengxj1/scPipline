@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""将 plot_toolkit 源码与配置自动拼装为可直接复制粘贴运行的零依赖单文件，输出到 dist/。"""
+"""将 plot_toolkit 源码与配置自动拼装为可直接复制粘贴运行的单文件（仍需相应第三方包），输出到 dist/。"""
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -14,37 +15,38 @@ PY_DIR = ROOT / "py"
 R_DIR = ROOT / "R"
 DIST_DIR = ROOT / "dist"
 
-LOCAL_PY_MODULES = ("project_style", "plot_primitives", "adata_utils")
+LOCAL_PY_MODULES = ("project_style", "plot_primitives", "base")
 
 
 def _clean_py_fragment(text: str, *, strip_autoload: bool = False) -> str:
     """移除文件头编码声明、future 导入与仓库内部模块 import（支持多行括号导入）。"""
     lines = text.splitlines()
-    out: list[str] = []
-    skip_paren_import = False
-    mod_pat = "|".join(LOCAL_PY_MODULES)
-    local_import_re = re.compile(
-        rf"^\s*(?:import\s+(?:{mod_pat})\b|from\s+(?:{mod_pat})\s+import\b)"
-    )
+    # 双模式导入使用 if __package__ 的相对导入和 else 的同目录导入。
+    # 只删由工具库内部导入组成的完整语句，保留第三方依赖和其他条件分支。
+    def local(node):
+        if isinstance(node, ast.Import):
+            return all(n.name in LOCAL_PY_MODULES for n in node.names)
+        if isinstance(node, ast.ImportFrom):
+            if node.module is None:
+                return node.level == 1 and all(n.name in LOCAL_PY_MODULES for n in node.names)
+            return node.module in LOCAL_PY_MODULES
+        return False
 
-    for line in lines:
-        if skip_paren_import:
-            if ")" in line:
-                skip_paren_import = False
-            continue
-        if re.match(r"^\s*#.*coding[:=]\s*[-\w.]+", line):
-            continue
-        if re.match(r"^\s*from\s+__future__\s+import\s+annotations\b", line):
+    skip = set()
+    for node in ast.parse(text).body:
+        imports = (isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                   and node.test.id == "__package__" and all(map(local, node.body + node.orelse)))
+        future = isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        if imports or future or local(node):
+            skip.update(range(node.lineno, node.end_lineno + 1))
+    result = []
+    for number, line in enumerate(lines, 1):
+        if number in skip or re.match(r"^\s*#.*coding[:=]\s*[-\w.]+", line):
             continue
         if strip_autoload and line.strip() == "_autoload_default_palette()":
             continue
-        if local_import_re.match(line):
-            if "(" in line and ")" not in line:
-                skip_paren_import = True
-            continue
-        out.append(line)
-
-    return "\n".join(out).strip()
+        result.append(line)
+    return "\n".join(result).strip()
 
 
 def _py_palette_block(palette: dict[str, str]) -> str:
@@ -113,6 +115,16 @@ def _build_python_bundles(palette: dict[str, str]) -> list[Path]:
     )
     built.append(style_out)
 
+    # base 和各分析单文件共用同一份图形源码。
+    base_sources.append("py/base.py")
+    base_parts.append(_clean_py_fragment((PY_DIR / "base.py").read_text(encoding="utf-8")))
+    base_out = DIST_DIR / "py_base_standalone.py"
+    base_out.write_text(
+        _py_header("Python 通用图形和样式", base_sources) + "\n\n"
+        + "\n\n\n".join(base_parts) + "\n", encoding="utf-8", newline="\n",
+    )
+    built.append(base_out)
+
     # 2. 纯 AnnData 清洗工具单文件
     adata_path = PY_DIR / "adata_utils.py"
     if adata_path.is_file():
@@ -168,7 +180,7 @@ def _r_palette_block(palette: dict[str, str]) -> str:
 def _clean_r_fragment(text: str, *, strip_autoload: bool = False) -> str:
     lines = text.splitlines()
     out: list[str] = []
-    source_style_re = re.compile(r"^\s*source\s*\(.*project_style\.R.*\)\s*$")
+    source_style_re = re.compile(r"^\s*source\s*\(.*(?:project_style|base)\.R.*\)\s*$")
     for line in lines:
         if strip_autoload and line.strip() == ".autoload_r_palette()":
             continue
@@ -208,6 +220,15 @@ def _build_r_bundles(palette: dict[str, str]) -> list[Path]:
         newline="\n",
     )
     built.append(r_out)
+
+    base_sources.append("R/base.R")
+    base_body += "\n\n" + _clean_r_fragment((R_DIR / "base.R").read_text(encoding="utf-8"))
+    base_out = DIST_DIR / "R_base_standalone.R"
+    base_out.write_text(
+        _r_header("R 通用图形和样式", base_sources) + "\n" + base_body + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    built.append(base_out)
 
     # 2. 自动打包所有 R/plot_*.R
     for script in sorted(R_DIR.glob("plot_*.R")):
@@ -397,9 +418,7 @@ def main() -> None:
     palette = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    for old_file in list(DIST_DIR.glob("*.py")) + list(DIST_DIR.glob("*.R")):
-        old_file.unlink()
-
+    # 直接覆盖同名产物，避免误删目录中的手写脚本。重命名时人工核对旧产物。
     built = (
         _build_python_bundles(palette)
         + _build_r_bundles(palette)
