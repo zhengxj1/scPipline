@@ -1119,6 +1119,150 @@ if MAKE_PLOTS_6B:
                 n_not_used=int((~source6.use_for_curve).sum()), n_zero_area=int(source6.area_mm2.eq(0).sum()))
             save_distance_figure(fig, stem6, source6, qc6, combined or (len(panels) % 4 == 1 and page_no == len(panels) - 1))
 
+# %% 6B.11b  不分临床组的密度曲线｜运行 6B.0、6B.10、6B.10a、6B.11 后可直接运行本段
+# 在每个平台内保留每位患者（或每个 core）每带一个观测值，不按 AC、NEC、Stemness 拆分。
+# 直接使用 6B 已保存的样本密度。先合并同一患者各可用芯的计数与面积得到患者密度，再跨患者取中位数。
+# 只读绘图，兼容旧版 6B.11。可用 PLOT_TYPES、PLOT_NICHE6、PLOT_ANNOTATION 和 PROFILE_UNIT6 选择范围。
+if MAKE_PLOTS_6B and globals().get("PLOT_OVERALL6", True):
+    import re
+    from matplotlib.ticker import MaxNLocator
+
+    id_all6 = "patient_id" if PROFILE_UNIT6 == "patient" else "core_uid"
+    label_all6 = "patients" if PROFILE_UNIT6 == "patient" else "cores"
+    key_all6 = ["tech_std", "annotation", "celltype", "band_id"]
+    # dens6 已限定主表范围或指定 Niche。尾带没有真实中点，不进入曲线。
+    raw_all6 = dens6.loc[dens6.main_band & dens6.n_pixels.notna() & dens6.annotation.eq(ann6)
+                         & dens6.celltype.isin(plot_types6)].copy()
+    raw_all6["unit"] = PROFILE_UNIT6  # 保留 group 仅供源数据追溯，不用作汇总、着色或筛选键
+    if (raw_all6[id_all6].astype("string").fillna("").str.strip().eq("").any()
+            or raw_all6.duplicated(key_all6 + [id_all6]).any()):
+        raise ValueError("每个平台、类型和距离带内须有唯一的患者或芯编号，请核对 6B 的密度表")
+    # 面积不足记为缺失。面积达标且细胞数为 0 时，密度 0 是有效观测。
+    raw_all6["curve_density"] = raw_all6.density_cells_mm2.where(raw_all6.use_for_curve)
+    g_all6 = raw_all6.groupby(key_all6, observed=True, sort=True)["curve_density"]
+    profiles_overall6 = g_all6.agg(n_units="size", n="count", median="median")
+    profiles_overall6["q25"] = g_all6.quantile(.25)
+    profiles_overall6["q75"] = g_all6.quantile(.75)
+    profiles_overall6.loc[profiles_overall6.n < 2, ["q25", "q75"]] = np.nan
+    profiles_overall6 = profiles_overall6.reset_index()
+    raw_all6 = raw_all6.merge(profiles_overall6, on=key_all6, how="left", validate="many_to_one")
+    band_all6 = s6["bands"].loc[s6["bands"].main_band, ["band_id","band","lo_um","hi_um","mid_um"]]
+    band_all6 = band_all6.sort_values("band_id").reset_index(drop=True)
+    profiles_overall6 = profiles_overall6.merge(band_all6, on="band_id", how="left", validate="many_to_one")
+    profiles_overall6["unit"] = PROFILE_UNIT6
+    profiles_overall6["scope"] = plot_scope6
+    profiles_overall6["min_band_area_mm2"] = float(s6["min_band_area_mm2"])
+    profiles_overall6["run_id"] = str(s6["run_id"])
+    profiles_overall6["simulated"] = bool(simulated6)
+    stem_all6 = "Fig6B_01b_" + re.sub(r"[^\w-]+", "_", f"{plot_scope6}_{ann6}_{PROFILE_UNIT6}")
+    file_all6 = FIG_DISTANCE / f"{stem_all6}_summary.csv"
+    profiles_overall6.to_csv(file_all6, index=False, na_rep="NA")
+    print("不分组密度汇总", file_all6.resolve())
+    print(profiles_overall6[["tech_std", "celltype", "band", "n", "n_units", "median", "q25", "q75"]]
+          .round(2).to_string(index=False, max_rows=32))
+
+    # 颜色按细胞类型取自 color_maping。不同平台不混合，同一类型在各平台对齐纵轴。
+    palette_all6 = {str(k).strip().casefold(): v for k, v in color_maping.items()}
+    if len(palette_all6) != len(color_maping):
+        raise ValueError("请检查 color_maping 中仅大小写或空白不同的重复键")
+    gsize_all6 = raw_all6.groupby(["celltype","tech_std"], observed=True)["curve_density"].count()
+    panels_all6 = [(ct, tech) for ct in plot_types6 for tech in sorted(raw_all6.tech_std.unique())
+                   if gsize_all6.get((ct,tech), 0) > 0]
+    colors_all6 = {}
+    for ct, tech in panels_all6:
+        value_all6 = palette_all6.get(str(ct).strip().casefold())
+        if not mpl.colors.is_color_like(value_all6):
+            raise KeyError(f"请在 color_maping 补充细胞类型 {ct!r} 的颜色，再运行 6B.11b")
+        colors_all6[ct] = mpl.colors.to_hex(value_all6)
+    if not panels_all6:
+        print("所选范围内没有满足面积要求的密度值，已导出汇总表，跳过绘图。")
+    pages_all6 = [[v] for v in panels_all6] + [panels_all6[i:i+4] for i in range(0, len(panels_all6), 4)
+                                               if len(panels_all6[i:i+4]) > 1]
+    mid_all6 = band_all6.mid_um.to_numpy(float)
+    lo_all6, hi_all6 = float(band_all6.lo_um.iloc[0]), float(band_all6.hi_um.iloc[-1])
+    ticks_all6 = np.unique(np.r_[mid_all6, 0.])
+    with mpl.rc_context(rc_distance6):
+        for page_all6, items_all6 in enumerate(pages_all6):
+            combined_all6 = len(items_all6) > 1
+            cols_all6 = 2 if combined_all6 else 1
+            rows_all6 = (len(items_all6) + cols_all6 - 1) // cols_all6
+            width_all6 = 180 if combined_all6 else 88      # 微调单图与拼版宽度，单位 mm
+            row_h6 = 64.0                                # 微调每行高度，单位 mm
+            height_all6 = rows_all6 * row_h6 + 3 * simulated6
+            pw_all6 = width_all6 / cols_all6
+            fig = plt.figure(figsize=(width_all6 / 25.4, height_all6 / 25.4), layout="none")
+            parts_all6, details_all6 = [], []
+            raster_all6 = sum(int(gsize_all6.get((ct,tech), 0)) for ct,tech in items_all6) > 5000
+            for q, (ct, tech) in enumerate(items_all6):
+                left = (q % cols_all6) * pw_all6 + 15.5
+                ybase = (rows_all6 - 1 - q // cols_all6) * row_h6
+                aw = pw_all6 - 18.5
+                ax = fig.add_axes([left/width_all6, (ybase+16.5)/height_all6, aw/width_all6, 39/height_all6])
+                obs_all6 = raw_all6.loc[raw_all6.celltype.eq(ct) & raw_all6.tech_std.eq(tech)].copy()
+                stats_all6 = profiles_overall6.loc[profiles_overall6.celltype.eq(ct)
+                    & profiles_overall6.tech_std.eq(tech)].set_index("band_id").reindex(band_all6.band_id)
+                n_all6 = stats_all6.n.fillna(0).to_numpy(int)
+                med_all6 = stats_all6["median"].where(n_all6 >= 2).to_numpy(float)
+                pts_all6 = obs_all6.loc[obs_all6.curve_density.notna()]
+                hue_all6 = colors_all6[ct]
+                obs_all6["panel"] = "ABCD"[q]
+                obs_all6["color"] = hue_all6
+                parts_all6.append(obs_all6)
+                details_all6.append(dict(tech_std=str(tech), celltype=str(ct), n=n_all6.tolist(),
+                                         color=hue_all6, n_distinct=int(pts_all6[id_all6].nunique())))
+                # 每个点都是一个有效样本，横轴严格位于带中点。n=1 只画点，n=0 断线。
+                ax.axvline(0, color="#676767", ls=(0,(3,2.4)), lw=.35, zorder=0)
+                ax.fill_between(mid_all6, stats_all6.q25.to_numpy(float), stats_all6.q75.to_numpy(float),
+                                color=hue_all6, alpha=.18, lw=0, zorder=1)
+                ax.scatter(pts_all6.mid_um, pts_all6.curve_density, s=6, color=hue_all6, alpha=.44,
+                           lw=0, clip_on=False, rasterized=raster_all6, zorder=2)
+                ax.plot(mid_all6, med_all6, "o-", lw=1, ms=3.5, color=hue_all6, mec="#303030",
+                        mew=.25, solid_capstyle="round", clip_on=False, zorder=3)
+                peak_all6 = float(raw_all6.loc[raw_all6.celltype.eq(ct), "curve_density"].max())
+                peak_all6 = peak_all6 if peak_all6 > 0 else 1.
+                ax.set(xlim=(lo_all6, hi_all6), ylim=(-.035*peak_all6, 1.08*peak_all6),
+                       xlabel="Signed distance to nest boundary (µm)", ylabel="Cell density (cells/mm²)")
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=4, min_n_ticks=2))
+                space_all6 = aw/(hi_all6-lo_all6)
+                exact_all6 = (len(mid_all6) <= 10 and np.diff(ticks_all6).min()*space_all6 >= 3.35
+                             and (mid_all6[0]-lo_all6)*space_all6 >= 3.0
+                             and (hi_all6-mid_all6[-1])*space_all6 >= 2.5)
+                if exact_all6:
+                    ax.set_xticks(ticks_all6)
+                else:
+                    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                title_y = (ybase+row_h6-1.6)/height_all6
+                if combined_all6:
+                    fig.text((left-14.5)/width_all6, title_y, "ABCD"[q], va="top", fontsize=8.5, weight="bold")
+                fig.text(left/width_all6, title_y, str(ct).replace("_", " "), fontsize=7.5, weight="bold", va="top")
+                caption_all6 = {"cosmx":"CosMx","xenium":"Xenium"}.get(str(tech).lower(), str(tech))
+                caption_all6 += "  ·  All " + label_all6
+                if plot_scope6 != "all_tissue":
+                    caption_all6 += "  ·  " + str(plot_scope6)
+                fig.text((left+aw)/width_all6, title_y, caption_all6, fontsize=6.5, va="top", ha="right", color="#474747")
+                ny = (ybase+3.1)/height_all6
+                if exact_all6:
+                    fig.text((left-2.5)/width_all6, ny, "n", ha="right", va="center", fontsize=6.5, style="italic")
+                    for x, count in zip(mid_all6, n_all6):
+                        fig.text((left+aw*(x-lo_all6)/(hi_all6-lo_all6))/width_all6, ny, str(count),
+                                 fontsize=6.3, ha="center", va="center", color="#202020" if count else "#808080")
+                else:
+                    fig.text((left+aw/2)/width_all6, ny, f"n = {n_all6.min()}–{n_all6.max()} {label_all6} per band",
+                             va="center", ha="center", fontsize=6.3)
+            src_all6 = pd.concat(parts_all6, ignore_index=True)
+            src_all6 = src_all6[[k for k in ["panel","tech_std","unit","patient_id","core_uid","core_id","n_cores","group",
+                "scope","niche","annotation","celltype","color","band_id","band","lo_um","hi_um","mid_um","n_pixels",
+                "area_mm2","n_cells","density_cells_mm2","use_for_curve","curve_density","n","n_units","median","q25","q75"]
+                if k in src_all6]]
+            tag_all6 = (f"page{page_all6-len(panels_all6)+1:02d}_all" if combined_all6
+                        else f"{page_all6+1:02d}_{items_all6[0][1]}_{items_all6[0][0]}")
+            name_all6 = stem_all6 + "_" + re.sub(r"[^\w-]+", "_", tag_all6)
+            qc_all6 = dict(unit=PROFILE_UNIT6, scope=plot_scope6, annotation=ann6, panels=details_all6,
+                group_by_clinical_class=False, rasterized_points=raster_all6, mid_um=mid_all6.tolist(), min_band_area_mm2=float(s6["min_band_area_mm2"]),
+                encoding="One dot per eligible unit. Median and IQR across units for n >= 2. No smoothing or gap filling.",
+                n_not_used=int((~src_all6.use_for_curve).sum()), n_zero_area=int(src_all6.area_mm2.eq(0).sum()))
+            save_distance_figure(fig, name_all6, src_all6, qc_all6,
+                combined_all6 or (len(panels_all6) % 4 == 1 and page_all6 == len(panels_all6)-1))
 
 # %% 6B.12  准备空间图｜读取指定分区的像素、质心、癌巢轮廓及已保存分带
 if MAKE_PLOTS_6B:
