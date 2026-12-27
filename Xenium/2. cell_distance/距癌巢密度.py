@@ -1264,6 +1264,171 @@ if MAKE_PLOTS_6B and globals().get("PLOT_OVERALL6", True):
             save_distance_figure(fig, name_all6, src_all6, qc_all6,
                 combined_all6 or (len(panels_all6) % 4 == 1 and page_all6 == len(panels_all6)-1))
 
+# %% 6B.11c  不分临床组｜多种细胞在同一坐标轴上的绝对密度曲线
+# 放在 6B.11b 后、6B.12 前。已有 6B 结果时只需先运行 6B.0、6B.10、6B.10a、6B.11。
+# 只改下列参数时直接重跑本格。使用 6B.11 已选的患者/core 层级与组织/Niche 范围。
+PLOT_OVERLAY6 = True
+OVERLAY_TYPES6 = ["myoCAF", "iCAF"]   # 按图例顺序指定同一注释层级内的类型，可增加，例如 "T_cell"
+OVERLAY_POINTS6 = True                # 每个浅色点为一个有效患者或 core，横坐标为真实带中点
+OVERLAY_IQR6 = True                   # 阴影为第 25–75 百分位数。曲线较多时可关闭
+
+if MAKE_PLOTS_6B and PLOT_OVERLAY6:
+    import re
+    from matplotlib.ticker import MaxNLocator
+
+    # dens6 已限定组织范围。类型名单可独立于 6B.11a/b 的 PLOT_TYPES，沿用 6B.11 的注释层级 ann6。
+    types_cmp6 = [OVERLAY_TYPES6] if isinstance(OVERLAY_TYPES6, str) else list(OVERLAY_TYPES6)
+    types_cmp6 = [str(t).strip() for t in types_cmp6]
+    if not types_cmp6 or not all(types_cmp6) or len({t.casefold() for t in types_cmp6}) != len(types_cmp6):
+        raise ValueError("OVERLAY_TYPES6 需要非空且不重复的细胞类型")
+    available_cmp6 = dens6.loc[dens6.annotation.eq(ann6), "celltype"].drop_duplicates().tolist()
+    missing_cmp6 = [t for t in types_cmp6 if t not in available_cmp6]
+    if missing_cmp6:
+        raise ValueError(f"{ann6} 缺少 {missing_cmp6}。可选 {available_cmp6}。如需换层级，改 PLOT_ANNOTATION 后重跑 6B.11")
+    palette_cmp6 = {str(k).strip().casefold(): v for k,v in color_maping.items()}
+    if len(palette_cmp6) != len(color_maping):
+        raise ValueError("color_maping 中有仅大小写或空白不同的重复键")
+    colors_cmp6 = {}
+    for ct6 in types_cmp6:
+        hue6 = palette_cmp6.get(ct6.casefold())
+        if not mpl.colors.is_color_like(hue6):
+            raise KeyError(f"请在 color_maping 中补充 {ct6!r} 的颜色")
+        colors_cmp6[ct6] = mpl.colors.to_hex(hue6)
+
+    # 只读已经按单位汇总的密度。原表中每个单位、类型、带各有一行，包括真实的零计数。
+    id_cmp6 = "patient_id" if PROFILE_UNIT6 == "patient" else "core_uid"
+    unit_cmp6 = "patients" if PROFILE_UNIT6 == "patient" else "cores"
+    raw_cmp6 = dens6.loc[dens6.main_band & dens6.n_pixels.notna() & dens6.annotation.eq(ann6)
+                         & dens6.celltype.isin(types_cmp6)].copy()
+    sample_cmp6 = ["tech_std", id_cmp6, "band_id"]
+    if (raw_cmp6[id_cmp6].astype("string").fillna("").str.strip().eq("").any()
+            or raw_cmp6.duplicated(sample_cmp6 + ["celltype"]).any()):
+        raise ValueError("同一平台的每个类型、单位和距离带应只有一个观测，请核对 6B 表")
+    align_cmp6 = raw_cmp6.groupby(sample_cmp6, observed=True).agg(
+        n_types=("celltype","nunique"), n_pixels=("n_pixels","nunique"),
+        n_areas=("area_mm2","nunique"), n_flags=("use_for_curve","nunique"))
+    if (align_cmp6.n_types.ne(len(types_cmp6)) | align_cmp6.n_pixels.ne(1)
+            | align_cmp6.n_areas.ne(1) | align_cmp6.n_flags.ne(1)).any():
+        raise ValueError("所选细胞类型的样本、面积或分带资格不一致，请核对 6B 的密度表")
+    raw_cmp6["curve_density"] = raw_cmp6.density_cells_mm2.where(raw_cmp6.use_for_curve)
+    if not np.isfinite(raw_cmp6.loc[raw_cmp6.use_for_curve, "curve_density"].to_numpy(float)).all():
+        raise ValueError("合格面积下出现缺失或无穷密度，请核对 6B 表")
+    raw_cmp6["unit"] = PROFILE_UNIT6
+    raw_cmp6["color"] = raw_cmp6.celltype.astype(object).map(colors_cmp6)
+
+    # 和 6B.11b 相同，每位患者在每个带只贡献一次。按平台、类型、带汇总，忽略临床组。
+    keys_cmp6 = ["tech_std", "celltype", "band_id"]
+    g_cmp6 = raw_cmp6.groupby(keys_cmp6, observed=True, sort=True)["curve_density"]
+    profiles_overlay6 = g_cmp6.agg(n_units="size", n="count", median="median")
+    profiles_overlay6["q25"] = g_cmp6.quantile(.25)
+    profiles_overlay6["q75"] = g_cmp6.quantile(.75)
+    profiles_overlay6.loc[profiles_overlay6.n < 2, ["q25","q75"]] = np.nan
+    profiles_overlay6 = profiles_overlay6.reset_index()
+    raw_cmp6 = raw_cmp6.merge(profiles_overlay6, on=keys_cmp6, how="left", validate="many_to_one")
+    bands_cmp6 = s6["bands"].loc[s6["bands"].main_band, ["band_id","band","lo_um","hi_um","mid_um"]].sort_values("band_id")
+    profiles_overlay6 = profiles_overlay6.merge(bands_cmp6, on="band_id", how="left", validate="many_to_one")
+    profiles_overlay6 = profiles_overlay6.assign(annotation=ann6, unit=PROFILE_UNIT6, scope=plot_scope6,
+        run_id=str(s6["run_id"]), simulated=bool(simulated6), min_band_area_mm2=float(s6["min_band_area_mm2"]))
+    x_cmp6 = bands_cmp6.mid_um.to_numpy(float)
+    xmin6, xmax6 = float(bands_cmp6.lo_um.iloc[0]), float(bands_cmp6.hi_um.iloc[-1])
+    # 文件名含范围、注释层级、单位与细胞类型，相同选择可重复覆盖。
+    tag_cmp6 = re.sub(r"[^\w-]+", "_", "_".join([str(plot_scope6), str(ann6), PROFILE_UNIT6, *types_cmp6]))
+    if len(tag_cmp6) > 105:
+        from hashlib import sha256
+        tag_cmp6 = tag_cmp6[:88] + "_" + sha256(tag_cmp6.encode()).hexdigest()[:10]
+    stem_cmp6 = "Fig6B_01c_" + tag_cmp6
+    profiles_overlay6.to_csv(FIG_DISTANCE / (stem_cmp6+"_summary.csv"), index=False, na_rep="NA")
+    print("叠加曲线", plot_scope6, ann6, PROFILE_UNIT6, types_cmp6, "输出", FIG_DISTANCE.resolve())
+    print(profiles_overlay6[["tech_std","celltype","band","n","median","q25","q75"]].round(2).to_string(index=False,max_rows=36))
+    if not raw_cmp6.curve_density.notna().any():
+        print("所选范围没有达到面积门槛的主带，已保存汇总表。")
+
+    # 同一平台的一张图共用绝对密度纵轴。区分类型同时使用项目颜色、点形及线型。
+    marks_cmp6 = ["o","^","s","D","v","P","X"]
+    lines_cmp6 = ["-", (0,(3,1.4)), (0,(1,1.2)), (0,(4,1.3,1,1.3))]
+    with mpl.rc_context(rc_distance6):
+        for tech6, sub_cmp6 in raw_cmp6.groupby("tech_std", observed=True, sort=True):
+            if not sub_cmp6.curve_density.notna().any():
+                print(tech6, "没有达到面积门槛的主带，跳过该平台")
+                continue
+            # 微调入口。单栏 88 mm，细胞类型多或名称较长时自动加宽。图例与图体分开。
+            wide_cmp6 = len(types_cmp6) > 4 or max(map(len, types_cmp6)) > 16
+            w_cmp6 = 180 if wide_cmp6 else 88
+            ncol_cmp6 = min(len(types_cmp6), max(1, int((w_cmp6-8)/(10+1.25*max(map(len,types_cmp6))))))
+            rows_cmp6 = (len(types_cmp6)+ncol_cmp6-1)//ncol_cmp6
+            ncol_cmp6 = (len(types_cmp6)+rows_cmp6-1)//rows_cmp6
+            h_cmp6 = 62 + 4.2 * rows_cmp6 + 3 * simulated6
+            left_cmp6, bottom_cmp6 = 15.5, 15.5
+            aw_cmp6 = w_cmp6-left_cmp6-3.5
+            fig = plt.figure(figsize=(w_cmp6/25.4,h_cmp6/25.4), layout="none")
+            ax = fig.add_axes([left_cmp6/w_cmp6, bottom_cmp6/h_cmp6, aw_cmp6/w_cmp6, 39/h_cmp6])
+            ax.axvline(0, color="#656565", lw=.35, ls=(0,(3,2.4)), zorder=0)
+            handles_cmp6, details_cmp6 = [], []
+            raster_cmp6 = int(sub_cmp6.curve_density.count()) > 5000
+            for j6, ct6 in enumerate(types_cmp6):
+                d6c = sub_cmp6.loc[sub_cmp6.celltype.eq(ct6)]
+                st6c = d6c.drop_duplicates("band_id").set_index("band_id").reindex(bands_cmp6.band_id)
+                n6c = st6c.n.fillna(0).to_numpy(int)
+                med6c = st6c["median"].where(n6c >= 2).to_numpy(float)
+                c6c, mk6c, ls6c = colors_cmp6[ct6], marks_cmp6[j6 % len(marks_cmp6)], lines_cmp6[j6 % len(lines_cmp6)]
+                if OVERLAY_IQR6:
+                    q1_6c, q3_6c = st6c.q25.to_numpy(float), st6c.q75.to_numpy(float)
+                    ax.fill_between(x_cmp6, q1_6c, q3_6c, color=c6c, alpha=.13, lw=0, zorder=1)
+                    # 孤立的有效带无法形成阴影，改用竖线表示同一 IQR。
+                    ok6c = n6c >= 2
+                    isolated6c = ok6c & ~np.r_[False,ok6c[:-1]] & ~np.r_[ok6c[1:],False]
+                    if isolated6c.any():
+                        ax.vlines(x_cmp6[isolated6c], q1_6c[isolated6c], q3_6c[isolated6c],
+                                  color=c6c, lw=.8, alpha=.65, zorder=1)
+                # n=1 始终显示单个真实点。n=0 断线，不跨缺失带插补。
+                pts6c = d6c.loc[d6c.curve_density.notna() & (bool(OVERLAY_POINTS6) | d6c.n.eq(1))]
+                ax.scatter(pts6c.mid_um, pts6c.curve_density, s=6.5, marker=mk6c, color=c6c,
+                           alpha=.34, lw=0, clip_on=False, rasterized=raster_cmp6, zorder=2)
+                line6c, = ax.plot(x_cmp6, med6c, color=c6c, marker=mk6c, ls=ls6c, lw=1.05, ms=3.7,
+                                 mec="#242424", mew=.25, clip_on=False, label=ct6, zorder=3)
+                handles_cmp6.append(line6c)
+                details_cmp6.append(dict(celltype=ct6, color=c6c, marker=mk6c, linestyle=ls6c,
+                    n=n6c.tolist(), n_distinct=int(d6c.loc[d6c.curve_density.notna(),id_cmp6].nunique())))
+            fig.legend(handles=handles_cmp6, loc="lower center", bbox_to_anchor=(.5,55.5/h_cmp6),
+                       ncol=ncol_cmp6, borderaxespad=0, borderpad=0, columnspacing=1.5, handlelength=2.2,
+                       handletextpad=.5, fontsize=6.5)
+            platform6c = {"xenium":"Xenium", "cosmx":"CosMx"}.get(str(tech6).lower(), str(tech6))
+            scope6c = "" if plot_scope6 == "all_tissue" else "  ·  " + str(plot_scope6)
+            fig.text(.5,(h_cmp6-1.1-3*simulated6)/h_cmp6, platform6c+"  ·  All "+unit_cmp6+scope6c,
+                     fontsize=6.5, color="#474747", va="top", ha="center")
+            peak6c = float(sub_cmp6.curve_density.max()) or 1.
+            ax.set(xlim=(xmin6,xmax6), ylim=(-.035*peak6c,1.07*peak6c),
+                   xlabel="Signed distance to nest boundary (µm)", ylabel="Cell density (cells/mm²)")
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=4,min_n_ticks=2))
+            ticks6c = np.unique(np.r_[x_cmp6,0.])
+            dx6c = aw_cmp6/(xmax6-xmin6)
+            exact6c = (len(x_cmp6) <= 10 and (len(ticks6c) == 1 or np.diff(ticks6c).min()*dx6c >= 3.35)
+                        and min(x_cmp6[0]-xmin6,xmax6-x_cmp6[-1])*dx6c >= 3)
+            # 所有类型先核对单位、面积及有效性，故可共用一行逐带 n。
+            if exact6c:
+                ax.set_xticks(ticks6c)
+                fig.text((left_cmp6-2.5)/w_cmp6,3.2/h_cmp6,"n",fontsize=6.5,style="italic",ha="right",va="center")
+                for mid6c, nv6c in zip(x_cmp6,n6c):
+                    fig.text((left_cmp6+(mid6c-xmin6)*dx6c)/w_cmp6,3.2/h_cmp6,str(nv6c),
+                             fontsize=6.3,ha="center",va="center")
+            else:
+                ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                n_label6c = str(n6c.min()) if n6c.min() == n6c.max() else f"{n6c.min()}–{n6c.max()}"
+                fig.text(.5,3.2/h_cmp6,f"n = {n_label6c} {unit_cmp6} per band",
+                         fontsize=6.3,ha="center",va="center")
+            src6c = sub_cmp6[[k for k in ["tech_std","unit","patient_id","core_uid","n_cores","group","scope","niche",
+                "annotation","celltype","color","band_id","band","lo_um","hi_um","mid_um","n_pixels","area_mm2",
+                "n_cells","density_cells_mm2","use_for_curve","curve_density","n","n_units","median","q25","q75"]
+                if k in sub_cmp6]].copy()
+            src6c["point_shown"] = src6c.curve_density.notna() & (bool(OVERLAY_POINTS6) | src6c.n.eq(1))
+            src6c["line_shown"] = src6c.n.ge(2)
+            qc6c = dict(unit=PROFILE_UNIT6, scope=plot_scope6, annotation=ann6, tech_std=str(tech6),
+                group_by_clinical_class=False, celltypes=details_cmp6, mid_um=x_cmp6.tolist(),
+                min_band_area_mm2=float(s6["min_band_area_mm2"]), show_iqr=bool(OVERLAY_IQR6),
+                show_points=bool(OVERLAY_POINTS6), rasterized_points=raster_cmp6, n_not_used=int((~src6c.use_for_curve).sum()),
+                encoding="Shared axes. One density per unit and band. Median and optional IQR for n >= 2. No smoothing.")
+            save_distance_figure(fig, stem_cmp6+"_"+re.sub(r"[^\w-]+","_",str(tech6)), src6c, qc6c, True)
+
 # %% 6B.12  准备空间图｜读取指定分区的像素、质心、癌巢轮廓及已保存分带
 if MAKE_PLOTS_6B:
     from matplotlib.collections import LineCollection
