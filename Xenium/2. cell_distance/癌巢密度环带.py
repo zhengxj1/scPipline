@@ -22,12 +22,17 @@ UPDATE_MAIN_6B = True        # False 仅更新历史与内存，根目录文件�
 # latest_6B.txt 仅记录子目录名。其他小节更新根目录通用文件后，也能直接定位最近一轮 6B。
 
 # ③ 分带与汇总。以下设置影响计算，修改后请从 6B.0 重新执行。
-BAND_EDGES_UM = np.array([-100, -50, -20, 0, 20, 50, 100], dtype=float)  # 例 np.arange(-100, 101, 10)
+BAND_EDGES_UM = np.array(
+    [-200, -100, -50, -20, 0, 20, 50, 100, 200, 500], dtype=float
+)  # µm。只改此处即可调整像素和细胞共用的分带。调整后重跑 6B.0–6B.9。
 MIN_BAND_AREA_MM2 = 0.001    # ≥ 此值且面积 > 0 才用于曲线，所有原始面积、计数及可定义密度均保留
 PROFILE_NICHE = None         # None 全部可测组织。例 "CN_01" 仅限制主表的分子和分母。所有 Niche 交集另存
 CELLTYPE_KEYS = None         # 自动统计 celltype 和已有的 cellanno_l2。也可填 ["celltype"] 或增补其他注释列
 PROFILE_UNIT = None          # 有患者编号时用 "patient"。均缺失时用 "core"。也可明确指定二者之一
-# 负值为癌巢内，正值为间质。默认 6 个主带左闭右开，最后一带 [50,100]。另存 <−100 和 >100 两端。
+# 负值为癌巢内，正值为间质。当前 9 个主带，间距不等，曲线用真实带中点。
+# 癌巢内   [-200,-100)  [-100,-50)  [-50,-20)  [-20,0)
+# 癌巢外   [0,20)  [20,50)  [50,100)  [100,200)  [200,500]
+# +100 归入 [100,200)，+200 和 +500 均归入 [200,500]。另存 <−200 与 >500 两尾，不纳入主曲线。
 # 面积 = 有效像素数 × 4A 单像素面积。密度 = 本带该类细胞数 / 同一范围的有效面积（cells/mm²）。
 # 有面积且该类型计数为 0 时密度为 0。无面积时密度为 NA。不可测距的组织不进入任何分带。
 # 平台内分别合并同一患者各可用 core 的计数及面积，再相除。不同注释层级分开统计。
@@ -46,7 +51,7 @@ PLOT_ANNOTATION = None       # 自动优先 cellanno_l2 中的 CAF 亚型，否�
 PLOT_TYPES = None            # 默认优先 myoCAF、iCAF 细分注释，否则展示主注释各类型。示例 ["T_cell"]
 GROUP_ORDER = ["AC", "NEC", "Stemness"]
 SHOW_PART6 = None            # 空间图分区，如 "P000001"。默认选可测距分区中癌巢像素最多的一张
-LIMIT6 = 100.0               # 连续图色标范围 ±µm，只影响 Fig6B_02 的显示
+LIMIT6 = float(np.max(np.abs(BAND_EDGES_UM)))  # Fig6B_02 用零中心对称色标，当前 ±500 µm。仅影响连续图
 FADE_FAR6 = True             # True 将超范围像素、细胞显示为灰色，False 截到两端颜色
 POINT_SIZE6 = None           # 空间细胞点面积 pt²，None 按细胞数调整
 # 空间图始终展示整个选中分区。PLOT_NICHE6 只影响曲线。真实像素距离与细胞距离不截断。
@@ -54,7 +59,7 @@ POINT_SIZE6 = None           # 空间细胞点面积 pt²，None 按细胞数调
 # ⑤ 只读查看。计算新一轮时保持 VIEW_H5AD_6B = None。可指定任何一轮历史文件来重绘和查表。
 VIEW_H5AD_6B = None
 VIEW_TABLES6B = ("bands", "core_bands", "patient_density", "profile_n")  # 可加 "patient_niche_density" 等
-VIEW_ROWS_6B = 8
+VIEW_ROWS_6B = len(BAND_EDGES_UM) + 1  # 默认可同时查看 9 个主带和两个尾带
 
 # ── 分析内容及存储位置 ───────────────────────────────────────────────────
 # 6B.1–2      检查批次编号、坐标、Niche、分区、注释及患者身份。
@@ -70,6 +75,7 @@ VIEW_ROWS_6B = 8
 # 6B.10–10a   恢复 color_maping、准备输出和质检。Arial / Helvetica 缺失时保存至 figures_draft。
 # 6B.11–11a   Fig6B_01  各细胞类型随距离变化的密度曲线，单图及每页至多 4 图的拼版。
 #                      点为样本，n≥2 显示组中位数及四分位区间。无平滑或跨缺失带插值，无组间检验。
+# 6B.11b–11c  不分临床组的密度曲线，含 myoCAF 与 iCAF 同图比较。沿用已存主带。
 # 6B.12–12a   Fig6B_02  同一分区的像素距离图、细胞质心距离图与双图拼版，叠加 5A 癌巢轮廓。
 # 6B.12b      Fig6B_03  距离带空间图，保留两端尾带，按真实分带显示。分带很细时图例仅标部分端点。
 print("主输入", INPUT_H5AD if INPUT_H5AD is not None else
@@ -460,7 +466,7 @@ partition_density, core_density, patient_density = [
 print("各注释分别计算", CELLTYPE_KEYS, "平台内患者数", len(patient_meta), "主带+尾部", B)
 
 
-# 与原稿同名的 spot_bands 只列六个主带（带宽可改），每行一个 core × 分带。
+# 与原稿同名的 spot_bands 仅列主带（带宽可改），每行一个 core × 分带。
 # 若有原稿 CAF 亚型，另保留原列名。其余类型从长表随取，避免不同注释层级同名。
 spot_bands = core_bands.loc[core_bands.main_band].copy()
 spot_bands["orig.ident"] = spot_bands.sample_std
@@ -822,6 +828,9 @@ if MAKE_PLOTS_6B:
             or plot_n6 != s6["partition_qc"]["n_input"].sum()):
         raise ValueError("请使用同一轮未筛选的 4B、5A、5B、6A 和 6B 结果")
     plotcfg6 = json.loads(s6["manifest_json"])
+    print("本次绘图使用的已存分带端点 µm", np.asarray(s6["band_edges_um"]))
+    if not np.array_equal(s6["band_edges_um"], BAND_EDGES_UM):
+        warnings.warn("已存结果与 6B.0 设置的切点不同。本次按存档绘图。若要使用新分带，请先运行 6B.0–6B.9")
     simulated6 = bool(SIMULATED6 or plotcfg6.get("simulated", False))
     if not globals().get("color_maping"):
         color_maping = (plotcfg6.get("color_maping") or json.loads(regions6["manifest_json"]).get("color_maping")
@@ -1058,14 +1067,14 @@ if MAKE_PLOTS_6B:
                 fig.text((left6 + aw6) / width6, (y0 + ph6 - 1.8) / height6, ttl, ha="right", va="top", fontsize=6.5, color="#474747")
                 ax.axvline(0, color="#676767", ls=(0, (3, 2.4)), lw=.35, zorder=0)
                 ax.set_xlim(lo6, hi6)
-                # 默认六带使用真实中点刻度和逐带 n。更细的分带使用稀疏刻度，精确 n 仍见 CSV。
+                # 距离中点间距足够时逐带标 n，密集时横轴用稀疏刻度，精确 n 仍见 CSV。
                 ticks6 = np.sort(np.r_[mid6, 0.])
                 exact6 = (len(mid6) <= 10 and np.diff(ticks6).min() * aw6 / span6 >= 3.35
                           and (mid6[0] - lo6) * aw6 / span6 >= 5)
                 if exact6:
                     ax.set_xticks(ticks6)
                 else:
-                    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                    ax.xaxis.set_major_locator(MaxNLocator(nbins=7))
                 ax.set_xlabel("Signed distance to nest boundary (µm)", labelpad=2)
                 ax.set_ylabel("Cell density (cells/mm²)", labelpad=2)
                 ax.tick_params(pad=1.8)
@@ -1230,7 +1239,7 @@ if MAKE_PLOTS_6B and globals().get("PLOT_OVERALL6", True):
                 if exact_all6:
                     ax.set_xticks(ticks_all6)
                 else:
-                    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                    ax.xaxis.set_major_locator(MaxNLocator(nbins=7))
                 title_y = (ybase+row_h6-1.6)/height_all6
                 if combined_all6:
                     fig.text((left-14.5)/width_all6, title_y, "ABCD"[q], va="top", fontsize=8.5, weight="bold")
@@ -1412,7 +1421,7 @@ if MAKE_PLOTS_6B and PLOT_OVERLAY6:
                     fig.text((left_cmp6+(mid6c-xmin6)*dx6c)/w_cmp6,3.2/h_cmp6,str(nv6c),
                              fontsize=6.3,ha="center",va="center")
             else:
-                ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+                ax.xaxis.set_major_locator(MaxNLocator(nbins=7))
                 n_label6c = str(n6c.min()) if n6c.min() == n6c.max() else f"{n6c.min()}–{n6c.max()}"
                 fig.text(.5,3.2/h_cmp6,f"n = {n_label6c} {unit_cmp6} per band",
                          fontsize=6.3,ha="center",va="center")
@@ -1632,7 +1641,7 @@ if MAKE_PLOTS_6B and SHOW_PART6 is not None:
         # 优先两端及 0，细分带避免长标签重叠。
         tick_i6 = [0, len(label_edges6) - 1]
         for i6 in [int(np.searchsorted(label_edges6, 0)), *edge_i6.tolist()]:
-            if all(abs(i6 - j6) * 76 / nband6 >= 7 for j6 in tick_i6):
+            if all(abs(i6 - j6) * 76 / nband6 >= 6.5 for j6 in tick_i6):  # 当前色条可显示全部 10 个切点
                 tick_i6.append(i6)
         tick_i6.sort()
         cb = fig.colorbar(mpl.cm.ScalarMappable(norm=band_norm6, cmap=band_cmap6), cax=cax,
