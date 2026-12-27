@@ -11,7 +11,7 @@ GRID_INPUT_4B = None     # 独立网格文件，仅当注释对象与 4A 底图�
 
 # ② 输出。每轮建立独立历史目录，两个根目录文件分别用于通用续跑和固定回到 4B。
 OUT_M4 = OUT / "03_Spatial_grid"
-GRID_FILE_B_LATEST = OUT / "adata_sp_4B.h5ad"
+GRID_FILE_B_LATEST = OUT / "adata_sp.h5ad"
 UPDATE_MAIN_4B = True    # True 同步覆盖 MAIN_H5AD。若要保留其当前内容，改成 False
 # 本轮 OUT_GRID 下保留 tumor_spatial_grid.h5ad、maps/、8 张结果表、分区索引、参数和图件。
 
