@@ -1,0 +1,64 @@
+# ============================================================
+# CNV 正常参考细胞选择与外部对照兜底配置 (config.yaml)
+# ============================================================
+reference:
+  # Seurat metadata 中存放细胞类型的列名
+  celltype_col: "celltypes" "level1" "level2" 
+
+  # 筛选策略：
+  #   "whitelist_first" : 优先匹配白名单；若当前样本未命中，则回退至黑名单排除
+  #   "whitelist_only"  : 仅使用白名单（更严格，未命中则直接触发外部参考池）
+  #   "blacklist_only"  : 忽略白名单，直接排除黑名单关键词
+  strategy: "whitelist_first"
+
+  # 1. 正常二倍体参考细胞白名单（不区分大小写，支持正则）
+  # 优先保留稳定二倍体的免疫/内皮细胞；留空 [] 则自动走黑名单模式
+  whitelist_patterns:
+    - "^T[_ /]?cell"
+    - "^T/NK"
+    - "^CD4"
+    - "^CD8"
+    - "^NK"
+    - "^B[_ ]?cell"
+    - "^Plasma"
+    - "^Myeloid"
+    - "^Macrophage"
+    - "^Monocyte"
+    - "^DC$"
+    - "^Mast"
+    - "^Endothelial"
+    - "^Fibroblast"
+    - "^Pericyte"
+    - "^SMC$"
+
+  # 2. 恶性/待测/不确定细胞黑名单关键词（不区分大小写，正则）
+  # 无论采用哪种策略，命中黑名单的细胞群均强制排除出参考集
+  bad_patterns:
+    - "tumor"
+    - "cancer"
+    - "malignant"
+    - "carcinoma"
+    - "epi"
+    - "epithelial"
+    - "neuroendocrine"
+    - "nec"
+    - "adenocarcinoma"
+    - "cycling"
+    - "prolif"
+    - "unknown"
+    - "unassigned"
+    - "doublet"
+    - "low[_ ]?quality"
+
+  # 3. 数量阈值与下采样控制
+  min_cells_per_ref_type: 10     # 单个参考细胞群至少需要的细胞数（防止 InferCNV 报错）
+  min_internal_ref_cells: 100    # 本样本参考细胞总数低于此值时，触发外部对照池
+  max_ref_cells_total: 2000      # 参考细胞过多时按群分层下采样上限（控内存与耗时）
+
+  # 4. 纯肿瘤/正常细胞不足时的外部对照池设置
+  external_ref:
+    enabled: true
+    n_cells: 500                 # 从其他样本正常细胞中抽样拼入的参考细胞数
+    prefer_same_batch: true      # 优先从同批次样本抽样（无批次列时自动全队列抽样）
+    batch_col: "batch"
+    seed: 42
