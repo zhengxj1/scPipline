@@ -38,7 +38,7 @@
 
 4. **标准化单样本输出与全队列汇总（Step 3: `scripts/03_merge_cnv_results.R`）**
    - 每个工具在各自脚本末尾都必须额外输出一份统一格式的轻量标准表 `{tool}_standardized.tsv.gz`，至少包含：`cell_id, sample_id, tool, ref_source, cnv_score, cnv_call, extra_info`，且已剔除 `is_external_ref == TRUE` 的外部参考细胞。
-   - 编写汇总规则 `merge_all`，将 100 个样本所有已运行工具的结果按 `cell_id` 宽表合并为 `results/summary/all_samples_cnv_merged.tsv.gz`（可直接 `left_join` 回 Seurat/AnnData），并输出按样本统计各工具恶性比例与一致性的 `results/summary/sample_cnv_qc_summary.tsv`。
+   - 编写汇总规则 `merge_all`，将样本所有已运行工具的结果按 `cell_id` 宽表合并为 `results/summary/all_samples_cnv_merged.tsv.gz`（可直接 `left_join` 回 Seurat/AnnData），并输出按样本统计各工具恶性比例与一致性的 `results/summary/sample_cnv_qc_summary.tsv`。
 
 ### 二、工程与仓库规范要求
 
@@ -58,5 +58,3 @@
 - BAM 目录命名方式：`[如 bam_dir/{sample}.bam 或提供一张 sample_bam_map.tsv]`
 - Numbat 参考文件位置（gmap / snpvcf / paneldir）：`[填写路径，或先在 config 留占位符]`
 
-以下是我的现有草稿代码供参考和重构：
-[在此粘贴你刚才提供的 R 脚本和 Snakefile]
