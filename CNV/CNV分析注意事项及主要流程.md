@@ -1,5 +1,5 @@
 
-你是一名资深单细胞生物信息学与流程工程专家。请基于我现有的草稿代码，为我的 GitHub 仓库 `scPipline`（模块目录 `workflows/03_cnv/`）重构并编写一套**生产级、百样本可扩展、可断点续跑的 Snakemake 单细胞 CNV 分析流程**。
+你是一名资深单细胞生物信息学与流程工程专家。请基于我现有的草稿代码，为我进行**生产级、样本可扩展、可断点续跑的 Snakemake 单细胞 CNV 分析流程**。
 
 ### 一、核心业务需求与逻辑规范
 
@@ -11,10 +11,11 @@
    - 按 `orig.ident`（可在 `config.yaml` 指定列名）拆分为单个样本文件夹 `data/input_{sample}/`。
    - 对单样本执行基因与细胞过滤（如 `rowSums(counts) > 0`、`colSums(counts > 0) >= 200`）时，**必须同步过滤 `counts` 和 `sample_annotation`**，保证细胞完全一一对应。
    - 优先保存稀疏矩阵（如 `counts.rds` 供 R 工具直接读取，同时输出轻量 10x `.mtx.gz` + `genes.tsv.gz` + `barcodes.tsv.gz` 供 `infercnvpy` 与 `pileup_and_phase` 读取），避免 `as.matrix()` 写超大稠密 `.txt` 导致 OOM。
+   -  扫描目录下是否有对应样本的bam文件；如果有同时做numbat分析。
 
 2. **智能参考细胞选择与“纯肿瘤外部对照”兜底机制（核心要求）**
    - 配置文件 `config.yaml` 定义正常参考细胞白名单（优先）或恶性/待测关键词黑名单（`bad_patterns`），以及最小内部参考细胞数阈值 `min_internal_ref_cells`（默认 100）。
-   - **情况 A（样本内正常对照充足）**：样本内参考细胞数 `>= min_internal_ref_cells` 时，优先使用本样本自身正常细胞作为参考；若参考细胞过多（如 > 2000），可按细胞类型分层下采样并固定随机种子，以加速计算。
+   - **情况 A（样本内正常对照充足）**：样本内参考细胞数 `>= min_internal_ref_cells` 时，优先使用本样本自身正常细胞作为参考。
    - **情况 B（纯肿瘤或正常对照不足）**：严禁把肿瘤群当保底参考！自动从全队列其他样本的正常细胞中构建共享**外部二倍体参考池**（`external_ref_pool`，可按同批次/同测序平台优先分层抽样，固定随机种子），将其计数矩阵与注释临时拼入该样本的输入中，同时在 `sample_annotation.tsv` 中新增两列：
      - `is_external_ref`（`TRUE` / `FALSE`）
      - `ref_source`（`internal` / `external`）
@@ -28,7 +29,7 @@
      - 保留 `CNA_results`、`CNA_raw_results_gene_by_cell`、预测标签（aneuploid/diploid）以及每个细胞的定量 CNV score（如基因级 CNV 平方均值 / 绝对均值）。
    - **InferCNV（R）**（`scripts/02_run_infercnv.R`）：
      - 支持配置 `gene_pos`、线程数、`cutoff`、是否开启 HMM；保留 `infercnv.observations.txt`、HMM 状态文件，并额外计算并导出每个细胞的连续型 `cnv_score` 和基于正常参考分布分位数的恶性推断结果。
-   - **infercnvpy（Python）**（`scripts/02_run_infercnvpy.py`）：
+   - **infercnvpy（Python，优先R使用）**（`scripts/02_run_infercnvpy.py`）：
      - 直接读取单样本稀疏矩阵 + 注释 + `gene_pos`（GTF 或基因坐标表）；保存 `infercnvpy_obj.h5ad`、热图 `heatmap.png`，以及包含 `cell_id, cnv_score, cnv_leiden, cnv_status` 的标准制表符结果文件。
    - **Numbat（条件触发，仅限存在对应 BAM 的样本）**：
      - 根据 `sample_manifest.tsv` 中的 `has_bam == TRUE` 自动筛选出有 BAM 的样本集合 `BAM_SAMPLES`；没有 BAM 的样本自动跳过 Numbat，绝不报错阻塞流程。
@@ -51,10 +52,4 @@
 2. **修复我现有草稿中的所有已知问题**：包括变量名 `seurat_obj`/`scdata` 不一致、过滤细胞后 metadata 未同步、纯肿瘤错误取首群当参考、缺失 target rules 等。
 3. **开发方式**：请先给出最终文件结构清单和 `config.template.yaml` 设计，再逐个输出完整可运行的代码文件，不要省略核心逻辑（禁止用 `# TODO` 敷衍）。
 
-### 三、我的现有草稿与本地环境参考
-- 当前工作目录习惯：`/home/jing/Desktop/snakemake/snakemake_cnv_pipeline/`（需解耦到 `config.yaml`，不要写死在代码里）
-- Conda 环境参考：R 环境 `[填写你的R环境名，如 r_env2]`，Python infercnvpy 环境 `[填写你的Python环境名]`，Numbat 环境 `[如单独环境则填写]`
-- 基因坐标文件：`[如 data/annotations/hg38_gencode_v27.txt]`
-- BAM 目录命名方式：`[如 bam_dir/{sample}.bam 或提供一张 sample_bam_map.tsv]`
-- Numbat 参考文件位置（gmap / snpvcf / paneldir）：`[填写路径，或先在 config 留占位符]`
 
